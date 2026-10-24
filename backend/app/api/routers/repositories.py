@@ -3,9 +3,9 @@ import shutil
 import tempfile
 import uuid
 import asyncio
-from typing import List
+from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, status
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, status, Header, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
@@ -14,7 +14,13 @@ from app.models.user import User
 from app.models.repository import Repository
 from app.models.file import File as DBFile
 from app.models.chunk import Chunk
-from app.schemas.repository import RepositoryResponse, RepositoryDetailResponse
+from app.schemas.repository import (
+    RepositoryResponse,
+    RepositoryDetailResponse,
+    GithubLinkRequest,
+    PullRequestListResponse,
+    PullRequestAnalyzeRequest,
+)
 from app.schemas.file import FileResponse
 from app.schemas.chunk import ChunkResponse
 from app.schemas.chat import AskRequest, AskResponse
@@ -25,8 +31,16 @@ from app.services.repository_service import process_and_store_repository, genera
 from app.services.retrieval_service import retrieve_relevant_chunks
 from app.schemas.impact_analysis import ImpactAnalysisRequest, ImpactAnalysisResponse
 from app.services.impact_analysis_service import analyze_change_impact
-from app.schemas.change_set import ChangeSetAnalysisRequest, ChangeSetAnalysisResponse
+from app.schemas.change_set import ChangeSetAnalysisRequest, ChangeSetAnalysisResponse, PullRequestAnalysisMetadata
 from app.services.change_set_service import analyze_change_set
+from app.services.github_service import (
+    parse_github_repo_owner_name,
+    get_effective_github_token,
+    fetch_github_pull_requests,
+    fetch_github_pull_request_diff,
+    evaluate_snapshot_consistency,
+    get_repository_commit_sha,
+)
 
 router = APIRouter(prefix="/repositories", tags=["repositories"])
 
@@ -119,6 +133,7 @@ async def list_repositories(
             "id": repo.id,
             "name": repo.name,
             "github_url": repo.github_url,
+            "commit_sha": repo.commit_sha,
             "user_id": repo.user_id,
             "status": readiness["status"],
             "error_message": repo.error_message,
@@ -165,6 +180,7 @@ async def get_repository(
         "id": repo.id,
         "name": repo.name,
         "github_url": repo.github_url,
+        "commit_sha": repo.commit_sha,
         "user_id": repo.user_id,
         "status": readiness["status"],
         "error_message": repo.error_message,
@@ -419,5 +435,180 @@ async def get_change_set_impact_analysis(
         max_depth=request.max_depth or 3,
         include_ai_explanation=request.include_ai_explanation if request.include_ai_explanation is not None else True
     )
+
+
+@router.patch("/{id}/github-link", response_model=RepositoryResponse)
+async def link_repository_github(
+    id: uuid.UUID,
+    request: GithubLinkRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Links a repository to its canonical GitHub owner/repo and optional commit SHA.
+    If commit_sha is not provided, attempts to retrieve the current HEAD SHA from GitHub.
+    """
+    repo = await get_repository_model_or_404(id, current_user.id, db)
+    owner, repo_name = parse_github_repo_owner_name(request.github_url)
+    canonical_url = f"https://github.com/{owner}/{repo_name}"
+
+    commit_sha = request.commit_sha.strip() if request.commit_sha else None
+    if commit_sha and (len(commit_sha) < 7 or len(commit_sha) > 40):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Commit SHA must be between 7 and 40 hexadecimal characters."
+        )
+
+    if not commit_sha:
+        token = get_effective_github_token(current_user)
+        commit_sha = await get_repository_commit_sha(owner, repo_name, ref="HEAD", token=token)
+
+    repo.github_url = canonical_url
+    if commit_sha:
+        repo.commit_sha = commit_sha
+    await db.commit()
+    await db.refresh(repo)
+
+    readiness = await get_repository_readiness(db, repo)
+    file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
+    file_count = (await db.execute(file_count_stmt)).scalar() or 0
+
+    return {
+        "id": repo.id,
+        "name": repo.name,
+        "github_url": repo.github_url,
+        "commit_sha": repo.commit_sha,
+        "user_id": repo.user_id,
+        "status": readiness["status"],
+        "error_message": repo.error_message,
+        "summary": repo.summary,
+        "upload_date": repo.upload_date,
+        "file_count": file_count,
+        "chunk_count": readiness["total_chunks"],
+        "indexed_chunk_count": readiness["indexed_chunks"],
+        "is_indexed": readiness["is_indexed"],
+    }
+
+
+@router.get("/{id}/github/pulls", response_model=PullRequestListResponse)
+async def list_github_pull_requests(
+    id: uuid.UUID,
+    state: str = Query("open", pattern="^(open|closed|all)$"),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=50),
+    x_github_token: Optional[str] = Header(None, alias="X-GitHub-Token"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Read-only discovery of pull requests for the repository's linked GitHub repository.
+    Includes snapshot consistency calculation against the indexed commit SHA.
+    """
+    repo = await get_repository_model_or_404(id, current_user.id, db)
+    if not repo.github_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Repository is not linked to GitHub. Please link a GitHub repository first."
+        )
+
+    owner, repo_name = parse_github_repo_owner_name(repo.github_url)
+    token = get_effective_github_token(current_user, header_token=x_github_token)
+
+    prs, meta = await fetch_github_pull_requests(
+        owner=owner,
+        repo=repo_name,
+        state=state,
+        page=page,
+        per_page=per_page,
+        token=token,
+        snapshot_sha=repo.commit_sha
+    )
+
+    return PullRequestListResponse(
+        repository_id=str(repo.id),
+        github_repo=f"{owner}/{repo_name}",
+        total_count=len(prs),
+        page=meta.get("page", page),
+        per_page=meta.get("per_page", per_page),
+        rate_limit_remaining=meta.get("rate_limit_remaining"),
+        rate_limit_reset=meta.get("rate_limit_reset"),
+        pull_requests=prs
+    )
+
+
+@router.post("/{id}/github/pulls/{pr_number}/analyze", response_model=ChangeSetAnalysisResponse)
+async def analyze_github_pull_request(
+    id: uuid.UUID,
+    pr_number: int,
+    request: PullRequestAnalyzeRequest = PullRequestAnalyzeRequest(),
+    x_github_token: Optional[str] = Header(None, alias="X-GitHub-Token"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Retrieves real pull request diff and metadata from GitHub REST API, evaluates
+    snapshot consistency with the indexed codebase, and executes Change Set Blast Radius Analysis.
+    """
+    repo = await get_repository_model_or_404(id, current_user.id, db)
+    if not repo.github_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Repository is not linked to GitHub. Please link a GitHub repository first."
+        )
+
+    owner, repo_name = parse_github_repo_owner_name(repo.github_url)
+    token = get_effective_github_token(current_user, header_token=x_github_token)
+
+    # 1. Fetch real PR diff and authoritative metadata from GitHub REST API
+    diff_text, pr_meta = await fetch_github_pull_request_diff(
+        owner=owner,
+        repo=repo_name,
+        pr_number=pr_number,
+        token=token
+    )
+
+    # 2. Evaluate snapshot consistency against repo.commit_sha
+    consistency = evaluate_snapshot_consistency(
+        snapshot_sha=repo.commit_sha,
+        pr_base_sha=pr_meta["base_sha"],
+        pr_number=pr_number
+    )
+
+    # 3. Analyze change set using existing Phase 7/7.1/7.2 pipeline
+    analysis = await analyze_change_set(
+        db=db,
+        repo_id=id,
+        user_id=current_user.id,
+        diff_text=diff_text,
+        max_depth=request.max_depth or 3,
+        include_ai_explanation=request.include_ai_explanation if request.include_ai_explanation is not None else True
+    )
+
+    # 4. Construct PR analysis metadata
+    pr_analysis_meta = PullRequestAnalysisMetadata(
+        pr_number=pr_number,
+        title=pr_meta["title"],
+        html_url=pr_meta["html_url"],
+        author=pr_meta.get("author"),
+        base_ref=pr_meta["base_ref"],
+        base_sha=pr_meta["base_sha"],
+        head_ref=pr_meta["head_ref"],
+        head_sha=pr_meta["head_sha"],
+        snapshot_sha=repo.commit_sha,
+        snapshot_consistency_status=consistency["status"],
+        is_consistent=consistency["is_consistent"],
+        consistency_warning=consistency.get("warning"),
+        analysis_completeness=consistency["analysis_classification"]
+    )
+
+    # 5. Inject PR metadata and consistency enforcement into response
+    analysis["pr_metadata"] = pr_analysis_meta.model_dump()
+    analysis["analysis_completeness"] = consistency["analysis_classification"]
+
+    if not consistency["is_consistent"] and consistency.get("warning"):
+        analysis["limitations"] = [consistency["warning"]] + analysis.get("limitations", [])
+
+    return analysis
+
 
 

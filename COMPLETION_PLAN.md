@@ -580,15 +580,82 @@ Audited and resolved the two live verification report inconsistencies: (1) risk 
      - Upgraded relationship to `direct` whenever a node is reachable through both direct and transitive paths.
      - Confirmed deduplication: each dependent file appears exactly once in `merged_dependents`.
 
-3. **Regression & Build Verification Results:**
-   - [x] Backend test suite: **75 / 75 tests passing** in 22.38s (`pytest backend/tests`).
-   - [x] Added 4 new regression tests in `tests/test_change_set_analysis.py`:
-     - `test_risk_factor_arithmetic_always_equals_final_score`
-     - `test_score_boundaries_and_classification_thresholds`
-     - `test_node_reachable_through_both_direct_and_transitive_paths`
-     - `test_changed_files_that_import_one_another`
+---
+
+## Phase 8: Read-Only GitHub Pull Request Analysis (COMPLETED)
+
+### Status: COMPLETED
+Successfully implemented a read-only GitHub pull request analysis workflow that connects Codebase AI directly to live pull requests without requiring manual diff pasting, enforces snapshot consistency between the indexed codebase and PR base commits, and preserves evidence integrity across the Phase 6–7.2 blast radius engine:
+
+1. **Audit of Existing GitHub Integration & Schema Evolution:**
+   - **OAuth & Scopes:** Audited `backend/app/api/routers/auth.py`. Previously, GitHub OAuth requested only `user:email` to retrieve user emails and immediately discarded the token. Public GitHub repositories require no authentication for read-only PR discovery (up to 60 req/hr rate limit), while private repositories require `repo` scope or a Personal Access Token (PAT).
+   - **Token Security:** Added `github_access_token: Mapped[str | None]` to the `User` model (`backend/app/models/user.py`). Added `POST /auth/github-token` allowing users to configure or clear a personal access token. All tokens are stored strictly server-side and are **never** returned in API responses, logs, or exposed to the frontend.
+   - **Snapshot Metadata:** Added `commit_sha: Mapped[str | None]` to the `Repository` model (`backend/app/models/repository.py`).
+   - **Database Migration:** Created Alembic migration `019539cd8029_add_commit_sha_and_github_access_token.py` and successfully migrated PostgreSQL database (`alembic upgrade head`).
+   - **Safe Repository-to-GitHub Mapping:** Implemented `parse_github_repo_owner_name` in `backend/app/services/github_service.py` supporting `owner/repo`, `https://github.com/owner/repo`, `.git` suffixes, and deep URLs. Validates identifiers (`^[a-zA-Z0-9_.-]+$`) and strictly rejects SSRF attempts, arbitrary non-GitHub hosts (e.g. GitLab, external IPs), and path traversal (`../`).
+
+2. **Read-Only GitHub Pull Request Discovery:**
+   - **Endpoint:** `GET /repositories/{id}/github/pulls`
+   - **Strict Read-Only Operation:** Interacts only with GitHub REST API (`https://api.github.com/repos/{owner}/{repo}/pulls`). Never writes comments, approves reviews, modifies branches, creates check runs, or alters GitHub state.
+   - **Token Resolution Priority:**
+     1. Request header `X-GitHub-Token` (user-supplied pass-through).
+     2. Authenticated user's linked `user.github_access_token`.
+     3. Server-configured `settings.GITHUB_TOKEN`.
+     4. Unauthenticated with `User-Agent: CodeBase-AI` (for public repos).
+   - **Rate-Limit & Provider Error Handling:** Tracks `x-ratelimit-remaining` and `x-ratelimit-reset`. Returns actionable errors for HTTP 401 (invalid credentials), HTTP 403 / 429 (rate limit exceeded with human-readable reset timestamp), and HTTP 404 (repository private or not found).
+   - **Bounded Pagination:** Bounded to 50 items per page with state filters (`open`, `closed`, `all`).
+
+3. **Diff Retrieval & Change-Set Pipeline Integration:**
+   - **Diff Media Type:** Retrieved raw unified diff using `Accept: application/vnd.github.v3.diff` on `https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}`.
+   - **Diff Boundaries:** Bounded payload size to 500 KB (`MAX_DIFF_BYTES`), rejecting oversized diffs with HTTP 413 Content Too Large.
+   - **Pipeline Reuse:** Piped the diff directly through the existing Phase 7 / 7.1 / 7.2 change-set analysis engine (`analyze_change_set`). Handles added, modified, deleted, and renamed files without duplicating risk-scoring or dependency-analysis logic.
+
+4. **Snapshot Consistency Safeguards:**
+   - Evaluated consistency between the stored repository's `commit_sha` and the pull request's authoritative `base.sha`:
+     - **`verified_match`:** `repo.commit_sha == pr.base_sha`. Classified as **`complete`**. Blast radius calculation is fully grounded against verified baseline source code.
+     - **`commit_mismatch`:** `repo.commit_sha != pr.base_sha`. Classified as **`partial`**. Prominently warns the user that the indexed codebase is at commit `{snapshot_sha[:8]}` while the PR branches from `{base_sha[:8]}`.
+     - **`unknown_baseline`:** `repo.commit_sha is None` (e.g. uploaded from ZIP without commit metadata). Classified as **`partial`**. Prominently warns that baseline alignment cannot be mathematically confirmed.
+   - Results are strictly bound to `repository_id`, `pr_metadata` (base SHA, head SHA, author, title), and the deterministic `change_set_id` (`cs_*`).
+   - Stored repository snapshots are preserved in place without destructive replacement.
+
+5. **Frontend Workflow Integration:**
+   - **Entry Point:** Added a prominent **"Pull Requests"** button with a GitPullRequest icon in the repository header (`app/repository/[id]/page.tsx`).
+   - **PR Discovery Modal (`PullRequestsModal.tsx`):**
+     - Browse open/closed pull requests with real-time search.
+     - Live branch indicators: `base_ref (base_sha) -> head_ref (head_sha)`.
+     - Prominent Snapshot Consistency Badges: `✓ Verified Baseline Match`, `⚠ Snapshot Mismatch`, `ℹ Unverified Baseline`.
+     - Link / Edit GitHub repository form (`PATCH /repositories/{id}/github-link`) with automatic HEAD commit SHA resolution.
+     - Optional Personal Access Token input drawer for private repos or rate limit relief.
+     - One-click **"Analyze Blast Radius"** trigger with loading spinners.
+   - **Seamless Results View (`ChangeSetModal.tsx`):**
+     - Pre-loads PR blast radius analysis via `initialData`.
+     - GitHub PR banner showing PR number, title, author, base/head commit SHAs, and a link to the GitHub PR.
+     - Analysis Completeness tag (`Complete` vs `Partial`).
+     - Baseline Snapshot Warning callout for mismatched or unverified baselines.
+     - Full inspection of affected files, direct/transitive blast radius, heuristic risk factors, suggested tests, and grounded Gemini explanation.
+
+6. **Live End-to-End Verification (`samay-main` on GitHub `samayapp/samay`):**
+   - **Repository Link:** Linked `samay-main` to canonical GitHub repo `samayapp/samay` with HEAD commit SHA `a36d01fb96a58dcb024d86f73674e7ea92e038bc`.
+   - **Live PR Discovery:** Discovered live PRs from GitHub REST API:
+     - PR #219 (`feat: quickstart for self-hosting and optimization`): base `a36d01fb` matches snapshot commit SHA -> `verified_match` (Complete analysis).
+     - PR #212 (`Adding bottom nav buttons for mobile`): base `c3031739` differs from snapshot -> `commit_mismatch` (Partial analysis).
+   - **Live Diff Analysis for PR #212:**
+     - Diff fetched: 8,730 bytes via `application/vnd.github.v3.diff`.
+     - Evaluated snapshot consistency: `commit_mismatch` with warning: *"Stored repository snapshot is at commit a36d01fb, but PR #212 branches from c3031739. Downstream impact analysis is classified as PARTIAL because baseline source may differ."*
+     - Changed files parsed: 14 files (`Layout.tsx`, `BottomNav.tsx`, `SubmitFinalTime.tsx`, `how-to.tsx`, etc.).
+     - Merged downstream blast radius: 6 production entry points (`pages/how-to-vote.tsx`, `pages/index.tsx`, `pages/poll/[id].tsx`, `pages/poll/[id]/[secret].tsx`, `pages/privacy.tsx`).
+     - Risk prioritization: CRITICAL (95/100).
+     - Change Set ID: `cs_d38f31148d2ef9c2`.
+     - Zero data loss, zero writes to GitHub.
+
+7. **Regression & Build Verification Results:**
+   - [x] Backend test suite: **89 / 89 tests passing** in 26.21s (`pytest backend/tests`).
+   - [x] Added `backend/tests/test_github_pull_requests.py` (14 unit and integration tests covering URL parsing, snapshot consistency, rate-limiting, diff size limits, cross-user isolation, and PR blast radius binding).
+   - [x] Database migration: Alembic at head `019539cd8029`.
    - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
    - [x] Frontend lint: **0 errors** (`npm run lint`).
    - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Strictly read-only: NO comments, approvals, merges, check runs, or writes executed.
    - [x] All existing chat, vector retrieval, and indexing features intact.
+
 

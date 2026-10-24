@@ -2,7 +2,7 @@
 
 import { useState, use, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { History, Loader2, Sparkles, Flame } from "lucide-react";
+import { History, Loader2, Sparkles, Flame, GitPullRequest } from "lucide-react";
 import RepoSidebar from "@/components/repository/RepoSidebar";
 import ChatMessage from "@/components/repository/ChatMessage";
 import ChatInput from "@/components/repository/ChatInput";
@@ -10,12 +10,15 @@ import SourceViewerModal from "@/components/repository/SourceViewerModal";
 import FileExplorer from "@/components/repository/FileExplorer";
 import ImpactAnalysisModal from "@/components/repository/ImpactAnalysisModal";
 import ChangeSetModal from "@/components/repository/ChangeSetModal";
+import PullRequestsModal from "@/components/repository/PullRequestsModal";
 import { 
   fetchApi, 
   reindexRepository, 
+  getRepository,
   RepositoryDetail, 
   ChatMessageType,
   ChatSession,
+  ChangeSetAnalysisResponse,
   getChatSessions,
   createChatSession,
   updateChatSession,
@@ -66,6 +69,8 @@ export default function RepositoryPage({ params }: PageProps) {
 
   // Change Set Blast Radius state
   const [isChangeSetOpen, setIsChangeSetOpen] = useState(false);
+  const [isPullRequestsOpen, setIsPullRequestsOpen] = useState(false);
+  const [selectedPrAnalysis, setSelectedPrAnalysis] = useState<ChangeSetAnalysisResponse | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -408,7 +413,17 @@ export default function RepositoryPage({ params }: PageProps) {
               </span>
             )}
             <button 
-              onClick={() => setIsChangeSetOpen(true)}
+              onClick={() => setIsPullRequestsOpen(true)}
+              className="px-3 py-1.5 rounded-[8px] border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 text-[12px] font-medium hover:bg-emerald-500/20 hover:border-emerald-500/50 transition-all flex items-center gap-1.5 mr-2"
+            >
+              <GitPullRequest size={14} className="text-emerald-400" />
+              Pull Requests
+            </button>
+            <button 
+              onClick={() => {
+                setSelectedPrAnalysis(null);
+                setIsChangeSetOpen(true);
+              }}
               className="px-3 py-1.5 rounded-[8px] border border-indigo-500/30 bg-indigo-500/10 text-indigo-300 text-[12px] font-medium hover:bg-indigo-500/20 hover:border-indigo-500/50 transition-all flex items-center gap-1.5 mr-2"
             >
               <Flame size={14} className="text-indigo-400" />
@@ -587,10 +602,32 @@ export default function RepositoryPage({ params }: PageProps) {
         }}
       />
 
+      <PullRequestsModal
+        isOpen={isPullRequestsOpen}
+        onClose={() => setIsPullRequestsOpen(false)}
+        repositoryId={id}
+        repositoryName={repo.name}
+        githubUrl={repo.github_url}
+        commitSha={repo.commit_sha}
+        onRepositoryUpdated={async () => {
+          const updated = await getRepository(id);
+          setRepo(prev => prev ? { ...prev, ...updated } : prev);
+        }}
+        onSelectAnalysis={(analysis) => {
+          setSelectedPrAnalysis(analysis);
+          setIsPullRequestsOpen(false);
+          setIsChangeSetOpen(true);
+        }}
+      />
+
       <ChangeSetModal
         isOpen={isChangeSetOpen}
-        onClose={() => setIsChangeSetOpen(false)}
+        onClose={() => {
+          setIsChangeSetOpen(false);
+          setSelectedPrAnalysis(null);
+        }}
         repositoryId={id}
+        initialData={selectedPrAnalysis}
         onNavigateToFile={(fileId, path, line) => {
           setIsChangeSetOpen(false);
           setViewerSource({ file_id: fileId, path, start_line: line, end_line: line });

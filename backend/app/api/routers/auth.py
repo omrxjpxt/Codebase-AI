@@ -1,3 +1,5 @@
+from typing import Optional
+from pydantic import BaseModel
 from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from fastapi.responses import RedirectResponse
@@ -165,8 +167,12 @@ async def github_callback(request: Request, db: AsyncSession = Depends(get_db), 
     
     if not user:
         hashed_password = get_password_hash(secrets.token_urlsafe(32))
-        user = User(email=primary_email, password_hash=hashed_password)
+        user = User(email=primary_email, password_hash=hashed_password, github_access_token=access_token)
         db.add(user)
+        await db.commit()
+        await db.refresh(user)
+    else:
+        user.github_access_token = access_token
         await db.commit()
         await db.refresh(user)
         
@@ -187,3 +193,26 @@ async def github_callback(request: Request, db: AsyncSession = Depends(get_db), 
     frontend_redirect.delete_cookie("github_oauth_state", path="/")
     
     return frontend_redirect
+
+
+class GithubTokenUpdateRequest(BaseModel):
+    token: Optional[str] = None
+
+
+@router.post("/github-token")
+async def update_github_token(
+    request: GithubTokenUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Sets or clears the user's personal GitHub access token for read-only PR analysis.
+    The token is stored securely server-side and never returned in responses or logs.
+    """
+    current_user.github_access_token = request.token.strip() if request.token else None
+    await db.commit()
+    return {
+        "message": "GitHub access token updated successfully",
+        "has_token": bool(current_user.github_access_token)
+    }
+

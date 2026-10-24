@@ -17,6 +17,7 @@ class Repository(Base):
     summary: Mapped[str | None] = mapped_column(String, nullable=True)
     upload_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     github_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    commit_sha: Mapped[str | None] = mapped_column(String, nullable=True)
 
     user = relationship("User", back_populates="repositories")
     files = relationship("File", back_populates="repository", cascade="all, delete-orphan")

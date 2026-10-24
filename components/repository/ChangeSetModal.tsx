@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   X,
   Loader2,
@@ -32,6 +32,7 @@ interface ChangeSetModalProps {
   onClose: () => void;
   repositoryId: string;
   onNavigateToFile?: (fileId?: string, filePath?: string, line?: number) => void;
+  initialData?: ChangeSetAnalysisResponse | null;
 }
 
 const SAMPLE_DIFF_SAMAY = `diff --git a/samay-main/src/models/poll.ts b/samay-main/src/models/poll.ts
@@ -74,7 +75,8 @@ export default function ChangeSetModal({
   isOpen,
   onClose,
   repositoryId,
-  onNavigateToFile
+  onNavigateToFile,
+  initialData
 }: ChangeSetModalProps) {
   const [inputMode, setInputMode] = useState<"diff" | "manual">("diff");
   const [diffText, setDiffText] = useState("");
@@ -86,8 +88,14 @@ export default function ChangeSetModal({
 
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
-  const [data, setData] = useState<ChangeSetAnalysisResponse | null>(null);
+  const [data, setData] = useState<ChangeSetAnalysisResponse | null>(initialData || null);
   const [activeTab, setActiveTab] = useState<"blast_radius" | "changed_files" | "ai" | "tests" | "limitations">("blast_radius");
+
+  useEffect(() => {
+    if (initialData) {
+      setData(initialData);
+    }
+  }, [initialData, isOpen]);
 
   if (!isOpen) return null;
 
@@ -191,14 +199,25 @@ export default function ChangeSetModal({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-[17px] font-semibold text-[var(--primary-text)]">
-                  Git Diff Blast Radius Analysis
+                  {data?.pr_metadata ? `PR #${data.pr_metadata.pr_number} Blast Radius Analysis` : "Git Diff Blast Radius Analysis"}
                 </h2>
                 <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
                   Static Graph + AI
                 </span>
+                {data?.analysis_completeness === "complete" ? (
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                    ✓ Verified Baseline
+                  </span>
+                ) : data?.analysis_completeness === "partial" ? (
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/25">
+                    ⚠ Partial Analysis
+                  </span>
+                ) : null}
               </div>
               <p className="text-[12px] text-[var(--secondary-text)] mt-0.5">
-                Analyze proposed changes, merge multi-file dependent trees, classify risk, and recommend verification.
+                {data?.pr_metadata
+                  ? `Analyzing GitHub PR #${data.pr_metadata.pr_number} against the repository snapshot AST dependency graph.`
+                  : "Analyze proposed changes, merge multi-file dependent trees, classify risk, and recommend verification."}
               </p>
             </div>
           </div>
@@ -394,6 +413,65 @@ export default function ChangeSetModal({
         ) : data ? (
           /* Results View */
           <div className="flex-1 flex flex-col overflow-hidden">
+            {/* GitHub Pull Request Metadata Banner */}
+            {data.pr_metadata && (
+              <div className={`px-6 py-3 border-b text-[12px] flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                data.analysis_completeness === "complete"
+                  ? "bg-emerald-950/20 border-emerald-900/40 text-emerald-300"
+                  : "bg-amber-950/20 border-amber-900/40 text-amber-300"
+              }`}>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <GitPullRequest size={16} className={data.analysis_completeness === "complete" ? "text-emerald-400" : "text-amber-400"} />
+                  <span className="font-semibold text-[var(--primary-text)]">
+                    GitHub PR #{data.pr_metadata.pr_number}: {data.pr_metadata.title}
+                  </span>
+                  {data.pr_metadata.author && (
+                    <span className="text-[11px] text-[var(--secondary-text)]">
+                      by @{data.pr_metadata.author}
+                    </span>
+                  )}
+                  {data.pr_metadata.html_url && (
+                    <a
+                      href={data.pr_metadata.html_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:underline flex items-center gap-1 text-[11px] text-indigo-400 ml-1"
+                    >
+                      View PR <ExternalLink size={11} />
+                    </a>
+                  )}
+                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--secondary-text)] font-mono ml-2">
+                    <span>{data.pr_metadata.base_ref} ({data.pr_metadata.base_sha.slice(0, 7)})</span>
+                    <ArrowRight size={11} />
+                    <span>{data.pr_metadata.head_ref} ({data.pr_metadata.head_sha.slice(0, 7)})</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 flex-shrink-0">
+                  {data.analysis_completeness === "complete" ? (
+                    <span className="px-2 py-0.5 rounded-[6px] bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 font-medium text-[11px] flex items-center gap-1">
+                      ✓ Complete Analysis
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-[6px] bg-amber-500/20 border border-amber-500/30 text-amber-300 font-medium text-[11px] flex items-center gap-1">
+                      ⚠ Partial Analysis
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Prominent Snapshot Mismatch / Unverified Baseline Warning */}
+            {data.pr_metadata?.consistency_warning && (
+              <div className="mx-6 mt-3 p-3 rounded-[8px] bg-amber-950/40 border border-amber-900/60 text-amber-200 text-[12px] flex items-start gap-2.5">
+                <AlertTriangle size={16} className="text-amber-400 flex-shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-amber-300">Baseline Snapshot Warning: </span>
+                  {data.pr_metadata.consistency_warning}
+                </div>
+              </div>
+            )}
+
             {/* Risk Prioritization & Summary Banner */}
             <div className="px-6 py-4 bg-[var(--surface)] border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-4">

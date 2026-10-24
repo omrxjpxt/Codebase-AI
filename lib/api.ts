@@ -24,6 +24,7 @@ export interface Repository {
   summary?: string | null;
   upload_date: string;
   github_url: string | null;
+  commit_sha?: string | null;
   file_count?: number;
   chunk_count?: number;
   indexed_chunk_count?: number;
@@ -151,6 +152,10 @@ export async function askRepositoryQuestion(id: string, question: string): Promi
     method: "POST",
     body: JSON.stringify({ question }),
   });
+}
+
+export async function getRepository(id: string): Promise<RepositoryDetail> {
+  return await fetchApi(`/repositories/${id}`);
 }
 
 export async function reindexRepository(id: string): Promise<Repository> {
@@ -353,6 +358,69 @@ export interface AiChangeSetExplanation {
   validation_notes?: string | null;
 }
 
+export interface PullRequestAuthor {
+  login: string;
+  avatar_url?: string | null;
+  html_url?: string | null;
+}
+
+export interface PullRequestCommitRef {
+  ref: string;
+  sha: string;
+  label?: string | null;
+}
+
+export interface SnapshotConsistency {
+  status: "verified_match" | "commit_mismatch" | "unknown_baseline";
+  is_consistent: boolean;
+  snapshot_sha?: string | null;
+  pr_base_sha: string;
+  warning?: string | null;
+  analysis_classification: "complete" | "partial";
+  explanation: string;
+}
+
+export interface PullRequestItem {
+  number: number;
+  title: string;
+  state: "open" | "closed";
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  draft: boolean;
+  author?: PullRequestAuthor | null;
+  base: PullRequestCommitRef;
+  head: PullRequestCommitRef;
+  snapshot_consistency: SnapshotConsistency;
+}
+
+export interface PullRequestListResponse {
+  repository_id: string;
+  github_repo: string;
+  total_count: number;
+  page: number;
+  per_page: number;
+  rate_limit_remaining?: number | null;
+  rate_limit_reset?: number | null;
+  pull_requests: PullRequestItem[];
+}
+
+export interface PullRequestAnalysisMetadata {
+  pr_number: number;
+  title: string;
+  html_url: string;
+  author?: string | null;
+  base_ref: string;
+  base_sha: string;
+  head_ref: string;
+  head_sha: string;
+  snapshot_sha?: string | null;
+  snapshot_consistency_status: "verified_match" | "commit_mismatch" | "unknown_baseline";
+  is_consistent: boolean;
+  consistency_warning?: string | null;
+  analysis_completeness: "complete" | "partial";
+}
+
 export interface ChangeSetAnalysisResponse {
   change_set_id: string;
   repository_id: string;
@@ -364,6 +432,8 @@ export interface ChangeSetAnalysisResponse {
   unresolved_dependencies: UnresolvedDependency[];
   ai_explanation?: AiChangeSetExplanation | null;
   limitations: string[];
+  pr_metadata?: PullRequestAnalysisMetadata | null;
+  analysis_completeness?: "complete" | "partial";
 }
 
 export interface ChangeSetAnalysisRequest {
@@ -386,4 +456,59 @@ export async function analyzeChangeSetImpact(
     body: JSON.stringify(request),
   });
 }
+
+export async function linkRepositoryGithub(
+  id: string,
+  githubUrl: string,
+  commitSha?: string
+): Promise<Repository> {
+  return await fetchApi(`/repositories/${id}/github-link`, {
+    method: "PATCH",
+    body: JSON.stringify({ github_url: githubUrl, commit_sha: commitSha }),
+  });
+}
+
+export async function listRepositoryPullRequests(
+  id: string,
+  state: "open" | "closed" | "all" = "open",
+  page: number = 1,
+  perPage: number = 20,
+  githubToken?: string
+): Promise<PullRequestListResponse> {
+  const headers: Record<string, string> = {};
+  if (githubToken) {
+    headers["X-GitHub-Token"] = githubToken;
+  }
+  return await fetchApi(
+    `/repositories/${id}/github/pulls?state=${state}&page=${page}&per_page=${perPage}`,
+    {
+      method: "GET",
+      headers,
+    }
+  );
+}
+
+export async function analyzePullRequestImpact(
+  repositoryId: string,
+  prNumber: number,
+  options?: {
+    maxDepth?: number;
+    includeAiExplanation?: boolean;
+    githubToken?: string;
+  }
+): Promise<ChangeSetAnalysisResponse> {
+  const headers: Record<string, string> = {};
+  if (options?.githubToken) {
+    headers["X-GitHub-Token"] = options.githubToken;
+  }
+  return await fetchApi(`/repositories/${repositoryId}/github/pulls/${prNumber}/analyze`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      max_depth: options?.maxDepth ?? 3,
+      include_ai_explanation: options?.includeAiExplanation ?? true,
+    }),
+  });
+}
+
 

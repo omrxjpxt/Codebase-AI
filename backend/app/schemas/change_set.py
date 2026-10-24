@@ -74,6 +74,22 @@ class ChangeSetSummary(BaseModel):
     max_depth_reached: int
 
 
+class PullRequestAnalysisMetadata(BaseModel):
+    pr_number: int
+    title: str
+    html_url: str
+    author: Optional[str] = None
+    base_ref: str
+    base_sha: str
+    head_ref: str
+    head_sha: str
+    snapshot_sha: Optional[str] = None
+    snapshot_consistency_status: str  # "verified_match", "commit_mismatch", "unknown_baseline"
+    is_consistent: bool
+    consistency_warning: Optional[str] = None
+    analysis_completeness: str = "complete"
+
+
 class ChangeSetAnalysisResponse(BaseModel):
     change_set_id: str = Field(..., description="Deterministic change set request identifier")
     repository_id: str
@@ -85,3 +101,6 @@ class ChangeSetAnalysisResponse(BaseModel):
     unresolved_dependencies: List[Dict[str, Any]] = Field(default_factory=list)
     ai_explanation: Optional[Dict[str, Any]] = None
     limitations: List[str] = Field(default_factory=list)
+    pr_metadata: Optional[PullRequestAnalysisMetadata] = None
+    analysis_completeness: str = Field("complete", description="complete or partial based on baseline snapshot consistency")
+
