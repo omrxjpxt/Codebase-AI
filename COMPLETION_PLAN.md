@@ -553,4 +553,42 @@ Audited and resolved the inconsistency in the Phase 7 live verification report w
    - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
    - [x] All existing chat, vector retrieval, and indexing features intact.
 
+---
+
+## Phase 7.2: Risk Scoring Arithmetic & Dependency Graph Consistency (COMPLETED)
+
+### Status: COMPLETED
+Audited and resolved the two live verification report inconsistencies: (1) risk scoring arithmetic discrepancies between factor breakdowns and final scores, and (2) dependency graph depth and source relationship verification against the actual `samay-main` repository snapshot:
+
+1. **Risk Scoring Arithmetic Audit & Consistency:**
+   - **Root Cause of Phase 7.1 Arithmetic Discrepancy:** The Phase 7.1 report factor breakdown listed points (+25, +20, +25, +20, -10, +10) summing to 90 while asserting a score of 100/100. This arose from copy-pasting factor points from an earlier test run containing a `-10` test availability bonus, whereas `samay-main` contains no test files (resulting in a `+15` test gap).
+   - **Mathematical Invariant Enforced:** In `calculate_risk_prioritization`, `raw_score` is computed as the un-clamped sum of all observable static factors. If `raw_score > 100` or `raw_score < 0`, an explicit `Scale Boundary (Capped at 100)` or `Scale Boundary (Floored at 0)` factor is automatically appended.
+   - **Guaranteed Consistency:** `sum(f["points"] for f in factors) == score` is mathematically guaranteed across all inputs (normal range, overflow, underflow, and zero).
+   - **Transparency:** The response schema and frontend explicitly expose `raw_score`, `score`, and label the metric as a heuristic priority index (0–100), rather than a bug probability.
+   - **Frontend UI Polish:** Cleaned up point rendering in `ChangeSetModal.tsx` to prevent `+-10` formatting and properly color negative bonus points in emerald green.
+
+2. **Dependency Graph Depth & Source Accuracy Verification:**
+   - **Source Verification in `samay-main`:**
+     - Verified that `samay-main/pages/index.tsx` contains `import { Poll, Time } from "../src/models/poll";` at line 19. It directly imports the modified `Poll` symbol.
+     - Confirmed `pages/index.tsx` is a **direct dependent at depth 1**, not a transitive dependent at depth 2 as mistakenly written in the Phase 7.1 report text.
+     - Confirmed `src/components/poll/DeletePoll.tsx` (line 8) directly imports `deletePoll` from `src/utils/api/server.ts` (direct dependent at depth 1).
+     - Confirmed `pages/recent-polls.tsx` (line 9) imports `DeletePoll` from `src/components/poll/DeletePoll.tsx` (transitive dependent at depth 2).
+   - **Inter-Changed-File Imports & Causality Preservation:**
+     - Populated `imports_from_changed_files` on `ChangedFileDetail` to track when changed files import other changed files (e.g. `server.ts` importing `poll.ts` at line 1).
+     - Excluded changed files from downstream `merged_dependents` counts while enabling transitive BFS to propagate through them as intermediate hops.
+     - Confirmed each reported `min_depth` equals the exact edge length of its `dependency_path` (`len(dependency_path) - 1 == min_depth`).
+     - Upgraded relationship to `direct` whenever a node is reachable through both direct and transitive paths.
+     - Confirmed deduplication: each dependent file appears exactly once in `merged_dependents`.
+
+3. **Regression & Build Verification Results:**
+   - [x] Backend test suite: **75 / 75 tests passing** in 22.38s (`pytest backend/tests`).
+   - [x] Added 4 new regression tests in `tests/test_change_set_analysis.py`:
+     - `test_risk_factor_arithmetic_always_equals_final_score`
+     - `test_score_boundaries_and_classification_thresholds`
+     - `test_node_reachable_through_both_direct_and_transitive_paths`
+     - `test_changed_files_that_import_one_another`
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] All existing chat, vector retrieval, and indexing features intact.
 

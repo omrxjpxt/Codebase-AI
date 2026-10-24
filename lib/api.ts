@@ -296,6 +296,7 @@ export interface ChangedFileDetail {
   modified_lines_count: number;
   is_public_api_modified: boolean;
   diff_snippet?: string | null;
+  imports_from_changed_files?: string[];
 }
 
 export interface RiskFactor {
@@ -307,8 +308,10 @@ export interface RiskFactor {
 export interface RiskPrioritization {
   risk_level: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
   score: number;
+  raw_score?: number;
   factors: RiskFactor[];
-  summary_headline: string;
+  summary_headline?: string;
+  explanation?: string;
 }
 
 export interface MergedCausalLink {

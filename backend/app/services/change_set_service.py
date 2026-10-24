@@ -309,29 +309,47 @@ def calculate_risk_prioritization(
         score += pts
 
     # Bound score to [0, 100]
-    final_score = max(5, min(100, score))
+    raw_score = score
+    final_score = max(0, min(100, raw_score))
+
+    # Boundary normalization: ensure displayed factors sum mathematically to final_score
+    if raw_score > 100:
+        capping_pts = 100 - raw_score
+        factors.append({
+            "factor": "Scale Boundary (Capped at 100)",
+            "points": capping_pts,
+            "reason": f"Cumulative raw risk points ({raw_score} pts) exceed maximum heuristic index scale; capped at 100."
+        })
+    elif raw_score < 0:
+        capping_pts = -raw_score
+        factors.append({
+            "factor": "Scale Boundary (Floored at 0)",
+            "points": capping_pts,
+            "reason": f"Cumulative raw risk points ({raw_score} pts) fell below 0; floored at 0."
+        })
 
     if final_score >= 70:
         risk_level = "CRITICAL"
-        explanation = "High risk change set with wide blast radius, public API modifications, or entry points affected without test coverage."
+        explanation = "Critical heuristic risk priority: broad blast radius, public API modifications, or entry points affected without test coverage."
     elif final_score >= 45:
         risk_level = "HIGH"
-        explanation = "Elevated risk change set impacting multiple dependent components or shared contracts."
+        explanation = "High heuristic risk priority: elevated impact affecting multiple dependent components or shared contracts."
     elif final_score >= 25 or is_any_public_api_modified or has_unresolved_dependencies:
         risk_level = "MEDIUM"
         if is_any_public_api_modified:
-            explanation = "Moderate risk: public contracts or exported symbols were modified, requiring verification across consumers."
+            explanation = "Moderate heuristic risk priority: public contracts or exported symbols were modified, requiring verification across consumers."
         elif has_unresolved_dependencies:
-            explanation = "Moderate risk: dynamic or unresolved dependencies detected; actual blast radius may extend beyond static graph."
+            explanation = "Moderate heuristic risk priority: dynamic or unresolved dependencies detected; actual blast radius may extend beyond static graph."
         else:
-            explanation = "Moderate, localized impact with defined dependents or existing test coverage."
+            explanation = "Moderate heuristic risk priority: localized impact with defined dependents or existing test coverage."
     else:
         risk_level = "LOW"
-        explanation = "Low risk change set with minimal or isolated downstream dependencies."
+        explanation = "Low heuristic risk priority: minimal or isolated downstream dependencies with low blast radius."
 
     return {
         "risk_level": risk_level,
         "score": final_score,
+        "raw_score": raw_score,
         "factors": factors,
         "explanation": explanation,
         "summary_headline": explanation
@@ -849,18 +867,27 @@ async def analyze_change_set(
 
     changed_paths_set = {f["path"] for f in normalized_changed_files}
 
+    # Record inter-changed-file imports (changed files that import one another)
+    for cf in normalized_changed_files:
+        cf_path = cf["path"]
+        file_ast = parsed_analysis.get(cf_path, {})
+        inter_imports = []
+        for imp in file_ast.get("imports", []):
+            resolved = resolve_import_specifier(cf_path, imp["specifier"], all_repo_paths)
+            if resolved and resolved in changed_paths_set and resolved != cf_path:
+                inter_imports.append(resolved)
+        cf["imports_from_changed_files"] = sorted(list(set(inter_imports)))
+
     for cf in normalized_changed_files:
         src_path = cf["path"]
         cf_syms = cf["changed_symbols"]
 
         direct_importers = importers_graph.get(src_path, [])
         direct_paths_for_this_file = set()
+        changed_hops_to_queue = []
 
         for imp in direct_importers:
             imp_path = imp["importer_path"]
-            # Exclude files that are themselves in the proposed change set
-            if imp_path in changed_paths_set:
-                continue
 
             # Symbol matching: if changed symbols are identified, check if importer consumes them
             matches_symbol = True
@@ -873,6 +900,12 @@ async def analyze_change_set(
 
             # If symbol matches or if module-level import changed
             if matches_symbol or not cf_syms:
+                if imp_path in changed_paths_set:
+                    # File is in the change set: exclude from downstream dependent counts,
+                    # but queue as an intermediate hop so downstream consumers preserve causality.
+                    changed_hops_to_queue.append((imp_path, [src_path, imp_path], 1))
+                    continue
+
                 direct_paths_for_this_file.add(imp_path)
 
                 cause_entry = {
@@ -916,11 +949,11 @@ async def analyze_change_set(
                         "status": "suggested_not_executed"
                     }
 
-        # Transitive Traversal (BFS) starting from direct dependents
-        visited: Set[str] = {src_path}.union(direct_paths_for_this_file)
+        # Transitive Traversal (BFS) starting from direct dependents and changed hops
+        visited: Set[str] = {src_path}.union(direct_paths_for_this_file).union({h[0] for h in changed_hops_to_queue})
         queue: List[Tuple[str, List[str], int]] = [
             (dp, [src_path, dp], 1) for dp in direct_paths_for_this_file
-        ]
+        ] + changed_hops_to_queue
 
         while queue:
             curr_p, path_chain, depth = queue.pop(0)
@@ -929,50 +962,52 @@ async def analyze_change_set(
 
             for down in importers_graph.get(curr_p, []):
                 down_p = down["importer_path"]
-                if down_p not in visited and down_p not in changed_paths_set:
+                if down_p not in visited:
                     visited.add(down_p)
                     new_chain = path_chain + [down_p]
                     new_depth = depth + 1
 
-                    cause_entry = {
-                        "changed_file": src_path,
-                        "changed_symbols": cf_syms,
-                        "relationship": "transitive",
-                        "depth": new_depth,
-                        "import_line": down["line_number"]
-                    }
-
-                    if down_p not in merged_map:
-                        merged_map[down_p] = {
-                            "path": down_p,
-                            "file_id": down["file_id"],
+                    if down_p not in changed_paths_set:
+                        cause_entry = {
+                            "changed_file": src_path,
+                            "changed_symbols": cf_syms,
                             "relationship": "transitive",
-                            "min_depth": new_depth,
-                            "caused_by": [cause_entry],
-                            "imported_symbols": list(set(down["imported_symbols"])),
-                            "import_lines": [down["line_number"]],
-                            "dependency_path": new_chain
-                        }
-                    else:
-                        rec = merged_map[down_p]
-                        rec["caused_by"].append(cause_entry)
-                        if new_depth < rec["min_depth"]:
-                            rec["min_depth"] = new_depth
-                            rec["dependency_path"] = new_chain
-                        rec["imported_symbols"] = list(set(rec["imported_symbols"]).union(down["imported_symbols"]))
-                        if down["line_number"] not in rec["import_lines"]:
-                            rec["import_lines"].append(down["line_number"])
-
-                    if ENTRY_POINT_PATTERN.search(down_p):
-                        entry_points_affected_set.add(down_p)
-
-                    if TEST_PATTERN.search(down_p):
-                        suggested_tests_map[down_p] = {
-                            "path": down_p,
-                            "reason": f"Transitively exercises components affected by `{src_path.split('/')[-1]}`",
-                            "status": "suggested_not_executed"
+                            "depth": new_depth,
+                            "import_line": down["line_number"]
                         }
 
+                        if down_p not in merged_map:
+                            merged_map[down_p] = {
+                                "path": down_p,
+                                "file_id": down["file_id"],
+                                "relationship": "transitive",
+                                "min_depth": new_depth,
+                                "caused_by": [cause_entry],
+                                "imported_symbols": list(set(down["imported_symbols"])),
+                                "import_lines": [down["line_number"]],
+                                "dependency_path": new_chain
+                            }
+                        else:
+                            rec = merged_map[down_p]
+                            rec["caused_by"].append(cause_entry)
+                            if new_depth < rec["min_depth"]:
+                                rec["min_depth"] = new_depth
+                                rec["dependency_path"] = new_chain
+                            rec["imported_symbols"] = list(set(rec["imported_symbols"]).union(down["imported_symbols"]))
+                            if down["line_number"] not in rec["import_lines"]:
+                                rec["import_lines"].append(down["line_number"])
+
+                        if ENTRY_POINT_PATTERN.search(down_p):
+                            entry_points_affected_set.add(down_p)
+
+                        if TEST_PATTERN.search(down_p):
+                            suggested_tests_map[down_p] = {
+                                "path": down_p,
+                                "reason": f"Transitively exercises components affected by `{src_path.split('/')[-1]}`",
+                                "status": "suggested_not_executed"
+                            }
+
+                    # Enqueue down_p to continue propagation
                     queue.append((down_p, new_chain, new_depth))
 
     # Format merged dependents list

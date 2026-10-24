@@ -515,3 +515,293 @@ def test_fallback_static_explanation_preserves_static_findings():
     assert fallback["component_impacts"][0]["component"] == "src/components/poll/DeletePoll.tsx"
     assert "poll.test.ts" in fallback["verification_checklist"][0]
 
+
+def test_risk_factor_arithmetic_always_equals_final_score():
+    """
+    Tests that the sum of factor points always mathematically equals final_score.
+    Validates normal range [0, 100], capping of scores > 100, flooring of scores < 0, and zero.
+    """
+    # 1. Normal Range: e.g. 2 direct (+10), 1 transitive (+5), public API (+25), entry points (+20), test gap (+15), unresolved (+10) = 85
+    risk_normal = calculate_risk_prioritization(
+        changed_files=[{"path": "src/api.ts", "change_type": "modified"}],
+        direct_dependents_count=2,
+        transitive_dependents_count=1,
+        total_blast_radius=3,
+        is_any_public_api_modified=True,
+        entry_points_affected=["pages/index.tsx"],
+        suggested_tests=[],
+        has_unresolved_dependencies=True
+    )
+    factor_sum_normal = sum(f["points"] for f in risk_normal["factors"])
+    assert factor_sum_normal == risk_normal["score"] == 85
+    assert risk_normal["raw_score"] == 85
+    assert risk_normal["risk_level"] == "CRITICAL"
+
+    # 2. Score Capped at 100: Raw score = 40 + 20 + 25 + 20 + 15 + 10 = 130
+    risk_capped = calculate_risk_prioritization(
+        changed_files=[{"path": "src/core.ts", "change_type": "modified"}],
+        direct_dependents_count=10,        # +40
+        transitive_dependents_count=5,     # +20
+        total_blast_radius=15,
+        is_any_public_api_modified=True,   # +25
+        entry_points_affected=["pages/api/a.ts", "pages/api/b.ts"], # +20
+        suggested_tests=[],                # +15 (gap)
+        has_unresolved_dependencies=True   # +10
+    )
+    factor_sum_capped = sum(f["points"] for f in risk_capped["factors"])
+    assert risk_capped["raw_score"] == 130
+    assert risk_capped["score"] == 100
+    assert factor_sum_capped == 100
+    # Must have explicit Scale Boundary factor
+    boundary_factor = next((f for f in risk_capped["factors"] if "Scale Boundary" in f["factor"]), None)
+    assert boundary_factor is not None
+    assert boundary_factor["points"] == -30
+
+    # 3. Score Floored at 0: e.g. 0 direct, 0 transitive, test bonus (-10) -> raw_score = -10
+    risk_floored = calculate_risk_prioritization(
+        changed_files=[{"path": "src/util.ts", "change_type": "modified"}],
+        direct_dependents_count=0,
+        transitive_dependents_count=0,
+        total_blast_radius=1,
+        is_any_public_api_modified=False,
+        entry_points_affected=[],
+        suggested_tests=[{"path": "tests/util.test.ts"}], # -10
+        has_unresolved_dependencies=False
+    )
+    factor_sum_floored = sum(f["points"] for f in risk_floored["factors"])
+    assert risk_floored["raw_score"] == -10
+    assert risk_floored["score"] == 0
+    assert factor_sum_floored == 0
+    floor_factor = next((f for f in risk_floored["factors"] if "Scale Boundary" in f["factor"]), None)
+    assert floor_factor is not None
+    assert floor_factor["points"] == 10
+
+    # 4. Zero Impact: raw_score = 0
+    risk_zero = calculate_risk_prioritization(
+        changed_files=[{"path": "src/local.ts", "change_type": "modified"}],
+        direct_dependents_count=0,
+        transitive_dependents_count=0,
+        total_blast_radius=0,
+        is_any_public_api_modified=False,
+        entry_points_affected=[],
+        suggested_tests=[],
+        has_unresolved_dependencies=False
+    )
+    assert risk_zero["raw_score"] == 0
+    assert risk_zero["score"] == 0
+    assert sum(f["points"] for f in risk_zero["factors"]) == 0
+    assert risk_zero["risk_level"] == "LOW"
+
+
+def test_score_boundaries_and_classification_thresholds():
+    """Validates classification thresholds across score ranges."""
+    # Score 70 -> CRITICAL
+    r70 = calculate_risk_prioritization([], 8, 2, 10, False, [], [{"path": "t.ts"}], False) # 40 + 10 - 10 = 40 (HIGH)
+    r_crit = calculate_risk_prioritization([], 8, 4, 12, True, ["pages/a.ts"], [], False) # 40 + 20 + 25 + 20 + 15 = 120 -> 100 (CRITICAL)
+    assert r_crit["risk_level"] == "CRITICAL"
+    assert r_crit["score"] >= 70
+
+    # Score in [45, 69] -> HIGH
+    r_high = calculate_risk_prioritization([], 3, 2, 5, True, [], [{"path": "t.ts"}], False) # 25 + 10 + 25 - 10 = 50 (HIGH)
+    assert r_high["risk_level"] == "HIGH"
+    assert 45 <= r_high["score"] < 70
+
+    # Score in [25, 44] -> MEDIUM
+    r_med = calculate_risk_prioritization([], 1, 0, 1, False, ["pages/home.tsx"], [], False) # 10 + 20 + 15 = 45 -> HIGH, let's test 10 + 20 - 10 = 20 + public_api -> MEDIUM
+    r_med2 = calculate_risk_prioritization([], 1, 0, 1, True, [], [{"path": "t.ts"}], False) # 10 + 25 - 10 = 25 (MEDIUM)
+    assert r_med2["risk_level"] == "MEDIUM"
+    assert 25 <= r_med2["score"] < 45
+
+
+@pytest.mark.asyncio
+async def test_node_reachable_through_both_direct_and_transitive_paths(db_session, test_user_a):
+    """
+    Test scenario where a node (File C) is directly imported by Changed File A,
+    and also transitively reached from Changed File B -> File Y -> File C.
+    Asserts:
+    - File C appears EXACTLY ONCE in merged_dependents.
+    - min_depth == 1 (direct path dominates).
+    - relationship == 'direct'.
+    - dependency_path is length 2 (1 hop).
+    - caused_by contains both causes with correct depths.
+    """
+    repo = Repository(
+        id=uuid.uuid4(),
+        user_id=test_user_a.id,
+        name="multi-path-repo",
+        status="indexed"
+    )
+    db_session.add(repo)
+    await db_session.flush()
+
+    # Changed File A: src/models/poll.ts
+    f_a = File(
+        repository_id=repo.id,
+        path="src/models/poll.ts",
+        language="TypeScript",
+        size=150,
+        content="export interface Poll { id: string; title: string; }"
+    )
+    # Changed File B: src/utils/api.ts
+    f_b = File(
+        repository_id=repo.id,
+        path="src/utils/api.ts",
+        language="TypeScript",
+        size=150,
+        content="export function fetchPoll(): string { return 'ok'; }"
+    )
+    # Intermediate File Y: src/helpers/poll_helper.ts (imports fetchPoll from B)
+    f_y = File(
+        repository_id=repo.id,
+        path="src/helpers/poll_helper.ts",
+        language="TypeScript",
+        size=200,
+        content="import { fetchPoll } from '../utils/api';\nexport function getFormattedPoll() { return fetchPoll(); }"
+    )
+    # Target File C: src/components/card.tsx (imports Poll directly from A, and getFormattedPoll from Y)
+    f_c = File(
+        repository_id=repo.id,
+        path="src/components/card.tsx",
+        language="TypeScript",
+        size=250,
+        content="import { Poll } from '../models/poll';\nimport { getFormattedPoll } from '../helpers/poll_helper';\nexport const Card = () => null;"
+    )
+
+    db_session.add_all([f_a, f_b, f_y, f_c])
+    await db_session.commit()
+
+    diff = """diff --git a/src/models/poll.ts b/src/models/poll.ts
+--- a/src/models/poll.ts
++++ b/src/models/poll.ts
+@@ -1,2 +1,3 @@
+ export interface Poll { id: string; title: string;
++  archived?: boolean;
+ }
+diff --git a/src/utils/api.ts b/src/utils/api.ts
+--- a/src/utils/api.ts
++++ b/src/utils/api.ts
+@@ -1,2 +1,3 @@
+-export function fetchPoll(): string { return 'ok'; }
++export function fetchPoll(secret?: string): string { return 'ok'; }
+"""
+
+    res = await analyze_change_set(
+        db=db_session,
+        repo_id=repo.id,
+        user_id=test_user_a.id,
+        diff_text=diff,
+        max_depth=3,
+        include_ai_explanation=False
+    )
+
+    merged = res["merged_dependents"]
+    c_records = [d for d in merged if d["path"] == "src/components/card.tsx"]
+    assert len(c_records) == 1, "File C must appear exactly once in merged_dependents"
+
+    card = c_records[0]
+    assert card["min_depth"] == 1, "Direct import depth (1) must dominate transitive depth (2)"
+    assert card["relationship"] == "direct"
+    assert card["dependency_path"] == ["src/models/poll.ts", "src/components/card.tsx"]
+    assert len(card["dependency_path"]) - 1 == card["min_depth"]
+
+    # Verify both causal records are preserved
+    causes = card["caused_by"]
+    assert len(causes) >= 2
+    cause_files = [c["changed_file"] for c in causes]
+    assert "src/models/poll.ts" in cause_files
+    assert "src/utils/api.ts" in cause_files
+
+
+@pytest.mark.asyncio
+async def test_changed_files_that_import_one_another(db_session, test_user_a):
+    """
+    Test scenario where Changed File B directly imports Changed File A.
+    Asserts:
+    - Neither Changed File A nor Changed File B appears in merged_dependents.
+    - Changed File B records 'imports_from_changed_files': ['src/models/poll.ts'].
+    - Downstream File C that imports B is in merged_dependents and records causality.
+    """
+    repo = Repository(
+        id=uuid.uuid4(),
+        user_id=test_user_a.id,
+        name="inter-changed-repo",
+        status="indexed"
+    )
+    db_session.add(repo)
+    await db_session.flush()
+
+    # Changed File A: src/models/poll.ts
+    f_a = File(
+        repository_id=repo.id,
+        path="src/models/poll.ts",
+        language="TypeScript",
+        size=150,
+        content="export interface Poll { id: string; }"
+    )
+    # Changed File B: src/utils/server.ts (imports Poll from A!)
+    f_b = File(
+        repository_id=repo.id,
+        path="src/utils/server.ts",
+        language="TypeScript",
+        size=200,
+        content="import { Poll } from '../models/poll';\nexport function deletePoll(id: string): void {}"
+    )
+    # Downstream File C: src/components/del.tsx (imports deletePoll from B)
+    f_c = File(
+        repository_id=repo.id,
+        path="src/components/del.tsx",
+        language="TypeScript",
+        size=180,
+        content="import { deletePoll } from '../utils/server';\nexport const DelBtn = () => null;"
+    )
+
+    db_session.add_all([f_a, f_b, f_c])
+    await db_session.commit()
+
+    diff = """diff --git a/src/models/poll.ts b/src/models/poll.ts
+--- a/src/models/poll.ts
++++ b/src/models/poll.ts
+@@ -1,2 +1,3 @@
+ export interface Poll { id: string;
++  archived?: boolean;
+ }
+diff --git a/src/utils/server.ts b/src/utils/server.ts
+--- a/src/utils/server.ts
++++ b/src/utils/server.ts
+@@ -1,3 +1,4 @@
+ import { Poll } from '../models/poll';
+-export function deletePoll(id: string): void {}
++export function deletePoll(id: string, force?: boolean): void {}
+"""
+
+    res = await analyze_change_set(
+        db=db_session,
+        repo_id=repo.id,
+        user_id=test_user_a.id,
+        diff_text=diff,
+        max_depth=3,
+        include_ai_explanation=False
+    )
+
+    # 1. Changed files verification
+    changed_paths = [cf["path"] for cf in res["changed_files"]]
+    assert "src/models/poll.ts" in changed_paths
+    assert "src/utils/server.ts" in changed_paths
+
+    # 2. Inter-changed-file imports tracking
+    server_cf = next(cf for cf in res["changed_files"] if cf["path"] == "src/utils/server.ts")
+    assert "src/models/poll.ts" in server_cf.get("imports_from_changed_files", [])
+
+    # 3. Neither changed file is in merged_dependents
+    merged_paths = [d["path"] for d in res["merged_dependents"]]
+    assert "src/models/poll.ts" not in merged_paths
+    assert "src/utils/server.ts" not in merged_paths
+
+    # 4. Downstream file C is in merged_dependents
+    assert "src/components/del.tsx" in merged_paths
+    del_dep = next(d for d in res["merged_dependents"] if d["path"] == "src/components/del.tsx")
+    assert del_dep["relationship"] == "direct"
+    assert del_dep["min_depth"] == 1
+    assert len(del_dep["dependency_path"]) - 1 == del_dep["min_depth"]
+
+

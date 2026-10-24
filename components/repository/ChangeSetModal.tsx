@@ -399,15 +399,20 @@ export default function ChangeSetModal({
               <div className="flex items-center gap-4">
                 <div className={`px-3 py-1.5 rounded-[10px] border font-bold text-[14px] flex items-center gap-2 ${getRiskBadge(data.risk_prioritization.risk_level)}`}>
                   <ShieldAlert size={18} />
-                  <span>{data.risk_prioritization.risk_level} RISK</span>
+                  <span>{data.risk_prioritization.risk_level}</span>
                   <span className="text-[12px] font-mono opacity-80">({data.risk_prioritization.score}/100)</span>
                 </div>
                 <div>
-                  <h4 className="text-[14px] font-semibold text-[var(--primary-text)]">
-                    {data.risk_prioritization.summary_headline}
-                  </h4>
-                  <p className="text-[12px] text-[var(--secondary-text)]">
-                    {data.summary.total_blast_radius} affected files ({data.summary.direct_dependents_count} direct, {data.summary.transitive_dependents_count} transitive) across {data.summary.changed_files_count} changed files.
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-[14px] font-semibold text-[var(--primary-text)]">
+                      {data.risk_prioritization.summary_headline}
+                    </h4>
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--surface-hover)] text-[var(--secondary-text)] border border-[var(--border)]">
+                      Heuristic Priority Index
+                    </span>
+                  </div>
+                  <p className="text-[12px] text-[var(--secondary-text)] mt-0.5">
+                    {data.summary.total_blast_radius} affected downstream file(s) ({data.summary.direct_dependents_count} direct, {data.summary.transitive_dependents_count} transitive) across {data.summary.changed_files_count} changed file(s).
                   </p>
                 </div>
               </div>
@@ -432,7 +437,9 @@ export default function ChangeSetModal({
                     title={f.reason}
                     className="flex-shrink-0 px-2 py-0.5 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[var(--primary-text)] flex items-center gap-1"
                   >
-                    <span className="font-semibold text-indigo-400">+{f.points}</span>
+                    <span className={`font-semibold ${f.points < 0 ? "text-emerald-400" : "text-indigo-400"}`}>
+                      {f.points > 0 ? `+${f.points}` : f.points}
+                    </span>
                     <span>{f.factor}</span>
                   </span>
                 ))}
@@ -643,6 +650,19 @@ export default function ChangeSetModal({
                             {cf.changed_symbols.map((sym, sIdx) => (
                               <span key={sIdx} className="px-2 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] font-mono text-[11px] text-indigo-300">
                                 {sym}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {cf.imports_from_changed_files && cf.imports_from_changed_files.length > 0 && (
+                        <div className="flex items-center gap-1.5 mt-1">
+                          <span className="text-[11px] text-[var(--secondary-text)]">Imports from Changed Files:</span>
+                          <div className="flex flex-wrap gap-1">
+                            {cf.imports_from_changed_files.map((p, pIdx) => (
+                              <span key={pIdx} className="px-2 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 font-mono text-[11px] text-purple-300">
+                                {p.split("/").pop()}
                               </span>
                             ))}
                           </div>

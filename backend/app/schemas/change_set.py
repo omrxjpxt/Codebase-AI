@@ -23,7 +23,8 @@ class RiskFactor(BaseModel):
 
 class RiskPrioritization(BaseModel):
     risk_level: str = Field(..., description="CRITICAL, HIGH, MEDIUM, or LOW")
-    score: int = Field(..., description="Deterministic impact risk score (0-100)")
+    score: int = Field(..., description="Deterministic heuristic priority index (0-100)")
+    raw_score: Optional[int] = Field(None, description="Unclamped cumulative points before 0-100 boundary enforcement")
     factors: List[RiskFactor] = Field(default_factory=list)
     explanation: str
     summary_headline: Optional[str] = None
@@ -36,6 +37,7 @@ class ChangedFileDetail(BaseModel):
     modified_lines_count: int = 0
     is_public_api_modified: bool = False
     diff_snippet: Optional[str] = None
+    imports_from_changed_files: List[str] = Field(default_factory=list, description="Other changed files directly imported by this file")
 
 
 class ImpactCause(BaseModel):
