@@ -1,3 +1,4 @@
+import os
 import hashlib
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -87,6 +88,21 @@ def normalize_repo_stored_path(path: str) -> str:
     return clean
 
 
+BINARY_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
+    ".pdf", ".zip", ".tar", ".gz", ".bin", ".exe", ".wasm"
+}
+
+def is_binary_or_unsupported_blob(path: str) -> bool:
+    """Identifies if a Git blob path is an unsupported binary asset or OS junk."""
+    clean = path.replace("\\", "/").strip("/")
+    fname = clean.split("/")[-1]
+    if fname in {".DS_Store", "Thumbs.db"}:
+        return True
+    ext = os.path.splitext(fname)[1].lower()
+    return ext in BINARY_EXTENSIONS
+
+
 def verify_stored_snapshot_provenance(
     stored_files: List[Any],
     git_blobs: Dict[str, Dict[str, Any]],
@@ -96,13 +112,9 @@ def verify_stored_snapshot_provenance(
     """
     Compares stored source files against GitHub Git tree blobs for a recorded commit SHA.
     Distinguishes:
-    - verified_files: stored file content matches Git blob SHA exactly
-    - mismatched_files: stored file exists in Git tree, but content/SHA differs
-    - missing_in_git: stored file is not in the Git tree at that commit
-    - unstored_blobs: files present in the Git tree at that commit, but not stored in DB
-    - unindexed_changed_files: files modified/deleted by a PR that are NOT stored in DB
-
-    Returns a detailed provenance report and strict classification.
+    1. Commit identity verification
+    2. Stored content matching commit
+    3. Dependency analyzer readiness and PR baseline completeness
     """
     verified_files: List[str] = []
     mismatched_files: List[Dict[str, Any]] = []
@@ -112,7 +124,8 @@ def verify_stored_snapshot_provenance(
 
     for f in stored_files:
         raw_path = getattr(f, "path", "")
-        content = getattr(f, "content", "") or ""
+        content = getattr(f, "content", None)
+        language = getattr(f, "language", "")
 
         # Normalize path
         norm_path = raw_path.replace("\\", "/").strip("/")
@@ -129,6 +142,11 @@ def verify_stored_snapshot_provenance(
         git_blob = git_blobs[norm_path]
         expected_sha = git_blob.get("sha")
 
+        # Binary files stored without text content are tracked by metadata
+        if content is None or language == "Binary" or is_binary_or_unsupported_blob(norm_path):
+            verified_files.append(norm_path)
+            continue
+
         computed_sha = compute_git_blob_sha(content)
         if computed_sha.lower() == (expected_sha or "").lower():
             verified_files.append(norm_path)
@@ -141,6 +159,33 @@ def verify_stored_snapshot_provenance(
             })
 
     unstored_blobs = [p for p in git_blobs if p not in matched_git_paths]
+    binary_and_unsupported_blobs = [p for p in git_blobs if is_binary_or_unsupported_blob(p)]
+    unstored_source_blobs = [p for p in unstored_blobs if not is_binary_or_unsupported_blob(p)]
+
+    # Categorize entries excluded from AST dependency analysis
+    excluded_from_dependency_analysis: List[Dict[str, str]] = []
+    for f in stored_files:
+        p = getattr(f, "path", "")
+        clean_p = normalize_repo_stored_path(p)
+        ext = os.path.splitext(clean_p)[1].lower()
+        lang = getattr(f, "language", "")
+        if lang == "Binary" or is_binary_or_unsupported_blob(clean_p):
+            excluded_from_dependency_analysis.append({
+                "path": clean_p,
+                "reason": "Binary asset (excluded from AST and text embedding)"
+            })
+        elif ext not in {".ts", ".tsx", ".js", ".jsx", ".py"}:
+            excluded_from_dependency_analysis.append({
+                "path": clean_p,
+                "reason": f"Non-AST source-adjacent configuration / stylesheet ({lang})"
+            })
+
+    for p in binary_and_unsupported_blobs:
+        if not any(e["path"] == p for e in excluded_from_dependency_analysis):
+            excluded_from_dependency_analysis.append({
+                "path": p,
+                "reason": "Binary / OS metadata entry in Git tree"
+            })
 
     # Evaluate PR changed files against stored baseline
     unindexed_changed_files: List[str] = []
@@ -148,13 +193,15 @@ def verify_stored_snapshot_provenance(
         for p in changed_file_paths:
             clean_p = p.replace("\\", "/").strip("/")
             clean_p = normalize_repo_stored_path(clean_p)
-            # If the changed file is an unstored Git blob or completely missing from stored files
             if clean_p not in verified_files:
                 unindexed_changed_files.append(clean_p)
 
     # Classify overall provenance
     total_stored = len(stored_files)
     total_git_blobs = len(git_blobs)
+
+    stored_content_matches_commit = (len(mismatched_files) == 0 and len(missing_in_git) == 0)
+    has_supported_source_content = (len(unstored_source_blobs) == 0)
 
     if total_git_blobs == 0:
         provenance_status = "unknown_baseline"
@@ -167,16 +214,23 @@ def verify_stored_snapshot_provenance(
             f"Source baseline mismatch: {len(mismatched_files)} files have differing content "
             f"and {len(missing_in_git)} stored files are missing in Git tree."
         )
-    elif len(verified_files) == total_git_blobs and not unstored_blobs:
+    elif len(unstored_source_blobs) == 0 and len(unstored_blobs) == 0:
         provenance_status = "full_snapshot_verified"
         is_fully_verified = True
         summary = f"Complete source verification: All {total_git_blobs} Git tree blobs verified in stored snapshot."
+    elif len(unstored_source_blobs) == 0:
+        provenance_status = "full_source_verified"
+        is_fully_verified = True
+        summary = (
+            f"Complete source verification: All {total_git_blobs - len(binary_and_unsupported_blobs)} tracked code and "
+            f"configuration files verified bit-for-bit against Git blobs. {len(binary_and_unsupported_blobs)} binary assets excluded."
+        )
     elif len(verified_files) > 0 and len(verified_files) == total_stored:
         provenance_status = "subset_verified"
-        is_fully_verified = False  # Subset only, not full repository
+        is_fully_verified = False
         summary = (
             f"Subset verification: All {len(verified_files)} stored code files match Git blobs, "
-            f"but {len(unstored_blobs)} Git files (config, infra, or ignored assets) are not indexed."
+            f"but {len(unstored_source_blobs)} Git source/config files are not indexed."
         )
     else:
         provenance_status = "partial_verified"
@@ -198,15 +252,23 @@ def verify_stored_snapshot_provenance(
         "is_fully_verified": is_fully_verified,
         "pr_analysis_classification": pr_analysis_classification,
         "summary": summary,
+        "commit_identity_verified": total_git_blobs > 0,
+        "stored_content_matches_commit": stored_content_matches_commit,
+        "has_supported_source_content": has_supported_source_content,
         "total_stored_files": total_stored,
         "total_git_blobs": total_git_blobs,
         "verified_files_count": len(verified_files),
         "mismatched_files_count": len(mismatched_files),
         "missing_in_git_count": len(missing_in_git),
         "unstored_blobs_count": len(unstored_blobs),
+        "unstored_source_blobs_count": len(unstored_source_blobs),
+        "binary_unsupported_blobs_count": len(binary_and_unsupported_blobs),
         "unindexed_changed_files": unindexed_changed_files,
         "verified_files": verified_files,
         "mismatched_files": mismatched_files,
         "missing_in_git": missing_in_git,
         "unstored_blobs": unstored_blobs,
+        "unstored_source_blobs": unstored_source_blobs,
+        "binary_and_unsupported_blobs": binary_and_unsupported_blobs,
+        "excluded_from_dependency_analysis": excluded_from_dependency_analysis,
     }

@@ -6,10 +6,16 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-IGNORE_DIRS = {"node_modules", ".git", "dist", "build", "coverage", "__pycache__", ".next"}
+IGNORE_DIRS = {
+    "node_modules", ".git", "dist", "build", "coverage", 
+    "__pycache__", ".next", "__MACOSX", ".turbo", ".cache"
+}
+
 SUPPORTED_EXTENSIONS = {
     ".py": "Python",
     ".js": "JavaScript",
+    ".mjs": "JavaScript",
+    ".cjs": "JavaScript",
     ".ts": "TypeScript",
     ".tsx": "TypeScript",
     ".jsx": "JavaScript",
@@ -19,7 +25,50 @@ SUPPORTED_EXTENSIONS = {
     ".md": "Markdown",
     ".html": "HTML",
     ".css": "CSS",
+    ".scss": "SCSS",
+    ".sass": "Sass",
+    ".less": "Less",
+    ".yaml": "YAML",
+    ".yml": "YAML",
+    ".sh": "Shell",
+    ".bash": "Shell",
+    ".sql": "SQL",
+    ".toml": "TOML",
+    ".ini": "INI",
+    ".svg": "SVG",
+    ".xml": "XML",
+    ".txt": "Text",
 }
+
+SPECIAL_FILENAMES = {
+    "Dockerfile": "Dockerfile",
+    "compose.yaml": "YAML",
+    "compose.yml": "YAML",
+    "docker-compose.yaml": "YAML",
+    "docker-compose.yml": "YAML",
+    "Makefile": "Makefile",
+    "LICENSE": "Text",
+    ".dockerignore": "Dockerignore",
+    ".gitignore": "Gitignore",
+    ".eslintignore": "Eslintignore",
+    ".eslintrc.js": "JavaScript",
+    ".eslintrc.json": "JSON",
+    ".eslintrc.yaml": "YAML",
+    ".eslintrc.yml": "YAML",
+    ".eslintrc": "JSON",
+    ".env.example": "Configuration",
+    ".env": "Configuration",
+    ".prettierrc": "JSON",
+    ".prettierignore": "Text",
+}
+
+BINARY_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
+    ".pdf", ".zip", ".tar", ".gz", ".bin", ".exe", ".wasm"
+}
+
+ALLOWED_DOTDIRS = {".github", ".vscode"}
+ALLOWED_DOTFILES = set(SPECIAL_FILENAMES.keys())
 
 MAX_FILE_SIZE_BYTES = 200 * 1024 * 1024  # 200MB max per file
 MAX_TOTAL_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500MB total
@@ -102,7 +151,8 @@ def normalize_file_path(rel_path: str, wrapper_dir: str | None = None) -> str:
     - Strips the detected archive wrapper directory segment if present.
     - Strips leading and trailing slashes.
     """
-    normalized = rel_path.replace('\\', '/').strip('/')
+    normalized = rel_path.replace('\\', '/')
+    normalized = normalized.lstrip('./').strip('/')
     if wrapper_dir:
         wrapper_prefix = f"{wrapper_dir.strip('/')}/"
         if normalized.startswith(wrapper_prefix):
@@ -113,14 +163,27 @@ def is_ignored_path(path: str) -> bool:
     normalized = path.replace('\\', '/')
     parts = normalized.split('/')
     for part in parts:
-        if part in IGNORE_DIRS or part.startswith('.'):
-            if part not in {".env.example", ".gitignore"}:
+        if part in IGNORE_DIRS:
+            return True
+        if part in {".DS_Store", "Thumbs.db"}:
+            return True
+        if part.startswith('.'):
+            if part not in ALLOWED_DOTFILES and part not in ALLOWED_DOTDIRS:
                 return True
     return False
 
 def detect_language(filename: str) -> str | None:
+    if filename in SPECIAL_FILENAMES:
+        return SPECIAL_FILENAMES[filename]
+    if filename.endswith(".d.ts"):
+        return "TypeScript"
     _, ext = os.path.splitext(filename)
-    return SUPPORTED_EXTENSIONS.get(ext.lower())
+    ext_lower = ext.lower()
+    if ext_lower in SUPPORTED_EXTENSIONS:
+        return SUPPORTED_EXTENSIONS[ext_lower]
+    if ext_lower in BINARY_EXTENSIONS:
+        return "Binary"
+    return None
 
 def extract_and_scan_zip(zip_filepath: str) -> list[dict]:
     extracted_files = []
@@ -182,7 +245,10 @@ def extract_and_scan_zip(zip_filepath: str) -> list[dict]:
         # 3. Scan extracted files
         for root, dirs, files in os.walk(temp_dir):
             # Filter directories in-place to avoid walking into ignored ones
-            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and not d.startswith('.')]
+            dirs[:] = [
+                d for d in dirs 
+                if d not in IGNORE_DIRS and (not d.startswith('.') or d in ALLOWED_DOTDIRS)
+            ]
             
             for file in files:
                 file_path = os.path.join(root, file)
@@ -198,18 +264,25 @@ def extract_and_scan_zip(zip_filepath: str) -> list[dict]:
                 if not language:
                     continue
                     
-                try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        content = f.read()
-                except UnicodeDecodeError:
-                    continue  # Skip non-text/binary files
-                    
                 size = os.path.getsize(file_path)
+                is_binary = (language == "Binary")
+                content = None
+                
+                if not is_binary:
+                    try:
+                        with open(file_path, 'r', encoding='utf-8', newline='') as f:
+                            content = f.read()
+                    except UnicodeDecodeError:
+                        language = "Binary"
+                        is_binary = True
+                        content = None
+                    
                 extracted_files.append({
                     "path": rel_path,
                     "language": language,
                     "size": size,
-                    "content": content
+                    "content": content,
+                    "is_binary": is_binary
                 })
                 
     return extracted_files

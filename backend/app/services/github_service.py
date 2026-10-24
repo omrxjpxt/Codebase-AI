@@ -105,7 +105,7 @@ def get_effective_github_token(
 
     # Server-wide token fallback is only permitted if explicitly authorized
     if allow_server_fallback:
-        server_token = getattr(settings, "GITHUB_TOKEN", None) or os.environ.get("GITHUB_TOKEN")
+        server_token = os.environ.get("GITHUB_TOKEN") or getattr(settings, "GITHUB_TOKEN", None)
         if server_token and server_token.strip():
             return server_token.strip()
 

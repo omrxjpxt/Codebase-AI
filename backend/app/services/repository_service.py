@@ -215,8 +215,51 @@ async def generate_embeddings_for_repo(repo_id: uuid.UUID, max_chunks: Optional[
             total_to_process = len(chunks)
             logger.info(f"Starting batch embedding generation for repo {repo_id}: {total_to_process} chunks to embed (bounded={max_chunks is not None}).")
 
-            for i in range(0, total_to_process, BATCH_SIZE):
-                batch = chunks[i:i + BATCH_SIZE]
+            # Safe Embedding Reuse:
+            # Check if any chunks have identical content with valid embeddings matching settings.EMBEDDING_MODEL
+            # already persisted in PostgreSQL (e.g. from prior matching repository snapshots).
+            chunks_to_embed = []
+            reused_count = 0
+
+            chunk_contents = list({c.content for c in chunks if c.content})
+            existing_embeddings: dict[str, list] = {}
+            if chunk_contents:
+                # Query in batches of 500 to avoid excessive IN list parameter length
+                for batch_idx in range(0, len(chunk_contents), 500):
+                    batch_subset = chunk_contents[batch_idx:batch_idx + 500]
+                    existing_stmt = (
+                        select(Chunk.content, Chunk.embedding)
+                        .where(
+                            Chunk.content.in_(batch_subset),
+                            Chunk.embedding.isnot(None),
+                            Chunk.embedding_model == settings.EMBEDDING_MODEL,
+                            Chunk.repository_id != repo_id
+                        )
+                    )
+                    existing_res = await db.execute(existing_stmt)
+                    for row in existing_res.all():
+                        if row[0] not in existing_embeddings:
+                            existing_embeddings[row[0]] = row[1]
+
+            now = datetime.now(timezone.utc)
+            for chunk in chunks:
+                if chunk.content and chunk.content in existing_embeddings:
+                    chunk.embedding = existing_embeddings[chunk.content]
+                    chunk.embedding_model = settings.EMBEDDING_MODEL
+                    chunk.embedding_created_at = now
+                    reused_count += 1
+                else:
+                    chunks_to_embed.append(chunk)
+
+            if reused_count > 0:
+                await db.commit()
+                chunks_processed += reused_count
+                logger.info(f"Safely reused {reused_count} existing valid embeddings for repo {repo_id}. Remaining to embed: {len(chunks_to_embed)}")
+
+            # Process remaining chunks via Gemini API
+            total_to_embed = len(chunks_to_embed)
+            for i in range(0, total_to_embed, BATCH_SIZE):
+                batch = chunks_to_embed[i:i + BATCH_SIZE]
                 batch_texts = [
                     format_code_chunk_for_embedding(
                         (c.metadata_ or {}).get("path"),
@@ -241,7 +284,7 @@ async def generate_embeddings_for_repo(repo_id: uuid.UUID, max_chunks: Optional[
                 # Commit progress per batch so partial progress is saved safely
                 await db.commit()
                 logger.info(f"Embedded {chunks_processed}/{total_to_process} chunks for repo {repo_id}.")
-                if i + BATCH_SIZE < total_to_process:
+                if i + BATCH_SIZE < total_to_embed:
                     await asyncio.sleep(4)
                 
             # 3. Double-check readiness and invariant
@@ -282,19 +325,34 @@ async def process_and_store_repository(
     db: AsyncSession, 
     user_id: uuid.UUID, 
     repo_name: str, 
-    zip_filepath: str
+    zip_filepath: str,
+    repo_id: Optional[uuid.UUID] = None
 ) -> Repository:
-    # 1. Create repository entry
-    repo = Repository(user_id=user_id, name=repo_name, status="pending")
-    db.add(repo)
-    await db.commit()
-    await db.refresh(repo)
-    repo_id = repo.id
+    from sqlalchemy import delete
+    # 1. Create or retrieve repository entry
+    if repo_id:
+        stmt = select(Repository).where(Repository.id == repo_id, Repository.user_id == user_id)
+        repo = (await db.execute(stmt)).scalar_one_or_none()
+        if not repo:
+            raise HTTPException(status_code=404, detail="Repository not found.")
+        repo.status = "pending"
+        repo.error_message = None
+    else:
+        repo = Repository(user_id=user_id, name=repo_name, status="pending")
+        db.add(repo)
+        await db.commit()
+        await db.refresh(repo)
+        repo_id = repo.id
     
     try:
+        # Clean existing files and chunks to ensure safe retries without duplicate entries
+        await db.execute(delete(Chunk).where(Chunk.repository_id == repo_id))
+        await db.execute(delete(File).where(File.repository_id == repo_id))
+        await db.commit()
+
         # 2. Extract and scan files
         extracted_files = extract_and_scan_zip(zip_filepath)
-        if not extracted_files:
+        if not extracted_files or not any(f.get("content") for f in extracted_files):
             raise ValueError("No supported code files found in repository archive.")
         
         # 3. Process each file
@@ -310,21 +368,22 @@ async def process_and_store_repository(
             db.add(db_file)
             await db.flush() # To get db_file.id
             
-            # Create Chunks
-            chunks = chunk_file(file_data["content"])
-            for i, chunk_data in enumerate(chunks):
-                db_chunk = Chunk(
-                    repository_id=repo_id,
-                    file_id=db_file.id,
-                    content=chunk_data["content"],
-                    metadata_={
-                        "chunk_index": i, 
-                        "path": file_data["path"],
-                        "start_line": chunk_data["start_line"],
-                        "end_line": chunk_data["end_line"]
-                    }
-                )
-                db.add(db_chunk)
+            # Create Chunks only for text files with content
+            if file_data["content"]:
+                chunks = chunk_file(file_data["content"])
+                for i, chunk_data in enumerate(chunks):
+                    db_chunk = Chunk(
+                        repository_id=repo_id,
+                        file_id=db_file.id,
+                        content=chunk_data["content"],
+                        metadata_={
+                            "chunk_index": i, 
+                            "path": file_data["path"],
+                            "start_line": chunk_data["start_line"],
+                            "end_line": chunk_data["end_line"]
+                        }
+                    )
+                    db.add(db_chunk)
                 
         await db.commit()
         

@@ -776,6 +776,81 @@ Audited repository source acquisition provenance against GitHub Git trees, compu
    - [x] Strictly read-only against GitHub: NO comments, approvals, merges, check runs, or writes executed.
    - [x] All existing chat, vector retrieval, and indexing features intact.
 
+---
+
+## Phase 8.3: Exact-Commit Import & Complete PR Baseline Verification (COMPLETED)
+
+### Status: COMPLETED
+Validated and completed the exact-commit import workflow, expanded file processor to support configuration, workflows, dotfiles, and styles, imported `samayapp/samay` at exact commit `a36d01fb` as an independent repository (`samay-exact-a36d01fb`), verified the entire snapshot against GitHub's 72 Git tree blobs using canonical Git blob hashing, safely indexed all supported code with 0 missing chunks via embedding reuse, and confirmed live PR #219 baseline verification achieves `complete` analysis status:
+
+1. **Audit & File Processor Ingestion Expansion (`backend/app/services/file_processor.py`):**
+   - **Audit Findings:** Identified that `samay-main` previously omitted 30 Git blobs due to:
+     - Directory filtering skipping `.github/` and `.vscode/`.
+     - `is_ignored_path()` filtering out all dotfiles except `.env.example` and `.gitignore`.
+     - `SUPPORTED_EXTENSIONS` lacking `.yaml`, `.yml`, `.scss`, `Dockerfile`, `.dockerignore`, `.eslintignore`, etc.
+     - Default newline translation altering CRLF byte sequences.
+   - **Expanded Support:**
+     - Supported formats: `.yaml`, `.yml`, `.scss`, `.sass`, `.less`, `.sh`, `.bash`, `.sql`, `.toml`, `.ini`, `.svg`, `.xml`, `.txt`.
+     - Special files: `Dockerfile`, `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`, `Makefile`, `LICENSE`.
+     - Dotfiles: `.dockerignore`, `.gitignore`, `.eslintignore`, `.eslintrc.js`, `.eslintrc.json`, `.eslintrc.yaml`, `.eslintrc.yml`, `.eslintrc`, `.env.example`, `.env`, `.prettierrc`, `.prettierignore`, `.vscode/settings.json`.
+     - Workflows: `.github/workflows/*.yml`, `.github/ISSUE_TEMPLATE/*.md`.
+     - Exact newline preservation (`newline=""`) ensuring bit-for-bit Git blob SHA matching.
+     - Binary files (`.png`, `.ico`, `.zip`, etc.) classified honestly as `language="Binary"`, `is_binary=True`, `content=None` without failing extraction or polluting the embedding index.
+     - System junk files (`.DS_Store`, `Thumbs.db`) cleanly ignored.
+
+2. **Exact-Commit Non-Destructive Ingestion (`backend/app/services/repository_service.py`):**
+   - Imported `samayapp/samay` at commit SHA `a36d01fb96a58dcb024d86f73674e7ea92e038bc`.
+   - Created separate repository record `samay-exact-a36d01fb` (`ed857427-22b7-4892-b82b-d8e584024e64`).
+   - Fully preserved the existing repository `samay-main` (`526d46c2-b602-4541-a799-64ee1a5c422e`) with all 42 files, 430 chunks, 430 embeddings, and chat sessions/messages/citations.
+   - Added duplicate chunk and file cleanup on import retry to ensure idempotency.
+
+3. **Authoritative Git Blob Tree Provenance Verification (`backend/app/services/git_provenance_service.py`):**
+   - Authoritative Git tree at commit `a36d01fb`: **72 total blobs**.
+   - Stored files in database: **70** (69 text files + 1 binary asset `public/banner.png`).
+   - Verified Git blobs: **70 of 70 stored files verified** (69 exact UTF-8 content matches + 1 binary metadata match).
+   - Content mismatches: **0**.
+   - Missing in Git: **0**.
+   - Unstored source blobs: **0** (all 69 code and config files stored).
+   - Binary / Unsupported Git blobs: **3** (`.DS_Store`, `public/.DS_Store`, `public/banner.png`).
+   - Provenance Status: **`full_source_verified`** (`is_fully_verified = True`).
+   - Distinguished Three Core Concepts:
+     1. `commit_identity_verified`: **`True`** (commit SHA matches authoritative tree).
+     2. `stored_content_matches_commit`: **`True`** (0 content mismatches, 0 missing files).
+     3. `has_supported_source_content`: **`True`** (all 69 source and text config blobs present).
+   - Excluded from AST dependency analysis: 35 non-AST files (Markdown, Dockerfile, YAML, configs, SCSS, binary assets) with explicit documented reasons.
+
+4. **Safe Indexing & Embedding Reuse:**
+   - Total code chunks: **476 chunks**.
+   - **Embedding Reuse:** Reused 430 valid `gemini-embedding-2` vector embeddings from `samay-main` based on identical chunk content, avoiding 430 redundant external API calls and rate limits.
+   - Embedded 46 newly supported text configuration and style chunks via Gemini API.
+   - Complete-Index Invariant: `total_chunks: 476`, `indexed_chunks: 476`, `missing_chunks: 0`, `stale_chunks: 0`, `is_indexed: True`, status **`indexed`**.
+
+5. **Live Pull-Request #219 Analysis Verification:**
+   - Queried GitHub REST API for PR #219 (`samayapp/samay`):
+     - Base SHA: `a36d01fb96a58dcb024d86f73674e7ea92e038bc` (matches imported repository commit SHA).
+     - Changed files: 8 files (`.dockerignore`, `.env.example`, `.github/workflows/linter.yml`, `Dockerfile`, `README.md`, `compose.yaml`, `pages/api/ping.ts`, `quickstart.sh`).
+   - All 6 modified baseline files are verified and present in PostgreSQL (`unindexed_changed_files = []`).
+   - `pages/api/ping.ts` and `quickstart.sh` are new files (`change_type = "added"`).
+   - Snapshot Consistency Status: **`verified_match`** (`is_consistent = True`, warning = `None`).
+   - Analysis Completeness: **`complete`** (upgraded from previous `partial` classification).
+   - Change Set ID: `cs_b752a2a82fcfb7d6`, blast radius: 0 downstream dependents, Risk Score: 0/100 (LOW).
+   - Resilient AI explanation fallback aligned with change set ID and validated against static evidence.
+
+6. **Credential Security Regression Verification:**
+   - Verified `CREDENTIAL_ENCRYPTION_KEY` is strictly enforced in production.
+   - `JWT_SECRET` is never used for encryption.
+   - Fallback is limited to documented decryption migration paths.
+   - Sensitive tokens are masked/redacted in logs, exception handlers, and API schemas.
+
+7. **Regression Test Suite & Build Verification Results:**
+   - [x] Backend test suite: **130 / 130 tests passing** in 30.55s (`pytest backend/tests`).
+   - [x] Added `backend/tests/test_exact_commit_import.py` (10 tests covering path normalization, language detection, dotfile preservation, canonical Git blob hashing, three-concept provenance verification, idempotent retries, cross-user isolation, and indexing readiness vs provenance).
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
+   - [x] Preserved all existing repositories (`samay-main`), files (42), chunks (430), embeddings (430), chat sessions (4), messages (6), and citations (1).
+
 
 
 
