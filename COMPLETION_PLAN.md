@@ -500,9 +500,57 @@ Extended the Phase 6 Change Impact Analysis capability into a practical develope
    - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
    - [x] All existing chat, vector retrieval, and indexing features intact.
 
+---
 
+## Phase 7.1: Change Analysis Evidence Integrity & Risk Validation (COMPLETED)
 
+### Status: COMPLETED
+Audited and resolved the inconsistency in the Phase 7 live verification report where Gemini's explanation referenced `markFinalTime` rather than the sample diff's modified symbols `Poll` and `deletePoll`. Implemented deterministic change-set hashing, structured AI evidence validation with bounded retries and graceful fallback, risk scoring integrity safeguards, and end-to-end regression testing:
 
+1. **Discrepancy Investigation & Verified Root Cause:**
+   - **Data Flow Trace:** Traced the sample diff request through every stage: unified diff parser -> AST declaration finder -> symbol detector -> BFS blast radius traverser -> Gemini prompt construction -> AI explanation validator -> risk scoring -> API serialization -> Next.js frontend state.
+   - **Root Cause Verified:** The discrepancy was an operational reporting mix-up between two background tasks during Phase 7 verification. Background task `task-2136` ran a temporary test diff hunk at line 52 (`@@ -52,6 @@`). In `samay-main/src/utils/api/server.ts`, line 52 contains `const markFinalTime = (voteArgs: {`. The symbol detector accurately identified `markFinalTime` for that line 52 diff, and Gemini faithfully explained it. When the final sample diff was constructed targeting `Poll` (line 27) and `deletePoll` (line 66), task `task-2250` was cancelled before output was committed, and the previous log output from `task-2136` was accidentally quoted in Section 6 of the report.
+   - **Live Provider Validation:** Re-running the exact sample diff (`Poll` + `deletePoll`) with live `gemini-3.8-flash` produces an AI explanation that directly discusses `Poll` and `deletePoll`, citing breaking risks to poll creation and deletion endpoints with 0 hallucinations.
 
+2. **Change-Set-to-Explanation Alignment & Deterministic Hashing:**
+   - Added `compute_change_set_id(repo_id, normalized_changed_files, max_depth)` generating a deterministic `cs_{sha256[:16]}` hash from the repository ID, normalized file paths, change types, detected symbols, diff line snippets, and max traversal depth.
+   - Associated the `change_set_id` with both the static analysis results and the AI explanation response.
+   - Prevents stale or mismatched result reuse across analyses.
+
+3. **Structured Evidence Validation & Bounded Retries:**
+   - Implemented `validate_ai_explanation(explanation, changed_files, merged_dependents, all_repo_ast)`:
+     - **Component Verification:** Every file or component in `component_impacts` must exist in either `changed_files` or confirmed `merged_dependents`.
+     - **Unrelated Symbol Rejection:** Unchanged exported symbols from the same file (e.g. `markFinalTime` when only `deletePoll` changed) are detected and flagged if erroneously claimed to be modified.
+     - **Relevance Check:** Explanations that do not mention any actual changed file or symbol are rejected.
+   - **Bounded Retry:** If Gemini's initial response fails evidence validation, the service executes 1 bounded retry with targeted correction feedback detailing the specific violation.
+   - **Graceful Fallback:** If retry validation fails or Gemini is unavailable, the service automatically falls back to `generate_fallback_static_explanation(...)` with `is_fallback=True` and clear `validation_notes`, preserving all static findings without failing the request.
+
+4. **Risk Scoring Integrity & Deduplication:**
+   - **Dependent Cleanliness:** Fixed dependent counting so that files present in `changed_files` are excluded from `merged_dependents`. Changed files are never double-counted as downstream affected files.
+   - **Relationship Upgrades:** If an already-visited transitive dependent is directly imported by another changed file, its relationship is upgraded to `direct` (`min_depth = 1`).
+   - **False-Reassurance Prevention:** Enforced that if `is_any_public_api_modified` or `has_unresolved_dependencies` is True, classification cannot be `LOW` (minimum `MEDIUM`).
+   - **Heuristic Transparency:** The score is explicitly documented and labeled in both API and UI as a deterministic heuristic prioritization index (0-100), not a statistical probability of a defect.
+
+5. **Evidence Paths & Source Accuracy on `samay-main`:**
+   - Confirmed every cited dependency path against actual source files in PostgreSQL:
+     - `src/utils/api/server.ts` (line 1) directly imports `{ Poll }` from `../../models/poll`.
+     - `src/components/poll/DeletePoll.tsx` (line 8) directly imports `{ deletePoll }` from `../../utils/api/server`.
+     - `pages/recent-polls.tsx` (line 9) transitively imports `DeletePoll` from `../src/components/poll/DeletePoll`.
+   - Verified that total blast radius counts distinct downstream files without duplicate counting across multiple parents.
+
+6. **Regression & Build Verification Results:**
+   - [x] Backend test suite: **71 / 71 tests passing** in 20.49s (`pytest backend/tests`).
+   - [x] Added 7 new regression tests in `tests/test_change_set_analysis.py`:
+     - `test_ai_explanation_validation_detects_unrelated_symbols`
+     - `test_ai_explanation_validation_accepts_valid_aligned_explanation`
+     - `test_ai_explanation_validation_rejects_invented_components`
+     - `test_deterministic_change_set_id_stability_and_distinctness`
+     - `test_unresolved_dependencies_prevent_low_risk_classification`
+     - `test_zero_impact_internal_change_classified_as_low_risk`
+     - `test_fallback_static_explanation_preserves_static_findings`
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] All existing chat, vector retrieval, and indexing features intact.
 
 

@@ -337,6 +337,7 @@ export interface SuggestedTest {
 }
 
 export interface AiChangeSetExplanation {
+  change_set_id?: string;
   summary: string;
   breaking_risks: string[];
   component_impacts: Array<{
@@ -344,9 +345,13 @@ export interface AiChangeSetExplanation {
     risk: string;
   }>;
   verification_checklist: string[];
+  is_fallback?: boolean;
+  validation_status?: "validated" | "fallback_validation_failed" | "fallback_gemini_unavailable";
+  validation_notes?: string | null;
 }
 
 export interface ChangeSetAnalysisResponse {
+  change_set_id: string;
   repository_id: string;
   summary: ChangeSetSummary;
   risk_prioritization: RiskPrioritization;

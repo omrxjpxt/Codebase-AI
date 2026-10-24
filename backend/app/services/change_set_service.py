@@ -3,6 +3,7 @@ import re
 import json
 import logging
 import uuid
+import hashlib
 from typing import Dict, List, Optional, Set, Any, Tuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -316,9 +317,14 @@ def calculate_risk_prioritization(
     elif final_score >= 45:
         risk_level = "HIGH"
         explanation = "Elevated risk change set impacting multiple dependent components or shared contracts."
-    elif final_score >= 25:
+    elif final_score >= 25 or is_any_public_api_modified or has_unresolved_dependencies:
         risk_level = "MEDIUM"
-        explanation = "Moderate, localized impact with defined dependents or existing test coverage."
+        if is_any_public_api_modified:
+            explanation = "Moderate risk: public contracts or exported symbols were modified, requiring verification across consumers."
+        elif has_unresolved_dependencies:
+            explanation = "Moderate risk: dynamic or unresolved dependencies detected; actual blast radius may extend beyond static graph."
+        else:
+            explanation = "Moderate, localized impact with defined dependents or existing test coverage."
     else:
         risk_level = "LOW"
         explanation = "Low risk change set with minimal or isolated downstream dependencies."
@@ -332,52 +338,268 @@ def calculate_risk_prioritization(
     }
 
 
-async def generate_change_set_explanation(
+def compute_change_set_id(
+    repo_id: uuid.UUID,
+    normalized_changed_files: List[dict],
+    max_depth: int
+) -> str:
+    """
+    Computes a deterministic SHA-256 identifier uniquely identifying this change set request.
+    Associates analysis results and AI explanations with the exact input state,
+    preventing cross-analysis contamination or re-use of stale explanations.
+    """
+    hasher = hashlib.sha256()
+    hasher.update(str(repo_id).encode("utf-8"))
+    hasher.update(f":depth={max_depth}".encode("utf-8"))
+
+    sorted_files = sorted(normalized_changed_files, key=lambda f: f["path"])
+    for f in sorted_files:
+        path = f["path"]
+        ctype = f.get("change_type", "modified")
+        syms = ",".join(sorted(f.get("changed_symbols", [])))
+        snippet = f.get("diff_snippet") or ""
+        snip_hash = hashlib.md5(snippet.encode("utf-8")).hexdigest()
+        entry_repr = f"|{path}:{ctype}:{syms}:{snip_hash}"
+        hasher.update(entry_repr.encode("utf-8"))
+
+    return f"cs_{hasher.hexdigest()[:16]}"
+
+
+def validate_ai_explanation(
+    explanation: dict,
+    changed_files: List[dict],
+    merged_dependents: List[dict],
+    all_repo_ast: Optional[Dict[str, dict]] = None
+) -> Tuple[bool, List[str]]:
+    """
+    Validates that the Gemini explanation strictly aligns with the submitted change set
+    and static blast radius evidence.
+    Returns: (is_valid, list_of_validation_errors)
+    """
+    errors: List[str] = []
+    if not isinstance(explanation, dict):
+        return False, ["Explanation response is not a valid JSON object."]
+
+    summary = explanation.get("summary", "")
+    breaking_risks = explanation.get("breaking_risks", [])
+    component_impacts = explanation.get("component_impacts", [])
+    verification_checklist = explanation.get("verification_checklist", [])
+
+    if not summary or not isinstance(summary, str):
+        errors.append("Missing or non-string 'summary' field.")
+    if not isinstance(breaking_risks, list):
+        errors.append("'breaking_risks' must be a list.")
+    if not isinstance(component_impacts, list):
+        errors.append("'component_impacts' must be a list.")
+    if not isinstance(verification_checklist, list):
+        errors.append("'verification_checklist' must be a list.")
+
+    if errors:
+        return False, errors
+
+    # 1. Component Grounding: Every component in component_impacts must exist in changed_files or merged_dependents
+    allowed_paths = {f["path"].lower() for f in changed_files}.union(
+        {d["path"].lower() for d in merged_dependents}
+    )
+    allowed_basenames = {p.split("/")[-1].lower() for p in allowed_paths}
+
+    for idx, ci in enumerate(component_impacts):
+        comp = ci.get("component", "") if isinstance(ci, dict) else str(ci)
+        clean_comp = comp.lower().strip()
+        comp_basename = clean_comp.split("/")[-1]
+
+        matches = any(
+            clean_comp in ap or ap in clean_comp or comp_basename == ab
+            for ap in allowed_paths for ab in [ap.split("/")[-1]]
+        )
+        if not matches:
+            errors.append(f"Component '{comp}' at index {idx} does not match any analyzed or affected repository file.")
+
+    # 2. Changed Symbol Grounding: Check if unchanged symbols from the same files are misattributed as modified
+    combined_explanation_text = (summary + " " + " ".join(str(r) for r in breaking_risks)).lower()
+
+    if all_repo_ast:
+        for cf in changed_files:
+            file_path = cf["path"]
+            ast_data = all_repo_ast.get(file_path, {})
+            exports = [e["name"] for e in ast_data.get("exports", [])]
+            changed_syms = set(cf.get("changed_symbols", []))
+
+            # Symbols in this file that were NOT changed
+            unchanged_exports = [e for e in exports if e not in changed_syms]
+
+            for sym in unchanged_exports:
+                # Check if this unchanged symbol is described as being modified/changed
+                pattern = re.compile(
+                    r'(?:modification|change|alteration|update|regression)s?\s+(?:to|in|of)\s+(?:the\s+)?(?:[`\'\"])?' +
+                    re.escape(sym.lower()) + r'\b',
+                    re.IGNORECASE
+                )
+                if pattern.search(combined_explanation_text):
+                    errors.append(
+                        f"Explanation misattributes changes to '{sym}', which was not modified in '{file_path.split('/')[-1]}'."
+                    )
+
+    # 3. Minimum Grounding: Explanation must mention at least one changed file or changed symbol
+    mentioned_any = False
+    for cf in changed_files:
+        p_base = cf["path"].split("/")[-1].lower()
+        if p_base in combined_explanation_text:
+            mentioned_any = True
+            break
+        for s in cf.get("changed_symbols", []):
+            if s.lower() in combined_explanation_text:
+                mentioned_any = True
+                break
+    if not mentioned_any:
+        errors.append("Explanation does not mention any of the submitted changed files or symbols.")
+
+    return len(errors) == 0, errors
+
+
+def generate_fallback_static_explanation(
+    change_set_id: str,
     changed_files: List[dict],
     merged_dependents: List[dict],
     risk_info: dict,
-    suggested_tests: List[dict]
+    suggested_tests: List[dict],
+    validation_status: str = "fallback_validation_failed",
+    validation_errors: Optional[List[str]] = None
+) -> dict:
+    """
+    Generates a deterministic, evidence-grounded explanation directly from the AST graph.
+    Used when Gemini explanation is unavailable or rejected by strict validation.
+    """
+    sym_details = []
+    for cf in changed_files:
+        syms = cf.get("changed_symbols", [])
+        if syms:
+            sym_details.append(f"{cf['path'].split('/')[-1]} ({', '.join(syms)})")
+        else:
+            sym_details.append(cf['path'].split('/')[-1])
+
+    summary = (
+        f"Proposed changes affect {len(changed_files)} file(s) [{', '.join(sym_details)}], "
+        f"producing an impact blast radius across {len(merged_dependents)} downstream dependent file(s). "
+        f"Overall risk is classified as {risk_info['risk_level']} (Score: {risk_info['score']}/100) based on observable dependency evidence."
+    )
+
+    breaking_risks = []
+    for cf in changed_files:
+        p = cf["path"].split("/")[-1]
+        syms = cf.get("changed_symbols", [])
+        if cf.get("is_public_api_modified"):
+            if syms:
+                breaking_risks.append(
+                    f"Modifications to exported interface/contract `{', '.join(syms)}` in `{p}` may break downstream importers."
+                )
+            else:
+                breaking_risks.append(
+                    f"Public API or contract changes in `{p}` require downstream dependency verification."
+                )
+
+    component_impacts = []
+    for d in merged_dependents[:8]:
+        causes = [f"`{c['changed_file'].split('/')[-1]}`" for c in d.get("caused_by", [])]
+        cause_str = ", ".join(causes) or "modified modules"
+        component_impacts.append({
+            "component": d["path"],
+            "risk": f"{d['relationship'].capitalize()} dependent (depth {d['min_depth']}) consuming {cause_str}."
+        })
+
+    verification_checklist = []
+    if suggested_tests:
+        test_names = [t["path"].split("/")[-1] for t in suggested_tests]
+        verification_checklist.append(f"Execute relevant repository test suite(s): {', '.join(test_names)}.")
+    else:
+        verification_checklist.append("No automated test suite directly imports the modified modules; manual verification is recommended.")
+
+    verification_checklist.append(f"Verify TypeScript type check and compilation across {len(merged_dependents)} affected downstream files.")
+
+    val_notes = None
+    if validation_errors:
+        val_notes = f"AI explanation was rejected and replaced with static analysis due to evidence-alignment check: {'; '.join(validation_errors)}"
+
+    return {
+        "change_set_id": change_set_id,
+        "summary": summary,
+        "breaking_risks": breaking_risks or ["No immediate exported contract breaks identified by static analysis."],
+        "component_impacts": component_impacts,
+        "verification_checklist": verification_checklist,
+        "is_fallback": True,
+        "validation_status": validation_status,
+        "validation_notes": val_notes
+    }
+
+
+async def generate_change_set_explanation(
+    change_set_id: str,
+    changed_files: List[dict],
+    merged_dependents: List[dict],
+    risk_info: dict,
+    suggested_tests: List[dict],
+    all_repo_ast: Optional[Dict[str, dict]] = None
 ) -> Optional[dict]:
     """
     Generates an executive, evidence-backed change set explanation via Gemini-3.8-Flash.
-    Strictly bounded by the static blast radius evidence.
+    Validates returned explanation against static evidence and falls back safely on misalignment.
     """
     if not settings.GEMINI_API_KEY:
-        return None
+        return generate_fallback_static_explanation(
+            change_set_id=change_set_id,
+            changed_files=changed_files,
+            merged_dependents=merged_dependents,
+            risk_info=risk_info,
+            suggested_tests=suggested_tests,
+            validation_status="fallback_gemini_unavailable"
+        )
 
-    # Construct concise evidence summary
-    changes_summary = []
-    for f in changed_files:
-        syms = f.get("changed_symbols", [])
-        sym_str = f" (Symbols: {', '.join(syms)})" if syms else ""
-        changes_summary.append(f"- `{f['path']}` [{f['change_type']}]{sym_str}")
+    # Machine-readable evidence passed into prompt
+    machine_changes = [
+        {
+            "file": f["path"],
+            "change_type": f["change_type"],
+            "changed_symbols": f.get("changed_symbols", []),
+            "is_public_api_modified": f.get("is_public_api_modified", False)
+        }
+        for f in changed_files
+    ]
 
-    dependents_summary = []
-    for d in merged_dependents[:15]:
-        causes = [f"`{c['changed_file'].split('/')[-1]}` ({c['relationship']})" for c in d.get("caused_by", [])]
-        dependents_summary.append(f"- `{d['path']}` (Depth {d['min_depth']}, Caused by: {', '.join(causes)})")
+    machine_dependents = [
+        {
+            "file": d["path"],
+            "depth": d["min_depth"],
+            "relationship": d["relationship"],
+            "caused_by": [f"{c['changed_file']} ({', '.join(c.get('changed_symbols', []))})" for c in d.get("caused_by", [])]
+        }
+        for d in merged_dependents[:15]
+    ]
 
-    tests_summary = [f"- `{t['path']}`" for t in suggested_tests] or ["None directly identified."]
+    tests_summary = [t["path"] for t in suggested_tests]
 
     prompt = f"""You are a senior software architect performing Change Set Blast Radius Analysis.
+Request ID: {change_set_id}
 
-STRICT GROUNDING INSTRUCTIONS:
+CRITICAL INTEGRITY INSTRUCTIONS:
 1. Base your explanation ENTIRELY on the provided static evidence below.
-2. DO NOT invent unverified dependencies, external files, or fake test results.
-3. Explain why the affected files could break and recommend targeted verification.
+2. The change set modifies ONLY the files and symbols listed in PROPOSED_CHANGES.
+   DO NOT claim or imply that any other function or symbol in these files was changed!
+   (For example, if 'deletePoll' is changed in server.ts, you must NOT describe 'markFinalTime' or 'getPoll' as changed).
+3. Every item in 'component_impacts' MUST reference either one of the changed files or one of the confirmed downstream dependents.
+4. DO NOT invent unverified dependencies, external files, or fake test results.
 
-PROPOSED CHANGE SET ({len(changed_files)} files):
-{chr(10).join(changes_summary)}
+PROPOSED_CHANGES:
+{json.dumps(machine_changes, indent=2)}
 
-STATIC BLAST RADIUS ({len(merged_dependents)} affected files):
-{chr(10).join(dependents_summary) if dependents_summary else "No downstream dependents found."}
+STATIC_BLAST_RADIUS ({len(merged_dependents)} affected files):
+{json.dumps(machine_dependents, indent=2)}
 
-DETERMINISTIC RISK CLASSIFICATION:
+DETERMINISTIC_RISK:
 - Level: {risk_info['risk_level']} (Score: {risk_info['score']}/100)
 - Assessment: {risk_info['explanation']}
 
-IDENTIFIED RELEVANT TESTS:
-{chr(10).join(tests_summary)}
+IDENTIFIED_TESTS:
+{json.dumps(tests_summary, indent=2)}
 
 Return your response in valid JSON matching this schema:
 {{
@@ -399,22 +621,55 @@ Return your response in valid JSON matching this schema:
 Return ONLY valid JSON.
 """
 
-    try:
-        raw = await gemini_service.generate_content(
-            model=settings.CHAT_MODEL,
-            contents=prompt
-        )
-        cleaned = raw.strip()
-        if cleaned.startswith("```json"):
-            cleaned = cleaned[7:]
-        elif cleaned.startswith("```"):
-            cleaned = cleaned[3:]
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3]
-        return json.loads(cleaned.strip())
-    except Exception as e:
-        logger.warning(f"Failed to generate Gemini change set explanation: {e}")
-        return None
+    async def _call_gemini_and_parse(p: str) -> Optional[dict]:
+        try:
+            raw = await gemini_service.generate_content(
+                model=settings.CHAT_MODEL,
+                contents=p
+            )
+            cleaned = raw.strip()
+            if cleaned.startswith("```json"):
+                cleaned = cleaned[7:]
+            elif cleaned.startswith("```"):
+                cleaned = cleaned[3:]
+            if cleaned.endswith("```"):
+                cleaned = cleaned[:-3]
+            return json.loads(cleaned.strip())
+        except Exception as e:
+            logger.warning(f"Gemini generate_content failed: {e}")
+            return None
+
+    parsed = await _call_gemini_and_parse(prompt)
+    if parsed:
+        is_valid, errors = validate_ai_explanation(parsed, changed_files, merged_dependents, all_repo_ast)
+        if is_valid:
+            parsed["change_set_id"] = change_set_id
+            parsed["is_fallback"] = False
+            parsed["validation_status"] = "validated"
+            return parsed
+        else:
+            logger.warning(f"AI explanation failed validation: {errors}. Attempting bounded retry...")
+            # Bounded retry with explicit correction feedback
+            retry_prompt = prompt + f"\n\nNOTICE: Your previous response failed static evidence validation due to:\n- " + "\n- ".join(errors) + "\nPlease regenerate strictly following all rules."
+            retry_parsed = await _call_gemini_and_parse(retry_prompt)
+            if retry_parsed:
+                retry_valid, retry_errors = validate_ai_explanation(retry_parsed, changed_files, merged_dependents, all_repo_ast)
+                if retry_valid:
+                    retry_parsed["change_set_id"] = change_set_id
+                    retry_parsed["is_fallback"] = False
+                    retry_parsed["validation_status"] = "validated"
+                    return retry_parsed
+
+    # Fallback to deterministic static explanation
+    return generate_fallback_static_explanation(
+        change_set_id=change_set_id,
+        changed_files=changed_files,
+        merged_dependents=merged_dependents,
+        risk_info=risk_info,
+        suggested_tests=suggested_tests,
+        validation_status="fallback_validation_failed",
+        validation_errors=errors if parsed else ["Gemini API did not return valid JSON."]
+    )
 
 
 async def analyze_change_set(
@@ -603,8 +858,8 @@ async def analyze_change_set(
 
         for imp in direct_importers:
             imp_path = imp["importer_path"]
-            # Exclude self if file is part of changed set
-            if imp_path in changed_paths_set and imp_path == src_path:
+            # Exclude files that are themselves in the proposed change set
+            if imp_path in changed_paths_set:
                 continue
 
             # Symbol matching: if changed symbols are identified, check if importer consumes them
@@ -642,6 +897,9 @@ async def analyze_change_set(
                 else:
                     rec = merged_map[imp_path]
                     rec["caused_by"].append(cause_entry)
+                    rec["relationship"] = "direct"
+                    rec["min_depth"] = 1
+                    rec["dependency_path"] = [src_path, imp_path]
                     rec["imported_symbols"] = list(set(rec["imported_symbols"]).union(imp["imported_symbols"]))
                     if imp["line_number"] not in rec["import_lines"]:
                         rec["import_lines"].append(imp["line_number"])
@@ -727,7 +985,10 @@ async def analyze_change_set(
     total_blast = len(merged_dependents)
     suggested_tests = list(suggested_tests_map.values())
 
-    # 9. Deterministic Risk Prioritization
+    # 9. Compute Deterministic Change Set Identifier
+    change_set_id = compute_change_set_id(repo.id, normalized_changed_files, max_depth)
+
+    # 10. Deterministic Risk Prioritization
     risk_info = calculate_risk_prioritization(
         changed_files=normalized_changed_files,
         direct_dependents_count=direct_count,
@@ -739,17 +1000,19 @@ async def analyze_change_set(
         has_unresolved_dependencies=bool(unresolved_dependencies)
     )
 
-    # 10. AI Grounded Explanation
+    # 11. AI Grounded Explanation
     ai_explanation = None
     if include_ai_explanation:
         ai_explanation = await generate_change_set_explanation(
+            change_set_id=change_set_id,
             changed_files=normalized_changed_files,
             merged_dependents=merged_dependents,
             risk_info=risk_info,
-            suggested_tests=suggested_tests
+            suggested_tests=suggested_tests,
+            all_repo_ast=parsed_analysis
         )
 
-    # 11. Compile Limitations
+    # 12. Compile Limitations
     limitations = [
         "Static analysis is limited to repository-internal files. Third-party package side-effects are not tracked.",
         "Dynamic imports with non-literal string expressions cannot be statically resolved.",
@@ -762,6 +1025,7 @@ async def analyze_change_set(
     max_depth_reached = max([d["min_depth"] for d in merged_dependents], default=0)
 
     return {
+        "change_set_id": change_set_id,
         "repository_id": str(repo.id),
         "summary": {
             "changed_files_count": len(normalized_changed_files),

@@ -34,17 +34,23 @@ interface ChangeSetModalProps {
   onNavigateToFile?: (fileId?: string, filePath?: string, line?: number) => void;
 }
 
-const SAMPLE_DIFF_SAMAY = `diff --git a/samay-main/src/utils/api/server.ts b/samay-main/src/utils/api/server.ts
+const SAMPLE_DIFF_SAMAY = `diff --git a/samay-main/src/models/poll.ts b/samay-main/src/models/poll.ts
+--- a/samay-main/src/models/poll.ts
++++ b/samay-main/src/models/poll.ts
+@@ -27,4 +27,6 @@ export interface Poll {
+   title?: string;
+   description?: string;
++  is_archived?: boolean;
++  max_votes?: number;
+ }
+diff --git a/samay-main/src/utils/api/server.ts b/samay-main/src/utils/api/server.ts
 --- a/samay-main/src/utils/api/server.ts
 +++ b/samay-main/src/utils/api/server.ts
-@@ -52,6 +52,8 @@ export const deletePoll = async (
-   id: string,
-   secret: string
- ): Promise<HttpResponse> => {
-+  // Added telemetry logging for poll deletion
-+  console.log("Audit log: delete poll invoked", id);
-   return postData(\`/api/poll/\${id}/delete\`, { secret });
- };
+@@ -66,4 +66,6 @@ const deletePoll = (deleteArgs: {
+   pollID: string;
+   secret: string;
++  reason?: string;
+ }): Promise<HttpResponse> => {
 `;
 
 const SAMPLE_DIFF_MULTI = `diff --git a/samay-main/src/models/poll.ts b/samay-main/src/models/poll.ts
@@ -658,10 +664,26 @@ export default function ChangeSetModal({
                 <div className="space-y-6 max-w-4xl">
                   {/* Summary */}
                   <div className="p-4 rounded-[10px] bg-indigo-500/10 border border-indigo-500/25">
-                    <h4 className="text-[14px] font-semibold text-indigo-300 mb-2 flex items-center gap-2">
-                      <Sparkles size={16} />
-                      Grounded Change Impact Assessment
-                    </h4>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <h4 className="text-[14px] font-semibold text-indigo-300 flex items-center gap-2">
+                        <Sparkles size={16} />
+                        Grounded Change Impact Assessment
+                      </h4>
+                      {data.ai_explanation.validation_status === "validated" ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                          Evidence Validated ({data.change_set_id})
+                        </span>
+                      ) : data.ai_explanation.is_fallback ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                          Static Evidence Grounded ({data.change_set_id})
+                        </span>
+                      ) : null}
+                    </div>
+                    {data.ai_explanation.validation_notes && (
+                      <div className="mb-2 p-2 rounded bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
+                        ℹ️ {data.ai_explanation.validation_notes}
+                      </div>
+                    )}
                     <p className="text-[13px] text-[var(--primary-text)] leading-relaxed">
                       {data.ai_explanation.summary}
                     </p>

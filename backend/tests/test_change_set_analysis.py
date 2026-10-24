@@ -6,7 +6,10 @@ from app.services.change_set_service import (
     parse_unified_diff,
     detect_changed_symbols,
     calculate_risk_prioritization,
-    analyze_change_set
+    analyze_change_set,
+    compute_change_set_id,
+    validate_ai_explanation,
+    generate_fallback_static_explanation
 )
 
 
@@ -304,3 +307,211 @@ async def test_change_set_empty_input_rejected(client, auth_headers_a, db_sessio
         json={"diff_text": "", "include_ai_explanation": False}
     )
     assert res.status_code == 400
+
+
+def test_ai_explanation_validation_detects_unrelated_symbols():
+    """
+    Validates that an AI explanation misattributing changes to an unchanged symbol
+    (e.g., markFinalTime when only deletePoll was modified) is rejected.
+    """
+    changed_files = [{
+        "path": "src/utils/api/server.ts",
+        "change_type": "modified",
+        "changed_symbols": ["deletePoll"],
+        "is_public_api_modified": True
+    }]
+    merged_dependents = [{
+        "path": "src/components/poll/DeletePoll.tsx",
+        "relationship": "direct",
+        "min_depth": 1,
+        "caused_by": [{"changed_file": "src/utils/api/server.ts"}]
+    }]
+    all_repo_ast = {
+        "src/utils/api/server.ts": {
+            "exports": [
+                {"name": "getPoll"},
+                {"name": "createPoll"},
+                {"name": "markFinalTime"},
+                {"name": "deletePoll"}
+            ]
+        }
+    }
+
+    hallucinated_explanation = {
+        "summary": "Modifications to the markFinalTime API function in src/utils/api/server.ts break the poll workflow.",
+        "breaking_risks": [
+          "Changes to markFinalTime will cause runtime invocation failures."
+        ],
+        "component_impacts": [
+          {"component": "src/components/poll/DeletePoll.tsx", "risk": "Direct dependency"}
+        ],
+        "verification_checklist": [
+          "Verify markFinalTime function signature."
+        ]
+    }
+
+    is_valid, errors = validate_ai_explanation(
+        explanation=hallucinated_explanation,
+        changed_files=changed_files,
+        merged_dependents=merged_dependents,
+        all_repo_ast=all_repo_ast
+    )
+
+    assert is_valid is False
+    assert any("markFinalTime" in e for e in errors)
+
+
+def test_ai_explanation_validation_accepts_valid_aligned_explanation():
+    """Validates that an explanation adhering to actual changed symbols and dependents is accepted."""
+    changed_files = [{
+        "path": "src/utils/api/server.ts",
+        "change_type": "modified",
+        "changed_symbols": ["deletePoll"],
+        "is_public_api_modified": True
+    }]
+    merged_dependents = [{
+        "path": "src/components/poll/DeletePoll.tsx",
+        "relationship": "direct",
+        "min_depth": 1,
+        "caused_by": [{"changed_file": "src/utils/api/server.ts"}]
+    }]
+    all_repo_ast = {
+        "src/utils/api/server.ts": {
+            "exports": [
+                {"name": "getPoll"},
+                {"name": "createPoll"},
+                {"name": "markFinalTime"},
+                {"name": "deletePoll"}
+            ]
+        }
+    }
+
+    valid_explanation = {
+        "summary": "Modifications to the deletePoll API in src/utils/api/server.ts impact poll deletion workflows.",
+        "breaking_risks": [
+          "Signature changes to deletePoll may cause runtime failure in DeletePoll component."
+        ],
+        "component_impacts": [
+          {"component": "src/components/poll/DeletePoll.tsx", "risk": "Direct consumer of deletePoll"}
+        ],
+        "verification_checklist": [
+          "Verify deletePoll contract in DeletePoll component."
+        ]
+    }
+
+    is_valid, errors = validate_ai_explanation(
+        explanation=valid_explanation,
+        changed_files=changed_files,
+        merged_dependents=merged_dependents,
+        all_repo_ast=all_repo_ast
+    )
+
+    assert is_valid is True
+    assert len(errors) == 0
+
+
+def test_ai_explanation_validation_rejects_invented_components():
+    """Validates that an explanation referencing components outside the blast radius is rejected."""
+    changed_files = [{"path": "src/api.ts", "change_type": "modified", "changed_symbols": ["fetchUser"]}]
+    merged_dependents = [{"path": "src/user_card.tsx", "min_depth": 1, "relationship": "direct", "caused_by": []}]
+
+    invented_explanation = {
+        "summary": "Modifications to fetchUser in src/api.ts impact user rendering.",
+        "breaking_risks": ["Potential API break"],
+        "component_impacts": [
+            {"component": "src/billing/stripe_payment.ts", "risk": "Invented component not in repo"}
+        ],
+        "verification_checklist": ["Check stripe"]
+    }
+
+    is_valid, errors = validate_ai_explanation(
+        explanation=invented_explanation,
+        changed_files=changed_files,
+        merged_dependents=merged_dependents
+    )
+
+    assert is_valid is False
+    assert any("stripe_payment.ts" in e for e in errors)
+
+
+def test_deterministic_change_set_id_stability_and_distinctness():
+    """Tests that change_set_id is deterministic for identical inputs and distinct for different inputs."""
+    repo_id = uuid.uuid4()
+    cf1 = [{"path": "src/models/poll.ts", "change_type": "modified", "changed_symbols": ["Poll"], "diff_snippet": "foo"}]
+    cf2 = [{"path": "src/models/poll.ts", "change_type": "modified", "changed_symbols": ["Poll"], "diff_snippet": "foo"}]
+    cf3 = [{"path": "src/models/poll.ts", "change_type": "modified", "changed_symbols": ["Vote"], "diff_snippet": "foo"}]
+
+    id1 = compute_change_set_id(repo_id, cf1, max_depth=3)
+    id2 = compute_change_set_id(repo_id, cf2, max_depth=3)
+    id3 = compute_change_set_id(repo_id, cf3, max_depth=3)
+    id_depth4 = compute_change_set_id(repo_id, cf1, max_depth=4)
+
+    assert id1 == id2  # Identical inputs produce identical ID
+    assert id1 != id3  # Different symbols produce different ID
+    assert id1 != id_depth4  # Different depth produces different ID
+    assert id1.startswith("cs_")
+
+
+def test_unresolved_dependencies_prevent_low_risk_classification():
+    """Tests that incomplete analysis with unresolved dependencies cannot produce a reassuring LOW risk."""
+    risk = calculate_risk_prioritization(
+        changed_files=[{"path": "src/helper.ts", "change_type": "modified"}],
+        direct_dependents_count=0,
+        transitive_dependents_count=0,
+        total_blast_radius=0,
+        is_any_public_api_modified=False,
+        entry_points_affected=[],
+        suggested_tests=[],
+        has_unresolved_dependencies=True  # Unresolved dynamic imports
+    )
+
+    assert risk["risk_level"] != "LOW"
+    assert risk["risk_level"] == "MEDIUM"
+    assert "Unresolved Dependency Uncertainty" in [f["factor"] for f in risk["factors"]]
+
+
+def test_zero_impact_internal_change_classified_as_low_risk():
+    """Tests that an isolated change with zero dependents and no public API modifications is classified as LOW."""
+    risk = calculate_risk_prioritization(
+        changed_files=[{"path": "src/internal_util.ts", "change_type": "modified"}],
+        direct_dependents_count=0,
+        transitive_dependents_count=0,
+        total_blast_radius=0,
+        is_any_public_api_modified=False,
+        entry_points_affected=[],
+        suggested_tests=[],
+        has_unresolved_dependencies=False
+    )
+
+    assert risk["risk_level"] == "LOW"
+    assert risk["score"] <= 20
+
+
+def test_fallback_static_explanation_preserves_static_findings():
+    """Tests that generate_fallback_static_explanation produces complete grounded output."""
+    cf = [{"path": "src/models/poll.ts", "change_type": "modified", "changed_symbols": ["Poll"], "is_public_api_modified": True}]
+    md = [{
+        "path": "src/components/poll/DeletePoll.tsx",
+        "min_depth": 1,
+        "relationship": "direct",
+        "caused_by": [{"changed_file": "src/models/poll.ts"}]
+    }]
+    risk_info = {"risk_level": "HIGH", "score": 60, "explanation": "High risk"}
+    suggested_tests = [{"path": "tests/poll.test.ts"}]
+
+    fallback = generate_fallback_static_explanation(
+        change_set_id="cs_test123",
+        changed_files=cf,
+        merged_dependents=md,
+        risk_info=risk_info,
+        suggested_tests=suggested_tests,
+        validation_status="fallback_gemini_unavailable"
+    )
+
+    assert fallback["change_set_id"] == "cs_test123"
+    assert fallback["is_fallback"] is True
+    assert fallback["validation_status"] == "fallback_gemini_unavailable"
+    assert len(fallback["breaking_risks"]) > 0
+    assert fallback["component_impacts"][0]["component"] == "src/components/poll/DeletePoll.tsx"
+    assert "poll.test.ts" in fallback["verification_checklist"][0]
+

@@ -73,6 +73,7 @@ class ChangeSetSummary(BaseModel):
 
 
 class ChangeSetAnalysisResponse(BaseModel):
+    change_set_id: str = Field(..., description="Deterministic change set request identifier")
     repository_id: str
     summary: ChangeSetSummary
     risk_prioritization: RiskPrioritization
