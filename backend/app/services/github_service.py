@@ -78,23 +78,36 @@ def parse_github_repo_owner_name(url_or_repo: str) -> Tuple[str, str]:
     return owner, repo
 
 
-def get_effective_github_token(user: Optional[Any] = None, header_token: Optional[str] = None) -> Optional[str]:
+def get_effective_github_token(
+    user: Optional[Any] = None,
+    header_token: Optional[str] = None,
+    allow_server_fallback: bool = False
+) -> Optional[str]:
     """
-    Resolves the effective GitHub token using priority:
-    1. Explicit header/request token (e.g. X-GitHub-Token)
-    2. Stored user OAuth/access token on user model
-    3. Server-configured settings.GITHUB_TOKEN (if present)
+    Resolves the effective GitHub token with strict security boundaries:
+    1. Scoped request header token (X-GitHub-Token) passed for the active request.
+    2. User's own stored credential, decrypted on-the-fly from encrypted storage.
+    3. Shared server-level token (settings.GITHUB_TOKEN) ONLY when explicitly allowed
+       (e.g. system tasks on public repositories), NEVER for private user repositories.
     """
     if header_token and header_token.strip():
         return header_token.strip()
 
     if user and getattr(user, "github_access_token", None):
-        return user.github_access_token
+        try:
+            from app.core.credential_crypto import decrypt_credential
+            decrypted = decrypt_credential(user.github_access_token)
+            if decrypted and decrypted.strip():
+                return decrypted.strip()
+        except Exception as e:
+            logger.error("Failed to decrypt user GitHub access token.")
+            return None
 
-    # Check if a server-wide token is configured in environment
-    server_token = getattr(settings, "GITHUB_TOKEN", None) or os.environ.get("GITHUB_TOKEN")
-    if server_token and server_token.strip():
-        return server_token.strip()
+    # Server-wide token fallback is only permitted if explicitly authorized
+    if allow_server_fallback:
+        server_token = getattr(settings, "GITHUB_TOKEN", None) or os.environ.get("GITHUB_TOKEN")
+        if server_token and server_token.strip():
+            return server_token.strip()
 
     return None
 

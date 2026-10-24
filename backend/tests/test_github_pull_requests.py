@@ -110,12 +110,16 @@ def test_get_effective_github_token_priority(monkeypatch):
     token = get_effective_github_token(user=mock_user, header_token=None)
     assert token == "user_oauth_token"
 
-    # 3. Server fallback or None when user has no token
+    # 3. Server fallback is disabled by default for user repository operations
     mock_user_empty = MagicMock()
     mock_user_empty.github_access_token = None
     monkeypatch.setenv("GITHUB_TOKEN", "server_env_token")
-    token = get_effective_github_token(user=mock_user_empty, header_token=None)
-    assert token == "server_env_token"
+    token_default = get_effective_github_token(user=mock_user_empty, header_token=None, allow_server_fallback=False)
+    assert token_default is None
+
+    # Server fallback only enabled when explicitly authorized
+    token_allowed = get_effective_github_token(user=mock_user_empty, header_token=None, allow_server_fallback=True)
+    assert token_allowed == "server_env_token"
 
 
 # ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     GITHUB_CLIENT_ID: Optional[str] = None
     GITHUB_CLIENT_SECRET: Optional[str] = None
     GITHUB_TOKEN: Optional[str] = None
+    CREDENTIAL_ENCRYPTION_KEY: Optional[str] = None
     FRONTEND_URL: str = "http://localhost:3000"
     GITHUB_REDIRECT_URI: str = "http://localhost:8000/auth/github/callback"
     

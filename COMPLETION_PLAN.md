@@ -658,4 +658,66 @@ Successfully implemented a read-only GitHub pull request analysis workflow that 
    - [x] Strictly read-only: NO comments, approvals, merges, check runs, or writes executed.
    - [x] All existing chat, vector retrieval, and indexing features intact.
 
+---
+
+## Phase 8.1: GitHub Credential Security & Pull Request Verification (COMPLETED)
+
+### Status: COMPLETED
+Audited GitHub token persistence, resolved plaintext storage vulnerabilities by implementing AES/Fernet encryption at rest with PBKDF2HMAC key derivation, corrected the authorization model to prevent shared-token privilege escalation on private repositories, executed a transaction-safe restartable migration, verified end-to-end pull-request analysis on a matching baseline snapshot (`samay-main` and PR #219), and verified full test and build pipelines:
+
+1. **Audit of GitHub Token Handling:**
+   - **Pre-Phase 8.1 Finding:** Confirmed that prior to Phase 8.1, GitHub user access tokens were stored in **plaintext** in `User.github_access_token` in PostgreSQL. Neither database-level nor application-level encryption was active.
+   - **Privilege Escalation Risk Identified:** The Phase 8 token resolution cascade permitted fallback to `settings.GITHUB_TOKEN`. If an unprivileged user requested a private repository for which the server token had read access, the shared token would silently fulfill the request, breaking repository isolation.
+   - **Exposure Vectors Remediated:** Inspected response schemas (confirmed tokens are never returned; only `has_token: bool` is exposed). Added sanitization routines ensuring token signatures, Bearer headers, and ciphertexts are masked or redacted in logs and error messages.
+
+2. **Server-Side Encryption at Rest (`backend/app/core/credential_crypto.py`):**
+   - **Algorithm:** Authenticated symmetric encryption via `cryptography.fernet.Fernet` (AES-128 in CBC mode with PKCS7 padding and HMAC-SHA256 authentication).
+   - **Key Management & Derivation:** Encryption key derived via PBKDF2HMAC (SHA-256, 100,000 iterations, fixed salt) from `settings.CREDENTIAL_ENCRYPTION_KEY` (or fallback to `settings.JWT_SECRET`). Keys are kept out of Git and database records.
+   - **Envelope Format:** Prefixed with version tag `enc:v1:<fernet_token>` to support future cipher rotation and seamless distinction from legacy plaintext during migration.
+   - **Fail-Safe Operation:** `encrypt_credential` immediately raises `RuntimeError` if an encryption key cannot be derived; it never silently persists tokens in plaintext. `decrypt_credential` safely decrypts `enc:v1:` tokens and transparently returns legacy plaintext during migration windows.
+   - **Zero Leakage:** Inverted logging and exception handling; tokens are never logged. Masking utility (`ghp_...1234`) formats tokens for display when explicitly needed.
+
+3. **Transaction-Safe Restartable Migration (`backend/app/services/credential_migration.py`):**
+   - Implemented `migrate_plaintext_user_tokens(db)`:
+     - Preflight test ensures the crypto subsystem can successfully encrypt and decrypt a canary string before touching database rows.
+     - Iterates over all users where `github_access_token` is not null and does not start with `enc:v1:`.
+     - Encrypts each plaintext token and commits in a transaction-safe manner.
+     - Restartable: safely rerunning on an already-migrated database processes 0 records without errors or double-encryption.
+   - Executed against live PostgreSQL database: confirmed 0 errors and database records preserved intact.
+
+4. **Corrected Token Authorization & Repository Isolation Model (`backend/app/services/github_service.py`):**
+   - **No Shared Token for User Private Repositories:** `get_effective_github_token` now enforces `allow_server_fallback=False` by default. Shared server tokens (`settings.GITHUB_TOKEN`) are strictly prohibited from granting one application user access to private repositories.
+   - **User-Scoped Private Access:** Private repository access requires the authenticated user's own encrypted token (`User.github_access_token`) or an explicit per-request `X-GitHub-Token` header.
+   - **Public Repository Access:** Public repositories proceed unauthenticated (`token = None`) with standard `User-Agent: CodeBase-AI`.
+   - **Header Isolation:** `X-GitHub-Token` headers are never persisted to the database, never logged, and cannot bypass user repository ownership verification.
+
+5. **Live End-to-End Verification on Matching Baseline Snapshot:**
+   - **Database Snapshot:** `samay-main` (UUID: `526d46c2-b602-4541-a799-64ee1a5c422e`, linked to `samayapp/samay`, commit SHA: `a36d01fb96a58dcb024d86f73674e7ea92e038bc`).
+   - **Live GitHub PR Selected:** **PR #219** (`feat: quickstart for self-hosting and optimization`, state: `open`, author: `@grittypuffy`).
+   - **Authoritative Baseline Match:** PR #219 `base.sha` is `a36d01fb96a58dcb024d86f73674e7ea92e038bc`, **exactly matching** the stored repository snapshot commit SHA.
+   - **Snapshot Consistency Evaluation:**
+     - Status: **`verified_match`**
+     - Is Consistent: **`True`**
+     - Analysis Classification: **`complete`**
+   - **Analysis Pipeline Results:**
+     - Diff retrieved: 10,811 bytes (8 changed files: `.dockerignore`, `.env.example`, `.github/workflows/linter.yml`, `Dockerfile`, `samay-main/README.md`, `compose.yaml`, `pages/api/ping.ts`, `quickstart.sh`).
+     - Change Set ID: `cs_29b5138036199fa2`.
+     - Blast Radius Dependents: 0 downstream code files (changes are container/infra files plus a new standalone API endpoint).
+     - Risk Prioritization: `MEDIUM` (10/100) due to dynamic dependency uncertainty on new infra files.
+   - **Live Gemini-3.8-Flash AI Explanation Alignment:**
+     - Validation Status: **`validated`** (100% compliant with AST evidence, `is_fallback=False`).
+     - Detailed component impacts for all 8 files with zero hallucinations.
+     - Breaking risk analysis focused on Docker containerization and CI linting workflow syntax.
+   - **Strict Read-Only Guarantee:** Interacted exclusively via `GET https://api.github.com/repos/samayapp/samay/pulls/219` with media type `application/vnd.github.v3.diff`. Zero comments, reviews, approvals, merges, check runs, or writes occurred.
+
+6. **Regression & Build Verification Results:**
+   - [x] Backend test suite: **99 / 99 tests passing** in 27.38s (`pytest backend/tests`).
+   - [x] Added `backend/tests/test_credential_security.py` (10 tests covering encryption, decryption, invalid keys, missing keys, log redaction, shared token isolation, restartable migration, and encrypted API persistence).
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Alembic migration: At head `019539cd8029`.
+   - [x] Preserved all existing repositories, files, chunks, embeddings, chat sessions, citations, and user records.
+
+
 

@@ -16,6 +16,7 @@ from app.schemas.token import Token
 from app.auth.security import verify_password, get_password_hash, create_access_token
 from app.core.config import settings
 from app.api.dependencies import get_current_user
+from app.core.credential_crypto import encrypt_credential
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -167,12 +168,12 @@ async def github_callback(request: Request, db: AsyncSession = Depends(get_db), 
     
     if not user:
         hashed_password = get_password_hash(secrets.token_urlsafe(32))
-        user = User(email=primary_email, password_hash=hashed_password, github_access_token=access_token)
+        user = User(email=primary_email, password_hash=hashed_password, github_access_token=encrypt_credential(access_token))
         db.add(user)
         await db.commit()
         await db.refresh(user)
     else:
-        user.github_access_token = access_token
+        user.github_access_token = encrypt_credential(access_token)
         await db.commit()
         await db.refresh(user)
         
@@ -207,9 +208,9 @@ async def update_github_token(
 ):
     """
     Sets or clears the user's personal GitHub access token for read-only PR analysis.
-    The token is stored securely server-side and never returned in responses or logs.
+    The token is stored encrypted server-side and never returned in responses or logs.
     """
-    current_user.github_access_token = request.token.strip() if request.token else None
+    current_user.github_access_token = encrypt_credential(request.token.strip()) if request.token and request.token.strip() else None
     await db.commit()
     return {
         "message": "GitHub access token updated successfully",
