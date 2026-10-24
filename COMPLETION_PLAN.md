@@ -719,5 +719,63 @@ Audited GitHub token persistence, resolved plaintext storage vulnerabilities by 
    - [x] Alembic migration: At head `019539cd8029`.
    - [x] Preserved all existing repositories, files, chunks, embeddings, chat sessions, citations, and user records.
 
+---
+
+## Phase 8.2: Git Snapshot Provenance & Credential Key Management (COMPLETED)
+
+### Status: COMPLETED
+Audited repository source acquisition provenance against GitHub Git trees, computed canonical Git blob SHA-1 hashes, resolved baseline completeness inconsistencies by enforcing partial analysis classification when pull requests modify unindexed repository files, implemented hardened credential encryption key policies with production startup validation, dual-key zero-downtime rotation, and full regression testing:
+
+1. **Git Snapshot Provenance & Canonical Blob Verification:**
+   - **Repository Ingestion Audit (`samay-main`):** Confirmed `samay-main` was acquired as an uploaded ZIP archive (`samay-main.zip`) in Phase 1-3. Supported code file filtering stored 42 files in PostgreSQL (`File.content`). 30 repository files at that commit (e.g. `Dockerfile`, `compose.yaml`, `.dockerignore`, `.env.example`, `.github/workflows/linter.yml`, 13 `.scss` files, images) were not stored.
+   - **Canonical Git Blob Hashing Engine (`backend/app/services/git_provenance_service.py`):** Implemented `compute_git_blob_sha(content)` following Git's object hashing convention: `sha1("blob " + str(len(content_bytes)) + "\0" + content_bytes)`. Verified against standard Git fixtures (empty blob `e69de29b...`, hello world `3b18e512...`).
+   - **Exact Git Tree Blob Comparison (`a36d01fb`):** Queried GitHub recursive Git tree (`GET /repos/samayapp/samay/git/trees/a36d01fb96a58dcb024d86f73674e7ea92e038bc?recursive=1`):
+     - Total Git blobs in tree: 72
+     - Stored files in database: 42
+     - Exact Git blob SHA matches: **42 out of 42 (100% of stored files)**
+     - Content mismatches: **0**
+     - Missing in Git: **0**
+     - Unstored Git blobs at commit: **30**
+     - Provenance Status: `subset_verified` (`is_fully_verified = False`).
+   - **PR #219 Analysis Classification Resolution:**
+     - PR #219 modifies 8 files, including `.dockerignore`, `.env.example`, `.github/workflows/linter.yml`, `Dockerfile`, `compose.yaml`.
+     - 5 of these changed files were never indexed in the stored source snapshot.
+     - Enforced that metadata-only SHA equality cannot grant a `complete` badge.
+     - **PR #219 Analysis Classification:** Correctly and honestly marked as **`partial`** (`partial_baseline`).
+     - Displayed warning: *"Partial Baseline: Stored repository snapshot matches PR #219 base commit SHA (a36d01fb), but the change set modifies 5 file(s) (.dockerignore, .env.example, .github/workflows/linter.yml (+2 more)) that are not present in the indexed source snapshot. Blast radius analysis is classified as PARTIAL."*
+   - **Non-Destructive Commit Reconstruction (`backend/app/api/routers/repositories.py`):**
+     - Added `GET /repositories/{id}/provenance` returning authoritative Git tree provenance reports.
+     - Added `POST /repositories/import-commit` (`download_github_repo_at_commit`) allowing safe import of a new snapshot from an exact commit SHA without altering or deleting existing repositories.
+
+2. **Hardened Credential Encryption Key Management (`backend/app/core/credential_crypto.py`):**
+   - **Production Key Policy:**
+     - Added `validate_production_keys()` executed during FastAPI `lifespan` startup.
+     - In `production`, `CREDENTIAL_ENCRYPTION_KEY` is strictly required. Fallback to `JWT_SECRET` is completely disabled.
+     - In `production`, `CREDENTIAL_ENCRYPTION_KEY` cannot be identical to `JWT_SECRET`. Fails safely with `RuntimeError` on insecure or missing keys.
+   - **Dual-Key Decryption & Key Rotation:**
+     - Added `OLD_CREDENTIAL_ENCRYPTION_KEY` configuration for zero-downtime key rotation.
+     - `get_decryption_fernet_keys` iterates candidate keys: primary key, rotation candidate key, and legacy derived key.
+     - `decrypt_credential` transparently decrypts credentials across key rotations without invalidating existing tokens.
+   - **Controlled Key Rotation Procedure (`backend/app/services/credential_migration.py`):**
+     - Implemented `rotate_credential_encryption_keys(db, old_key, new_key, user_id=None, strict=True)`.
+     - Validates test canaries before touching database records.
+     - Re-encrypts user tokens in PostgreSQL within an atomic transaction.
+     - Rolls back cleanly on decryption failure, leaving user records and existing ciphertexts untouched and recoverable.
+   - **Storage Capacity & Truncation Checks:**
+     - Verified PostgreSQL `users.github_access_token` is unbounded `VARCHAR`.
+     - Verified long tokens (460+ char PATs yielding 600+ char ciphertexts) encrypt, store, and decrypt with zero truncation.
+   - **Redaction:** `redact_secrets_from_text` and `mask_credential` ensure raw tokens never appear in logs, API responses, or frontend state.
+
+3. **Regression & Build Verification Results:**
+   - [x] Backend test suite: **120 / 120 tests passing** in 28.97s (`pytest backend/tests`).
+   - [x] Added `backend/tests/test_git_provenance.py` (11 tests covering canonical blob hashing, full/subset/mismatched provenance reports, partial baseline classification, provenance API, and non-destructive commit import).
+   - [x] Added `backend/tests/test_credential_rotation.py` (10 tests covering production key validation, dual-key fallback, rotation migration, transaction rollback, column capacity, and secret redaction).
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Strictly read-only against GitHub: NO comments, approvals, merges, check runs, or writes executed.
+   - [x] All existing chat, vector retrieval, and indexing features intact.
+
+
 
 

@@ -371,7 +371,7 @@ export interface PullRequestCommitRef {
 }
 
 export interface SnapshotConsistency {
-  status: "verified_match" | "commit_mismatch" | "unknown_baseline";
+  status: "verified_match" | "partial_baseline" | "commit_mismatch" | "unknown_baseline" | "content_mismatch";
   is_consistent: boolean;
   snapshot_sha?: string | null;
   pr_base_sha: string;
@@ -510,5 +510,42 @@ export async function analyzePullRequestImpact(
     }),
   });
 }
+
+export interface ProvenanceReport {
+  repository_id: string;
+  repository_name: string;
+  github_url: string;
+  commit_sha: string;
+  provenance_status: string;
+  is_fully_verified: boolean;
+  pr_analysis_classification: string;
+  summary: string;
+  total_stored_files: number;
+  total_git_blobs: number;
+  verified_files_count: number;
+  mismatched_files_count: number;
+  missing_in_git_count: number;
+  unstored_blobs_count: number;
+  unindexed_changed_files: string[];
+  verified_files: string[];
+  mismatched_files: Array<{ path: string; raw_path: string; stored_sha: string; git_sha: string }>;
+  missing_in_git: string[];
+  unstored_blobs: string[];
+}
+
+export async function getRepositoryProvenance(
+  repositoryId: string,
+  githubToken?: string
+): Promise<ProvenanceReport> {
+  const headers: Record<string, string> = {};
+  if (githubToken) {
+    headers["X-GitHub-Token"] = githubToken;
+  }
+  return await fetchApi(`/repositories/${repositoryId}/provenance`, {
+    method: "GET",
+    headers,
+  });
+}
+
 
 

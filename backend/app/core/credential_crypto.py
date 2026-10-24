@@ -41,38 +41,115 @@ def derive_fernet_key_from_secret(secret_str: str) -> bytes:
     return base64.urlsafe_b64encode(kdf.derive(secret_str.strip().encode("utf-8")))
 
 
+def parse_or_derive_fernet_key(key_str: str) -> bytes:
+    """
+    Parses a 44-character URL-safe base64 Fernet key or derives one via PBKDF2HMAC.
+    """
+    clean = key_str.strip()
+    if len(clean) == 44:
+        try:
+            decoded = base64.urlsafe_b64decode(clean)
+            if len(decoded) == 32:
+                return clean.encode("utf-8")
+        except Exception:
+            pass
+    return derive_fernet_key_from_secret(clean)
+
+
+def validate_production_keys() -> None:
+    """
+    Validates that in production, CREDENTIAL_ENCRYPTION_KEY is explicitly configured,
+    is valid key material, and is NOT identical to JWT_SECRET.
+    Raises RuntimeError if insecure or missing in production.
+    """
+    env = getattr(settings, "ENVIRONMENT", "").lower()
+    if env == "production":
+        key = getattr(settings, "CREDENTIAL_ENCRYPTION_KEY", None)
+        jwt_secret = getattr(settings, "JWT_SECRET", None)
+
+        if not key or not key.strip():
+            raise RuntimeError(
+                "PRODUCTION SECURITY VIOLATION: CREDENTIAL_ENCRYPTION_KEY must be configured in production. "
+                "Fallback to JWT_SECRET is strictly disabled in production."
+            )
+
+        if jwt_secret and key.strip() == jwt_secret.strip():
+            raise RuntimeError(
+                "PRODUCTION SECURITY VIOLATION: CREDENTIAL_ENCRYPTION_KEY cannot be identical to JWT_SECRET. "
+                "Credential encryption must use a dedicated, independently generated key."
+            )
+
+
 def get_credential_fernet_key(explicit_key: Optional[str] = None) -> bytes:
     """
-    Resolves the Fernet key used for credential encryption-at-rest.
+    Resolves the primary Fernet key used for credential encryption.
     Priority:
     1. explicit_key parameter (useful for testing and key rotation)
     2. settings.CREDENTIAL_ENCRYPTION_KEY from protected environment configuration
-    3. Derived deterministically from settings.JWT_SECRET
-    Fails safely if no key material is available.
+    3. In development/test only: fallback to derived settings.JWT_SECRET with warning log.
+    Fails safely with RuntimeError if no key material is available or in production when missing.
     """
     candidate = explicit_key or getattr(settings, "CREDENTIAL_ENCRYPTION_KEY", None)
 
     if candidate and candidate.strip():
-        key_str = candidate.strip()
-        # Check if already a valid 32-byte url-safe base64 key (44 chars ending in '=')
-        if len(key_str) == 44:
-            try:
-                decoded = base64.urlsafe_b64decode(key_str)
-                if len(decoded) == 32:
-                    return key_str.encode("utf-8")
-            except Exception:
-                pass
-        # Otherwise derive a standard key from the supplied passphrase
-        return derive_fernet_key_from_secret(key_str)
+        return parse_or_derive_fernet_key(candidate.strip())
 
-    # Derive from JWT_SECRET as safe fallback
+    # In production, fallback to JWT_SECRET is strictly prohibited!
+    env = getattr(settings, "ENVIRONMENT", "").lower()
+    if env == "production":
+        raise RuntimeError(
+            "CREDENTIAL_ENCRYPTION_KEY is missing or invalid in production. "
+            "Server-side credential encryption cannot proceed."
+        )
+
+    # In development/test mode only:
     jwt_secret = getattr(settings, "JWT_SECRET", None)
     if jwt_secret and jwt_secret.strip():
+        logger.warning("Development warning: Using derived JWT_SECRET for credential encryption.")
         return derive_fernet_key_from_secret(jwt_secret.strip())
 
     raise RuntimeError(
-        "Credential encryption key is missing. Configure CREDENTIAL_ENCRYPTION_KEY or JWT_SECRET."
+        "Credential encryption key is missing. Configure CREDENTIAL_ENCRYPTION_KEY."
     )
+
+
+def get_decryption_fernet_keys(explicit_key: Optional[str] = None) -> list[bytes]:
+    """
+    Resolves candidate Fernet keys for decrypting credentials, supporting key rotation:
+    1. Primary key (explicit_key or settings.CREDENTIAL_ENCRYPTION_KEY)
+    2. Rotation candidate key (settings.OLD_CREDENTIAL_ENCRYPTION_KEY if configured)
+    3. Legacy derived key from settings.JWT_SECRET (for backward compatibility during migration)
+    """
+    keys: list[bytes] = []
+
+    # 1. Primary key
+    try:
+        primary = get_credential_fernet_key(explicit_key=explicit_key)
+        keys.append(primary)
+    except Exception:
+        pass
+
+    # 2. Old key for rotation
+    old_key = getattr(settings, "OLD_CREDENTIAL_ENCRYPTION_KEY", None)
+    if old_key and old_key.strip():
+        try:
+            k = parse_or_derive_fernet_key(old_key.strip())
+            if k not in keys:
+                keys.append(k)
+        except Exception as e:
+            logger.warning(f"Failed to parse OLD_CREDENTIAL_ENCRYPTION_KEY: {e}")
+
+    # 3. Legacy JWT_SECRET derived key (for backward compatibility if not production or during rotation)
+    jwt_secret = getattr(settings, "JWT_SECRET", None)
+    if jwt_secret and jwt_secret.strip():
+        try:
+            jwt_k = derive_fernet_key_from_secret(jwt_secret.strip())
+            if jwt_k not in keys:
+                keys.append(jwt_k)
+        except Exception:
+            pass
+
+    return keys
 
 
 def encrypt_credential(plaintext: Optional[str], key: Optional[bytes] = None) -> Optional[str]:
@@ -99,10 +176,16 @@ def encrypt_credential(plaintext: Optional[str], key: Optional[bytes] = None) ->
     return f"{CIPHERTEXT_PREFIX}{encrypted_bytes.decode('utf-8')}"
 
 
-def decrypt_credential(ciphertext: Optional[str], key: Optional[bytes] = None) -> Optional[str]:
+def decrypt_credential(
+    ciphertext: Optional[str],
+    key: Optional[bytes] = None,
+    candidate_keys: Optional[list[bytes]] = None
+) -> Optional[str]:
     """
     Decrypts a stored credential.
     If prefixed with enc:v1:, decrypts using Fernet.
+    Tries primary key first, then candidate fallback keys (e.g. OLD_CREDENTIAL_ENCRYPTION_KEY)
+    to support seamless key rotation.
     If legacy plaintext (not starting with enc:v1:), returns it for backward compatibility.
     Raises RuntimeError on key mismatch or corrupted ciphertext.
     """
@@ -115,14 +198,24 @@ def decrypt_credential(ciphertext: Optional[str], key: Optional[bytes] = None) -
 
     if clean.startswith(CIPHERTEXT_PREFIX):
         raw_payload = clean[len(CIPHERTEXT_PREFIX):]
-        fernet_key = key or get_credential_fernet_key()
-        fernet = Fernet(fernet_key)
-        try:
-            decrypted_bytes = fernet.decrypt(raw_payload.encode("utf-8"))
-            return decrypted_bytes.decode("utf-8")
-        except InvalidToken as e:
-            logger.error("Failed to decrypt stored credential: key mismatch or corrupted ciphertext.")
-            raise RuntimeError("Failed to decrypt stored credential: key mismatch or corrupted ciphertext.") from e
+
+        # Assemble candidate keys
+        keys_to_try = [key] if key else (candidate_keys or get_decryption_fernet_keys())
+        if not keys_to_try:
+            raise RuntimeError("No decryption keys available to decrypt credential.")
+
+        last_error = None
+        for k in keys_to_try:
+            try:
+                fernet = Fernet(k)
+                decrypted_bytes = fernet.decrypt(raw_payload.encode("utf-8"))
+                return decrypted_bytes.decode("utf-8")
+            except InvalidToken as e:
+                last_error = e
+                continue
+
+        logger.error("Failed to decrypt stored credential: key mismatch or corrupted ciphertext.")
+        raise RuntimeError("Failed to decrypt stored credential: key mismatch or corrupted ciphertext.") from last_error
     else:
         # Legacy plaintext token (pre-migration)
         return clean

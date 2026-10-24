@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Validate Credential Encryption Keys in production
+    from app.core.credential_crypto import validate_production_keys
+    validate_production_keys()
+
     # Validate API key at startup
     if not settings.GEMINI_API_KEY:
         logger.warning("=" * 60)

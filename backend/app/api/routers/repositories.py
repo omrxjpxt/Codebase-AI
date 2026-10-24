@@ -567,14 +567,7 @@ async def analyze_github_pull_request(
         token=token
     )
 
-    # 2. Evaluate snapshot consistency against repo.commit_sha
-    consistency = evaluate_snapshot_consistency(
-        snapshot_sha=repo.commit_sha,
-        pr_base_sha=pr_meta["base_sha"],
-        pr_number=pr_number
-    )
-
-    # 3. Analyze change set using existing Phase 7/7.1/7.2 pipeline
+    # 2. Analyze change set using existing Phase 7/7.1/7.2 pipeline
     analysis = await analyze_change_set(
         db=db,
         repo_id=id,
@@ -584,7 +577,31 @@ async def analyze_github_pull_request(
         include_ai_explanation=request.include_ai_explanation if request.include_ai_explanation is not None else True
     )
 
-    # 4. Construct PR analysis metadata
+    # 3. Check for unindexed/missing changed files in the stored repository baseline
+    from app.services.git_provenance_service import normalize_repo_stored_path
+    stored_files_stmt = select(DBFile.path).where(DBFile.repository_id == id)
+    stored_paths = (await db.execute(stored_files_stmt)).scalars().all()
+    normalized_stored = {
+        normalize_repo_stored_path(p) for p in stored_paths
+    }
+
+    unindexed_changed_files = []
+    for f in analysis.get("changed_files", []):
+        raw_cf = f.get("path") or f.get("file_path") or ""
+        norm_cf = normalize_repo_stored_path(raw_cf)
+        # If it's a modified or deleted file that does not exist in the stored baseline
+        if f.get("change_type") != "added" and norm_cf not in normalized_stored:
+            unindexed_changed_files.append(norm_cf)
+
+    # 4. Evaluate snapshot consistency against repo.commit_sha and unindexed changed files
+    consistency = evaluate_snapshot_consistency(
+        snapshot_sha=repo.commit_sha,
+        pr_base_sha=pr_meta["base_sha"],
+        pr_number=pr_number,
+        unindexed_changed_files=unindexed_changed_files
+    )
+
+    # 5. Construct PR analysis metadata
     pr_analysis_meta = PullRequestAnalysisMetadata(
         pr_number=pr_number,
         title=pr_meta["title"],
@@ -601,7 +618,7 @@ async def analyze_github_pull_request(
         analysis_completeness=consistency["analysis_classification"]
     )
 
-    # 5. Inject PR metadata and consistency enforcement into response
+    # 6. Inject PR metadata and consistency enforcement into response
     analysis["pr_metadata"] = pr_analysis_meta.model_dump()
     analysis["analysis_completeness"] = consistency["analysis_classification"]
 
@@ -609,6 +626,119 @@ async def analyze_github_pull_request(
         analysis["limitations"] = [consistency["warning"]] + analysis.get("limitations", [])
 
     return analysis
+
+
+@router.get("/{id}/provenance")
+async def get_repository_provenance(
+    id: uuid.UUID,
+    x_github_token: Optional[str] = Header(None, alias="X-GitHub-Token"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Authoritative Git tree provenance verification:
+    Compares stored source files against GitHub Git tree blobs at repo.commit_sha.
+    Computes canonical Git blob SHA-1 hashes for all stored files.
+    """
+    repo = await get_repository_model_or_404(id, current_user.id, db)
+    if not repo.github_url or not repo.commit_sha:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Repository must be linked to GitHub and have a recorded commit SHA to verify provenance."
+        )
+
+    owner, repo_name = parse_github_repo_owner_name(repo.github_url)
+    token = get_effective_github_token(current_user, header_token=x_github_token)
+
+    from app.services.git_provenance_service import (
+        fetch_github_git_tree,
+        verify_stored_snapshot_provenance
+    )
+
+    git_blobs, meta = await fetch_github_git_tree(owner, repo_name, repo.commit_sha, token=token)
+    if meta.get("status_code") != 200:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to fetch Git tree from GitHub for commit {repo.commit_sha[:8]}: HTTP {meta.get('status_code')}"
+        )
+
+    files_stmt = select(DBFile).where(DBFile.repository_id == id)
+    files = (await db.execute(files_stmt)).scalars().all()
+
+    report = verify_stored_snapshot_provenance(files, git_blobs)
+    report["repository_id"] = str(repo.id)
+    report["repository_name"] = repo.name
+    report["github_url"] = repo.github_url
+    report["commit_sha"] = repo.commit_sha
+    return report
+
+
+class CommitImportRequest(BaseModel):
+    github_url: str
+    commit_sha: str
+    name: Optional[str] = None
+
+
+@router.post("/import-commit", response_model=RepositoryResponse, status_code=status.HTTP_201_CREATED)
+async def import_repository_at_commit(
+    request: CommitImportRequest,
+    x_github_token: Optional[str] = Header(None, alias="X-GitHub-Token"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Imports a repository snapshot from an exact GitHub commit SHA.
+    Guarantees authoritative source baseline provenance without altering existing repositories.
+    """
+    owner, repo_name = parse_github_repo_owner_name(request.github_url)
+    commit_sha = request.commit_sha.strip()
+    if len(commit_sha) < 7 or len(commit_sha) > 40:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Commit SHA must be between 7 and 40 hexadecimal characters."
+        )
+
+    token = get_effective_github_token(current_user, header_token=x_github_token)
+
+    from app.services.github_service import download_github_repo_at_commit
+    try:
+        temp_path = await download_github_repo_at_commit(owner, repo_name, commit_sha, token=token)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Failed to download repository at commit: {e}")
+
+    repo_display_name = request.name or f"{repo_name}@{commit_sha[:8]}"
+
+    try:
+        repo = await process_and_store_repository(db, current_user.id, repo_display_name, temp_path)
+        repo.github_url = f"https://github.com/{owner}/{repo_name}"
+        repo.commit_sha = commit_sha
+        await db.commit()
+        await db.refresh(repo)
+
+        readiness = await get_repository_readiness(db, repo)
+        file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
+        file_count = (await db.execute(file_count_stmt)).scalar() or 0
+        return {
+            "id": repo.id,
+            "name": repo.name,
+            "github_url": repo.github_url,
+            "commit_sha": repo.commit_sha,
+            "user_id": repo.user_id,
+            "status": readiness["status"],
+            "error_message": repo.error_message,
+            "summary": repo.summary,
+            "upload_date": repo.upload_date,
+            "file_count": file_count,
+            "chunk_count": readiness["total_chunks"],
+            "indexed_chunk_count": readiness["indexed_chunks"],
+            "is_indexed": readiness["is_indexed"],
+        }
+    finally:
+        if settings.DELETE_UPLOADED_ZIP_AFTER_INDEXING and os.path.exists(temp_path):
+            os.remove(temp_path)
+
 
 
 

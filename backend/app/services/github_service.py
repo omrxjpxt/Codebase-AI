@@ -128,11 +128,20 @@ def _build_github_headers(token: Optional[str] = None, accept: Optional[str] = N
     return headers
 
 
-def evaluate_snapshot_consistency(snapshot_sha: Optional[str], pr_base_sha: str, pr_number: Optional[int] = None) -> Dict[str, Any]:
+def evaluate_snapshot_consistency(
+    snapshot_sha: Optional[str],
+    pr_base_sha: str,
+    pr_number: Optional[int] = None,
+    unindexed_changed_files: Optional[List[str]] = None,
+    provenance_info: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     """
-    Compares the indexed repository snapshot's recorded commit SHA with the PR's base commit SHA.
+    Compares the indexed repository snapshot's recorded commit SHA with the PR's base commit SHA,
+    and validates whether changed files exist in the stored baseline.
     Enforces snapshot consistency requirement:
-    - verified_match: snapshot SHA matches PR base SHA exactly.
+    - verified_match: snapshot SHA matches PR base SHA exactly, and all modified files exist in baseline.
+    - partial_baseline: SHA matches, but PR modifies files not present/indexed in the baseline snapshot.
+    - content_mismatch: stored file contents differ from authoritative Git tree blobs at commit SHA.
     - commit_mismatch: snapshot SHA exists but differs from PR base SHA.
     - unknown_baseline: repository snapshot has no recorded commit SHA.
     """
@@ -143,6 +152,44 @@ def evaluate_snapshot_consistency(snapshot_sha: Optional[str], pr_base_sha: str,
         clean_base = pr_base_sha.strip().lower()
 
         if clean_snapshot == clean_base or clean_snapshot.startswith(clean_base) or clean_base.startswith(clean_snapshot):
+            # 1. Check if provenance verification identified content mismatches
+            if provenance_info and provenance_info.get("provenance_status") == "content_mismatch":
+                mismatch_count = provenance_info.get("mismatched_files_count", 0)
+                return {
+                    "status": "content_mismatch",
+                    "is_consistent": False,
+                    "snapshot_sha": snapshot_sha,
+                    "pr_base_sha": pr_base_sha,
+                    "warning": (
+                        f"Content Mismatch: Stored repository snapshot differs from Git tree blobs at commit {pr_base_sha[:8]} "
+                        f"({mismatch_count} files mismatched). Blast radius analysis is classified as PARTIAL."
+                    ),
+                    "analysis_classification": "partial",
+                    "explanation": f"Warning: Stored file contents differ from authoritative Git blobs at commit {pr_base_sha[:8]}."
+                }
+
+            # 2. Check if the PR modifies files that are missing/unindexed in the stored snapshot
+            if unindexed_changed_files:
+                sample_unindexed = ", ".join(unindexed_changed_files[:3])
+                if len(unindexed_changed_files) > 3:
+                    sample_unindexed += f" (+{len(unindexed_changed_files) - 3} more)"
+                return {
+                    "status": "partial_baseline",
+                    "is_consistent": False,
+                    "snapshot_sha": snapshot_sha,
+                    "pr_base_sha": pr_base_sha,
+                    "warning": (
+                        f"Partial Baseline: Stored repository snapshot matches {pr_label} base commit SHA ({pr_base_sha[:8]}), "
+                        f"but the change set modifies {len(unindexed_changed_files)} file(s) ({sample_unindexed}) "
+                        f"that are not present in the indexed source snapshot. Blast radius analysis is classified as PARTIAL."
+                    ),
+                    "analysis_classification": "partial",
+                    "explanation": (
+                        f"Notice: The indexed codebase matches commit {pr_base_sha[:8]}, but {pr_label} modifies files "
+                        f"({sample_unindexed}) not included in the indexed file set. Downstream impact analysis is classified as PARTIAL."
+                    )
+                }
+
             return {
                 "status": "verified_match",
                 "is_consistent": True,
@@ -468,3 +515,48 @@ async def download_github_repo(url: str) -> str:
         if os.path.exists(temp_path):
             os.remove(temp_path)
         raise e
+
+
+async def download_github_repo_at_commit(
+    owner: str,
+    repo: str,
+    commit_sha: str,
+    token: Optional[str] = None
+) -> str:
+    """
+    Downloads a repository snapshot at an exact commit SHA as a ZIP archive.
+    URL: https://api.github.com/repos/{owner}/{repo}/zipball/{commit_sha}
+    Returns path to downloaded temporary ZIP file.
+    """
+    if not commit_sha or len(commit_sha) < 7:
+        raise ValueError("Valid commit SHA must be provided to download repository at commit.")
+
+    api_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/zipball/{commit_sha}"
+    headers = _build_github_headers(token=token)
+
+    os.makedirs(settings.UPLOAD_DIRECTORY, exist_ok=True)
+    temp_path = os.path.join(settings.UPLOAD_DIRECTORY, f"{uuid.uuid4()}_{repo}_{commit_sha[:8]}.zip")
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+            async with client.stream("GET", api_url, headers=headers) as response:
+                if response.status_code == 404:
+                    raise ValueError(f"Repository {owner}/{repo} or commit {commit_sha} not found or is private.")
+                if response.status_code != 200:
+                    raise ValueError(f"Failed to download repository at commit: HTTP {response.status_code}")
+
+                with open(temp_path, "wb") as f:
+                    async for chunk in response.aiter_bytes(chunk_size=8192):
+                        f.write(chunk)
+
+        return temp_path
+    except httpx.RequestError as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        logger.error(f"Error downloading {owner}/{repo}@{commit_sha}: {e}")
+        raise ValueError("Network error while downloading the repository at commit.")
+    except Exception as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise e
+

@@ -1,0 +1,212 @@
+import hashlib
+import logging
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+GITHUB_API_BASE = "https://api.github.com"
+
+
+def compute_git_blob_sha(content: str | bytes) -> str:
+    """
+    Computes canonical Git blob SHA-1 hash for given text or binary content.
+    Convention: sha1("blob " + str(len(content_bytes)) + "\0" + content_bytes)
+    """
+    if isinstance(content, str):
+        content_bytes = content.encode("utf-8")
+    elif isinstance(content, bytes):
+        content_bytes = content
+    else:
+        raise TypeError(f"Expected str or bytes, got {type(content).__name__}")
+
+    header = f"blob {len(content_bytes)}\0".encode("ascii")
+    return hashlib.sha1(header + content_bytes).hexdigest()
+
+
+async def fetch_github_git_tree(
+    owner: str,
+    repo: str,
+    commit_sha: str,
+    token: Optional[str] = None,
+    timeout: float = 30.0
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """
+    Retrieves the recursive Git tree for a specific commit SHA using the GitHub REST API.
+    Follows redirects (301/302). Strictly read-only.
+    Returns:
+        (blobs_by_path, metadata)
+        blobs_by_path: { "pages/_app.tsx": {"sha": "...", "size": 283, ...} }
+    """
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{commit_sha}?recursive=1"
+    headers = {
+        "User-Agent": "CodeBase-AI",
+        "Accept": "application/vnd.github.v3+json",
+    }
+    if token and token.strip():
+        headers["Authorization"] = f"Bearer {token.strip()}"
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+        response = await client.get(url, headers=headers)
+        if response.status_code != 200:
+            logger.warning(
+                f"Failed to fetch git tree for {owner}/{repo}@{commit_sha}: HTTP {response.status_code}"
+            )
+            return {}, {"status_code": response.status_code, "error": response.text}
+
+        data = response.json()
+        tree_items = data.get("tree", [])
+        blobs_by_path: Dict[str, Dict[str, Any]] = {}
+        for item in tree_items:
+            if item.get("type") == "blob":
+                blobs_by_path[item["path"]] = {
+                    "sha": item.get("sha"),
+                    "size": item.get("size"),
+                    "mode": item.get("mode"),
+                }
+
+        meta = {
+            "status_code": 200,
+            "truncated": data.get("truncated", False),
+            "total_tree_items": len(tree_items),
+            "total_blobs": len(blobs_by_path),
+        }
+        return blobs_by_path, meta
+
+
+def normalize_repo_stored_path(path: str) -> str:
+    """
+    Normalizes a stored file path, stripping common archive wrapper prefixes
+    (e.g., 'samay-main/pages/index.tsx' -> 'pages/index.tsx').
+    """
+    clean = path.replace("\\", "/").strip("/")
+    parts = clean.split("/")
+    if len(parts) > 1 and parts[0].endswith("-main"):
+        clean = "/".join(parts[1:])
+    return clean
+
+
+def verify_stored_snapshot_provenance(
+    stored_files: List[Any],
+    git_blobs: Dict[str, Dict[str, Any]],
+    changed_file_paths: Optional[List[str]] = None,
+    wrapper_prefix: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Compares stored source files against GitHub Git tree blobs for a recorded commit SHA.
+    Distinguishes:
+    - verified_files: stored file content matches Git blob SHA exactly
+    - mismatched_files: stored file exists in Git tree, but content/SHA differs
+    - missing_in_git: stored file is not in the Git tree at that commit
+    - unstored_blobs: files present in the Git tree at that commit, but not stored in DB
+    - unindexed_changed_files: files modified/deleted by a PR that are NOT stored in DB
+
+    Returns a detailed provenance report and strict classification.
+    """
+    verified_files: List[str] = []
+    mismatched_files: List[Dict[str, Any]] = []
+    missing_in_git: List[str] = []
+
+    matched_git_paths: Set[str] = set()
+
+    for f in stored_files:
+        raw_path = getattr(f, "path", "")
+        content = getattr(f, "content", "") or ""
+
+        # Normalize path
+        norm_path = raw_path.replace("\\", "/").strip("/")
+        if wrapper_prefix and norm_path.startswith(f"{wrapper_prefix.strip('/')}/"):
+            norm_path = norm_path[len(f"{wrapper_prefix.strip('/')}/"):]
+        else:
+            norm_path = normalize_repo_stored_path(norm_path)
+
+        if norm_path not in git_blobs:
+            missing_in_git.append(raw_path)
+            continue
+
+        matched_git_paths.add(norm_path)
+        git_blob = git_blobs[norm_path]
+        expected_sha = git_blob.get("sha")
+
+        computed_sha = compute_git_blob_sha(content)
+        if computed_sha.lower() == (expected_sha or "").lower():
+            verified_files.append(norm_path)
+        else:
+            mismatched_files.append({
+                "path": norm_path,
+                "raw_path": raw_path,
+                "stored_sha": computed_sha,
+                "git_sha": expected_sha,
+            })
+
+    unstored_blobs = [p for p in git_blobs if p not in matched_git_paths]
+
+    # Evaluate PR changed files against stored baseline
+    unindexed_changed_files: List[str] = []
+    if changed_file_paths:
+        for p in changed_file_paths:
+            clean_p = p.replace("\\", "/").strip("/")
+            clean_p = normalize_repo_stored_path(clean_p)
+            # If the changed file is an unstored Git blob or completely missing from stored files
+            if clean_p not in verified_files:
+                unindexed_changed_files.append(clean_p)
+
+    # Classify overall provenance
+    total_stored = len(stored_files)
+    total_git_blobs = len(git_blobs)
+
+    if total_git_blobs == 0:
+        provenance_status = "unknown_baseline"
+        is_fully_verified = False
+        summary = "No Git tree data available to verify source provenance."
+    elif mismatched_files or missing_in_git:
+        provenance_status = "content_mismatch"
+        is_fully_verified = False
+        summary = (
+            f"Source baseline mismatch: {len(mismatched_files)} files have differing content "
+            f"and {len(missing_in_git)} stored files are missing in Git tree."
+        )
+    elif len(verified_files) == total_git_blobs and not unstored_blobs:
+        provenance_status = "full_snapshot_verified"
+        is_fully_verified = True
+        summary = f"Complete source verification: All {total_git_blobs} Git tree blobs verified in stored snapshot."
+    elif len(verified_files) > 0 and len(verified_files) == total_stored:
+        provenance_status = "subset_verified"
+        is_fully_verified = False  # Subset only, not full repository
+        summary = (
+            f"Subset verification: All {len(verified_files)} stored code files match Git blobs, "
+            f"but {len(unstored_blobs)} Git files (config, infra, or ignored assets) are not indexed."
+        )
+    else:
+        provenance_status = "partial_verified"
+        is_fully_verified = False
+        summary = f"Partial verification: {len(verified_files)}/{total_stored} stored files verified."
+
+    # Determine PR analysis classification
+    if is_fully_verified and not unindexed_changed_files:
+        pr_analysis_classification = "complete"
+    elif unindexed_changed_files:
+        pr_analysis_classification = "partial"
+    elif provenance_status == "subset_verified":
+        pr_analysis_classification = "partial"
+    else:
+        pr_analysis_classification = "partial"
+
+    return {
+        "provenance_status": provenance_status,
+        "is_fully_verified": is_fully_verified,
+        "pr_analysis_classification": pr_analysis_classification,
+        "summary": summary,
+        "total_stored_files": total_stored,
+        "total_git_blobs": total_git_blobs,
+        "verified_files_count": len(verified_files),
+        "mismatched_files_count": len(mismatched_files),
+        "missing_in_git_count": len(missing_in_git),
+        "unstored_blobs_count": len(unstored_blobs),
+        "unindexed_changed_files": unindexed_changed_files,
+        "verified_files": verified_files,
+        "mismatched_files": mismatched_files,
+        "missing_in_git": missing_in_git,
+        "unstored_blobs": unstored_blobs,
+    }

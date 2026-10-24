@@ -508,6 +508,14 @@ export default function PullRequestsModal({
                             <CheckCircle2 size={12} className="text-emerald-400" />
                             Verified Baseline Match ({pr.base.sha.slice(0, 7)})
                           </span>
+                        ) : consistency?.status === "partial_baseline" ? (
+                          <span
+                            title={consistency.warning || consistency.explanation}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] font-medium"
+                          >
+                            <AlertTriangle size={12} className="text-amber-400" />
+                            Partial Baseline ({pr.base.sha.slice(0, 7)} — Unindexed PR Files)
+                          </span>
                         ) : consistency?.status === "commit_mismatch" ? (
                           <span
                             title={consistency.explanation}
