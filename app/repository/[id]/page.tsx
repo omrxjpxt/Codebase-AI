@@ -2,7 +2,7 @@
 
 import { useState, use, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { History, Loader2, Sparkles, Flame, GitPullRequest } from "lucide-react";
+import { History, Loader2, Sparkles, Flame, GitPullRequest, ShieldCheck } from "lucide-react";
 import RepoSidebar from "@/components/repository/RepoSidebar";
 import ChatMessage from "@/components/repository/ChatMessage";
 import ChatInput from "@/components/repository/ChatInput";
@@ -11,6 +11,7 @@ import FileExplorer from "@/components/repository/FileExplorer";
 import ImpactAnalysisModal from "@/components/repository/ImpactAnalysisModal";
 import ChangeSetModal from "@/components/repository/ChangeSetModal";
 import PullRequestsModal from "@/components/repository/PullRequestsModal";
+import ReviewPoliciesModal from "@/components/repository/ReviewPoliciesModal";
 import { 
   fetchApi, 
   reindexRepository, 
@@ -70,6 +71,7 @@ export default function RepositoryPage({ params }: PageProps) {
   // Change Set Blast Radius state
   const [isChangeSetOpen, setIsChangeSetOpen] = useState(false);
   const [isPullRequestsOpen, setIsPullRequestsOpen] = useState(false);
+  const [isPoliciesOpen, setIsPoliciesOpen] = useState(false);
   const [selectedPrAnalysis, setSelectedPrAnalysis] = useState<ChangeSetAnalysisResponse | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -413,6 +415,13 @@ export default function RepositoryPage({ params }: PageProps) {
               </span>
             )}
             <button 
+              onClick={() => setIsPoliciesOpen(true)}
+              className="px-3 py-1.5 rounded-[8px] border border-cyan-500/30 bg-cyan-500/10 text-cyan-300 text-[12px] font-medium hover:bg-cyan-500/20 hover:border-cyan-500/50 transition-all flex items-center gap-1.5 mr-2"
+            >
+              <ShieldCheck size={14} className="text-cyan-400" />
+              Review Policies
+            </button>
+            <button 
               onClick={() => setIsPullRequestsOpen(true)}
               className="px-3 py-1.5 rounded-[8px] border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 text-[12px] font-medium hover:bg-emerald-500/20 hover:border-emerald-500/50 transition-all flex items-center gap-1.5 mr-2"
             >
@@ -633,6 +642,12 @@ export default function RepositoryPage({ params }: PageProps) {
           setViewerSource({ file_id: fileId, path, start_line: line, end_line: line });
           setIsViewerOpen(true);
         }}
+      />
+
+      <ReviewPoliciesModal
+        isOpen={isPoliciesOpen}
+        onClose={() => setIsPoliciesOpen(false)}
+        repositoryId={id}
       />
     </div>
   );

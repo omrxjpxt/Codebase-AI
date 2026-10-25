@@ -1786,6 +1786,31 @@ async def analyze_change_set(
 
     max_depth_reached = max([d["min_depth"] for d in merged_dependents], default=0)
 
+    # 14. Evaluate Configured Repository Review Policies
+    from app.models.policy import RepositoryPolicy
+    from app.services.policy_service import evaluate_policies_against_analysis
+
+    policy_stmt = select(RepositoryPolicy).where(RepositoryPolicy.repository_id == repo.id)
+    policies = (await db.execute(policy_stmt)).scalars().all()
+    policy_evaluation_dict = None
+    if policies:
+        evaluation = evaluate_policies_against_analysis(
+            policies=policies,
+            analysis={
+                "risk_prioritization": risk_info,
+                "changed_files": normalized_changed_files,
+                "summary": {
+                    "changed_files_count": len(normalized_changed_files),
+                    "total_blast_radius": total_blast,
+                },
+                "unresolved_dependencies": unresolved_dependencies,
+                "suggested_tests": suggested_tests,
+                "verification_recommendations": verification_recommendations,
+                "analysis_completeness": "complete"
+            }
+        )
+        policy_evaluation_dict = evaluation.model_dump()
+
     return {
         "change_set_id": change_set_id,
         "repository_id": str(repo.id),
@@ -1806,5 +1831,6 @@ async def analyze_change_set(
         "limitations": limitations,
         "verification_recommendations": verification_recommendations,
         "executed_checks": [],
-        "checks_execution_policy": "analysis_only_untrusted_execution_blocked"
+        "checks_execution_policy": "analysis_only_untrusted_execution_blocked",
+        "policy_evaluation": policy_evaluation_dict
     }

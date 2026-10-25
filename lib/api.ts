@@ -458,6 +458,7 @@ export interface ChangeSetAnalysisResponse {
   verification_recommendations?: VerificationCheck[];
   executed_checks?: any[];
   checks_execution_policy?: string;
+  policy_evaluation?: PolicyEvaluationResponse | null;
 }
 
 export interface ChangeSetAnalysisRequest {
@@ -568,6 +569,159 @@ export async function getRepositoryProvenance(
   return await fetchApi(`/repositories/${repositoryId}/provenance`, {
     method: "GET",
     headers,
+  });
+}
+
+// -------------------------------------------------------------
+// Phase 9: Configurable Review Policies & Review Gates
+// -------------------------------------------------------------
+
+export type PolicyRuleType =
+  | "operational_risk_threshold"
+  | "code_impact_threshold"
+  | "overall_priority_threshold"
+  | "infrastructure_file_changed"
+  | "exported_contract_modified"
+  | "source_baseline_incomplete"
+  | "unresolved_dependencies_present"
+  | "verification_gap_present";
+
+export type PolicySeverity = "low" | "medium" | "high" | "critical";
+
+export type PolicyOutcome = "passed" | "triggered" | "unevaluable";
+
+export interface RepositoryPolicy {
+  id: string;
+  repository_id: string;
+  name: string;
+  description?: string | null;
+  rule_type: PolicyRuleType;
+  severity: PolicySeverity;
+  is_enabled: boolean;
+  parameters: Record<string, any>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PolicyCreateRequest {
+  name: string;
+  description?: string;
+  rule_type: PolicyRuleType;
+  severity?: PolicySeverity;
+  is_enabled?: boolean;
+  parameters?: Record<string, any>;
+}
+
+export interface PolicyUpdateRequest {
+  name?: string;
+  description?: string;
+  rule_type?: PolicyRuleType;
+  severity?: PolicySeverity;
+  is_enabled?: boolean;
+  parameters?: Record<string, any>;
+}
+
+export interface PolicyEvaluationRuleResult {
+  policy_id: string;
+  name: string;
+  rule_type: PolicyRuleType;
+  severity: PolicySeverity;
+  is_enabled: boolean;
+  outcome: PolicyOutcome;
+  threshold_or_condition: Record<string, any>;
+  observed_value?: any;
+  explanation: string;
+  evidence: Array<Record<string, any>>;
+  recommended_action?: string | null;
+}
+
+export interface PolicyEvaluationSummary {
+  total_policies: number;
+  evaluated_count: number;
+  passed_count: number;
+  triggered_count: number;
+  unevaluable_count: number;
+  disabled_count: number;
+  has_blocking_violations: boolean;
+}
+
+export interface PolicyEvaluationResponse {
+  summary: PolicyEvaluationSummary;
+  results: PolicyEvaluationRuleResult[];
+  disclaimer: string;
+}
+
+export interface PolicyTemplate {
+  rule_type: PolicyRuleType;
+  name: string;
+  description: string;
+  severity: PolicySeverity;
+  is_enabled: boolean;
+  parameters: Record<string, any>;
+  category: string;
+}
+
+export async function getRepositoryPolicies(
+  repositoryId: string
+): Promise<RepositoryPolicy[]> {
+  return await fetchApi(`/repositories/${repositoryId}/policies`, {
+    method: "GET",
+  });
+}
+
+export async function createRepositoryPolicy(
+  repositoryId: string,
+  payload: PolicyCreateRequest
+): Promise<RepositoryPolicy> {
+  return await fetchApi(`/repositories/${repositoryId}/policies`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateRepositoryPolicy(
+  repositoryId: string,
+  policyId: string,
+  payload: PolicyUpdateRequest
+): Promise<RepositoryPolicy> {
+  return await fetchApi(`/repositories/${repositoryId}/policies/${policyId}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteRepositoryPolicy(
+  repositoryId: string,
+  policyId: string
+): Promise<{ success: boolean; deleted_policy_id: string }> {
+  return await fetchApi(`/repositories/${repositoryId}/policies/${policyId}`, {
+    method: "DELETE",
+  });
+}
+
+export async function seedStarterPolicies(
+  repositoryId: string
+): Promise<RepositoryPolicy[]> {
+  return await fetchApi(`/repositories/${repositoryId}/policies/seed-starter`, {
+    method: "POST",
+  });
+}
+
+export async function getPolicyTemplates(
+  repositoryId: string
+): Promise<PolicyTemplate[]> {
+  return await fetchApi(`/repositories/${repositoryId}/policies/templates`, {
+    method: "GET",
+  });
+}
+
+export async function evaluateRepositoryPolicies(
+  repositoryId: string,
+  analysis: any
+): Promise<PolicyEvaluationResponse> {
+  return await fetchApi(`/repositories/${repositoryId}/policies/evaluate`, {
+    method: "POST",
+    body: JSON.stringify(analysis),
   });
 }
 

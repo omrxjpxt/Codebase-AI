@@ -127,5 +127,6 @@ class ChangeSetAnalysisResponse(BaseModel):
     verification_recommendations: List[VerificationCheck] = Field(default_factory=list)
     executed_checks: List[Dict[str, Any]] = Field(default_factory=list)
     checks_execution_policy: str = Field("analysis_only_untrusted_execution_blocked", description="Security policy governing automated test execution")
+    policy_evaluation: Optional[Dict[str, Any]] = Field(None, description="Deterministic repository review policy evaluation results")
 
 

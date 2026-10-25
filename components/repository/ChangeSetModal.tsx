@@ -22,12 +22,17 @@ import {
   Flame,
   Info,
   Server,
-  Terminal
+  Terminal,
+  CheckCircle2,
+  XCircle,
+  AlertCircle
 } from "lucide-react";
 import {
   ChangeSetAnalysisResponse,
   analyzeChangeSetImpact,
-  MergedDependentFile
+  MergedDependentFile,
+  PolicyEvaluationResponse,
+  PolicyEvaluationRuleResult
 } from "@/lib/api";
 
 interface ChangeSetModalProps {
@@ -92,7 +97,7 @@ export default function ChangeSetModal({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState<ChangeSetAnalysisResponse | null>(initialData || null);
-  const [activeTab, setActiveTab] = useState<"blast_radius" | "changed_files" | "ai" | "tests" | "verifications" | "limitations">("blast_radius");
+  const [activeTab, setActiveTab] = useState<"blast_radius" | "changed_files" | "ai" | "tests" | "verifications" | "gates" | "limitations">("blast_radius");
 
   useEffect(() => {
     if (initialData) {
@@ -651,6 +656,38 @@ export default function ChangeSetModal({
               </button>
 
               <button
+                onClick={() => setActiveTab("gates")}
+                className={`py-3 px-3 text-[13px] font-medium border-b-2 transition-all flex items-center gap-2 ${
+                  activeTab === "gates"
+                    ? "border-cyan-500 text-cyan-400"
+                    : "border-transparent text-[var(--secondary-text)] hover:text-[var(--primary-text)]"
+                }`}
+              >
+                <ShieldAlert
+                  size={14}
+                  className={
+                    data.policy_evaluation && data.policy_evaluation.summary.triggered_count > 0
+                      ? "text-rose-400"
+                      : "text-cyan-400"
+                  }
+                />
+                Review Gates
+                {data.policy_evaluation && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${
+                      data.policy_evaluation.summary.triggered_count > 0
+                        ? "bg-rose-500/20 text-rose-300 border border-rose-500/30"
+                        : "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                    }`}
+                  >
+                    {data.policy_evaluation.summary.triggered_count > 0
+                      ? `${data.policy_evaluation.summary.triggered_count} Triggered`
+                      : `${data.policy_evaluation.summary.passed_count} Passed`}
+                  </span>
+                )}
+              </button>
+
+              <button
                 onClick={() => setActiveTab("limitations")}
                 className={`py-3 px-3 text-[13px] font-medium border-b-2 transition-all flex items-center gap-2 ${
                   activeTab === "limitations"
@@ -1099,6 +1136,207 @@ export default function ChangeSetModal({
                           )}
                         </div>
                       ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: Review Gates & Policies */}
+              {activeTab === "gates" && (
+                <div className="space-y-6">
+                  {/* Summary Banner */}
+                  {data.policy_evaluation ? (
+                    <>
+                      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                        <div className="p-3.5 rounded-[10px] bg-[var(--surface)] border border-[var(--border)] flex flex-col">
+                          <span className="text-[11px] text-[var(--secondary-text)] uppercase tracking-wider font-semibold">
+                            Total Gates
+                          </span>
+                          <span className="text-[20px] font-bold text-[var(--primary-text)] mt-1 font-mono">
+                            {data.policy_evaluation.summary.evaluated_count}
+                          </span>
+                          <span className="text-[11px] text-[var(--secondary-text)] mt-0.5">
+                            {data.policy_evaluation.summary.total_policies} configured
+                          </span>
+                        </div>
+
+                        <div className="p-3.5 rounded-[10px] bg-[var(--surface)] border border-rose-900/40 flex flex-col">
+                          <span className="text-[11px] text-rose-400 uppercase tracking-wider font-semibold">
+                            Triggered
+                          </span>
+                          <span className="text-[20px] font-bold text-rose-300 mt-1 font-mono">
+                            {data.policy_evaluation.summary.triggered_count}
+                          </span>
+                          <span className="text-[11px] text-rose-400/80 mt-0.5">
+                            {data.policy_evaluation.summary.has_blocking_violations
+                              ? "Blocking violations"
+                              : "No blocking violations"}
+                          </span>
+                        </div>
+
+                        <div className="p-3.5 rounded-[10px] bg-[var(--surface)] border border-emerald-900/40 flex flex-col">
+                          <span className="text-[11px] text-emerald-400 uppercase tracking-wider font-semibold">
+                            Passed
+                          </span>
+                          <span className="text-[20px] font-bold text-emerald-300 mt-1 font-mono">
+                            {data.policy_evaluation.summary.passed_count}
+                          </span>
+                          <span className="text-[11px] text-emerald-400/80 mt-0.5">
+                            Satisfied conditions
+                          </span>
+                        </div>
+
+                        <div className="p-3.5 rounded-[10px] bg-[var(--surface)] border border-amber-900/40 flex flex-col">
+                          <span className="text-[11px] text-amber-400 uppercase tracking-wider font-semibold">
+                            Unevaluable
+                          </span>
+                          <span className="text-[20px] font-bold text-amber-300 mt-1 font-mono">
+                            {data.policy_evaluation.summary.unevaluable_count}
+                          </span>
+                          <span className="text-[11px] text-amber-400/80 mt-0.5">
+                            Missing/unverified data
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Disclaimer banner */}
+                      <div className="p-3 rounded-[8px] bg-cyan-950/20 border border-cyan-800/30 text-cyan-300 text-[12px] flex items-start gap-2.5">
+                        <Info size={16} className="text-cyan-400 flex-shrink-0 mt-0.5" />
+                        <span className="leading-relaxed">
+                          {data.policy_evaluation.disclaimer ||
+                            "Policies provide deterministic review guidance based on repository configuration and change-set evidence. They do not automatically approve, block, or modify GitHub pull requests."}
+                        </span>
+                      </div>
+
+                      {/* Rule Results List */}
+                      <div className="space-y-3">
+                        <h4 className="text-[14px] font-semibold text-[var(--primary-text)] flex items-center justify-between">
+                          <span>Evaluated Review Gate Results</span>
+                          <span className="text-[12px] font-normal text-[var(--secondary-text)]">
+                            Deterministic analysis output
+                          </span>
+                        </h4>
+
+                        {data.policy_evaluation.results.map((rule, rIdx) => {
+                          const isTriggered = rule.outcome === "triggered";
+                          const isPassed = rule.outcome === "passed";
+                          const isUnevaluable = rule.outcome === "unevaluable";
+
+                          const borderColor = isTriggered
+                            ? "border-rose-900/60 bg-rose-950/10"
+                            : isUnevaluable
+                            ? "border-amber-900/60 bg-amber-950/10"
+                            : "border-zinc-800 bg-[var(--surface)]/60";
+
+                          const outcomeBadge = isTriggered ? (
+                            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-950/50 text-rose-300 border border-rose-800/60 flex items-center gap-1">
+                              <XCircle size={12} />
+                              TRIGGERED
+                            </span>
+                          ) : isUnevaluable ? (
+                            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-950/50 text-amber-300 border border-amber-800/60 flex items-center gap-1">
+                              <AlertCircle size={12} />
+                              UNEVALUABLE
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-950/50 text-emerald-300 border border-emerald-800/60 flex items-center gap-1">
+                              <CheckCircle2 size={12} />
+                              PASSED
+                            </span>
+                          );
+
+                          return (
+                            <div
+                              key={rIdx}
+                              className={`p-4 rounded-[10px] border ${borderColor} space-y-2.5 transition-all`}
+                            >
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="space-y-1">
+                                  <div className="flex items-center gap-2.5 flex-wrap">
+                                    <span className="text-[14px] font-semibold text-[var(--primary-text)]">
+                                      {rule.name}
+                                    </span>
+                                    {outcomeBadge}
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase bg-zinc-800 text-zinc-300 border border-zinc-700">
+                                      {rule.severity}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800/60 text-zinc-400 border border-zinc-800">
+                                      {rule.rule_type}
+                                    </span>
+                                  </div>
+                                  <p className="text-[12px] text-[var(--secondary-text)] leading-relaxed">
+                                    {rule.explanation}
+                                  </p>
+                                </div>
+                              </div>
+
+                              {/* Threshold / Condition vs Observed Value */}
+                              <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                                {rule.threshold_or_condition && Object.keys(rule.threshold_or_condition).length > 0 && (
+                                  <span className="px-2 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] font-mono text-zinc-300">
+                                    Config: {JSON.stringify(rule.threshold_or_condition)}
+                                  </span>
+                                )}
+                                {rule.observed_value !== undefined && rule.observed_value !== null && (
+                                  <span
+                                    className={`px-2 py-0.5 rounded border font-mono ${
+                                      isTriggered
+                                        ? "bg-rose-950/30 border-rose-900/50 text-rose-300 font-semibold"
+                                        : "bg-zinc-900 border-zinc-800 text-zinc-300"
+                                    }`}
+                                  >
+                                    Observed: {typeof rule.observed_value === "object" ? JSON.stringify(rule.observed_value) : String(rule.observed_value)}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Grounded Evidence List */}
+                              {rule.evidence && rule.evidence.length > 0 && (
+                                <div className="pt-2 border-t border-[var(--border)]/60 space-y-1.5">
+                                  <span className="text-[11px] font-medium text-[var(--secondary-text)]">
+                                    Technical Evidence ({rule.evidence.length} items):
+                                  </span>
+                                  <div className="space-y-1 max-h-36 overflow-y-auto">
+                                    {rule.evidence.map((ev, eIdx) => (
+                                      <div
+                                        key={eIdx}
+                                        className="text-[11px] font-mono bg-[var(--background)] p-1.5 rounded border border-[var(--border)] text-zinc-300 flex items-center justify-between"
+                                      >
+                                        <span>{ev.file || ev.path || ev.factor || JSON.stringify(ev)}</span>
+                                        {ev.category && (
+                                          <span className="text-[10px] text-cyan-400 uppercase ml-2">
+                                            {ev.category}
+                                          </span>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Recommended Next Action */}
+                              {rule.recommended_action && (
+                                <div className="p-2.5 rounded-[6px] bg-indigo-950/20 border border-indigo-900/40 text-[12px] text-indigo-300 flex items-start gap-2">
+                                  <ArrowRight size={14} className="text-indigo-400 flex-shrink-0 mt-0.5" />
+                                  <span>
+                                    <strong>Recommended Action:</strong> {rule.recommended_action}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="py-12 text-center border border-dashed border-[var(--border)] rounded-xl p-6 bg-[var(--surface)]/30">
+                      <ShieldCheck size={36} className="mx-auto mb-2 text-zinc-600" />
+                      <h4 className="text-[14px] font-medium text-[var(--primary-text)] mb-1">
+                        No review policies configured for this repository
+                      </h4>
+                      <p className="text-[12px] text-[var(--secondary-text)] max-w-md mx-auto">
+                        Repository owners can configure review gates via the <strong>Review Policies</strong> button in the repository header.
+                      </p>
                     </div>
                   )}
                 </div>

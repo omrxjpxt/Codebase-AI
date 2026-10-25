@@ -4,5 +4,6 @@ from app.models.repository import Repository
 from app.models.file import File
 from app.models.chunk import Chunk
 from app.models.chat import ChatSession, Message
+from app.models.policy import RepositoryPolicy
 
 # This file helps Alembic find all models in one place

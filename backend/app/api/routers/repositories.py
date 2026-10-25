@@ -625,6 +625,19 @@ async def analyze_github_pull_request(
     if not consistency["is_consistent"] and consistency.get("warning"):
         analysis["limitations"] = [consistency["warning"]] + analysis.get("limitations", [])
 
+    # 7. Evaluate configured repository review policies with authoritative PR metadata
+    from app.models.policy import RepositoryPolicy
+    from app.services.policy_service import evaluate_policies_against_analysis
+
+    policy_stmt = select(RepositoryPolicy).where(RepositoryPolicy.repository_id == id)
+    policies = (await db.execute(policy_stmt)).scalars().all()
+    if policies:
+        evaluation = evaluate_policies_against_analysis(
+            policies=policies,
+            analysis=analysis
+        )
+        analysis["policy_evaluation"] = evaluation.model_dump()
+
     return analysis
 
 
@@ -738,6 +751,191 @@ async def import_repository_at_commit(
     finally:
         if settings.DELETE_UPLOADED_ZIP_AFTER_INDEXING and os.path.exists(temp_path):
             os.remove(temp_path)
+
+
+# ---------------------------------------------------------------------------
+# Policy Management & Review Gates Endpoints (Phase 9)
+# ---------------------------------------------------------------------------
+from app.models.policy import RepositoryPolicy
+from app.schemas.policy import (
+    PolicyCreateRequest,
+    PolicyUpdateRequest,
+    PolicyResponse,
+    PolicyEvaluationResponse,
+    STARTER_POLICY_TEMPLATES,
+)
+from app.services.policy_service import evaluate_policies_against_analysis
+
+
+@router.get("/{id}/policies", response_model=List[PolicyResponse])
+async def list_repository_policies(
+    id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Lists all configured review policies for a repository. Authenticated owner only."""
+    await get_repository_model_or_404(id, current_user.id, db)
+    stmt = (
+        select(RepositoryPolicy)
+        .where(RepositoryPolicy.repository_id == id)
+        .order_by(RepositoryPolicy.created_at.asc())
+    )
+    policies = (await db.execute(stmt)).scalars().all()
+    return [PolicyResponse.model_validate(p) for p in policies]
+
+
+@router.post("/{id}/policies", response_model=PolicyResponse, status_code=status.HTTP_201_CREATED)
+async def create_repository_policy(
+    id: uuid.UUID,
+    request: PolicyCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Creates a review policy for a repository. Authenticated owner only."""
+    await get_repository_model_or_404(id, current_user.id, db)
+    policy = RepositoryPolicy(
+        repository_id=id,
+        name=request.name.strip(),
+        description=request.description.strip() if request.description else None,
+        rule_type=request.rule_type.value,
+        severity=request.severity.value,
+        is_enabled=request.is_enabled,
+        parameters=request.parameters
+    )
+    db.add(policy)
+    await db.commit()
+    await db.refresh(policy)
+    return PolicyResponse.model_validate(policy)
+
+
+@router.get("/{id}/policies/templates", response_model=List[Dict[str, Any]])
+async def get_starter_policy_templates(
+    id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Retrieves sensible starter policy templates without applying them. Authenticated owner only."""
+    await get_repository_model_or_404(id, current_user.id, db)
+    return STARTER_POLICY_TEMPLATES
+
+
+@router.post("/{id}/policies/seed-starter", response_model=List[PolicyResponse], status_code=status.HTTP_201_CREATED)
+async def seed_starter_policies(
+    id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Idempotently seeds standard starter policies for the repository without overwriting existing custom policies.
+    Authenticated owner only.
+    """
+    await get_repository_model_or_404(id, current_user.id, db)
+    existing_stmt = select(RepositoryPolicy).where(RepositoryPolicy.repository_id == id)
+    existing = (await db.execute(existing_stmt)).scalars().all()
+    existing_types = {p.rule_type for p in existing}
+
+    created = []
+    for tpl in STARTER_POLICY_TEMPLATES:
+        if tpl["rule_type"] not in existing_types:
+            pol = RepositoryPolicy(
+                repository_id=id,
+                name=tpl["name"],
+                description=tpl.get("description"),
+                rule_type=tpl["rule_type"],
+                severity=tpl["severity"],
+                is_enabled=True,
+                parameters=tpl.get("parameters", {})
+            )
+            db.add(pol)
+            created.append(pol)
+
+    if created:
+        await db.commit()
+        for p in created:
+            await db.refresh(p)
+
+    all_policies_stmt = select(RepositoryPolicy).where(RepositoryPolicy.repository_id == id).order_by(RepositoryPolicy.created_at.asc())
+    all_policies = (await db.execute(all_policies_stmt)).scalars().all()
+    return [PolicyResponse.model_validate(p) for p in all_policies]
+
+
+@router.put("/{id}/policies/{policy_id}", response_model=PolicyResponse)
+async def update_repository_policy(
+    id: uuid.UUID,
+    policy_id: uuid.UUID,
+    request: PolicyUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Updates a repository policy. Authenticated owner only."""
+    await get_repository_model_or_404(id, current_user.id, db)
+    policy_stmt = select(RepositoryPolicy).where(
+        RepositoryPolicy.id == policy_id,
+        RepositoryPolicy.repository_id == id
+    )
+    policy = (await db.execute(policy_stmt)).scalar_one_or_none()
+    if not policy:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy not found.")
+
+    if request.name is not None:
+        policy.name = request.name.strip()
+    if request.description is not None:
+        policy.description = request.description.strip() if request.description else None
+    if request.rule_type is not None:
+        policy.rule_type = request.rule_type.value
+    if request.severity is not None:
+        policy.severity = request.severity.value
+    if request.is_enabled is not None:
+        policy.is_enabled = request.is_enabled
+    if request.parameters is not None:
+        merged_params = dict(policy.parameters or {})
+        merged_params.update(request.parameters)
+        policy.parameters = merged_params
+
+    await db.commit()
+    await db.refresh(policy)
+    return PolicyResponse.model_validate(policy)
+
+
+@router.delete("/{id}/policies/{policy_id}")
+async def delete_repository_policy(
+    id: uuid.UUID,
+    policy_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Deletes a repository policy. Authenticated owner only."""
+    await get_repository_model_or_404(id, current_user.id, db)
+    policy_stmt = select(RepositoryPolicy).where(
+        RepositoryPolicy.id == policy_id,
+        RepositoryPolicy.repository_id == id
+    )
+    policy = (await db.execute(policy_stmt)).scalar_one_or_none()
+    if not policy:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy not found.")
+
+    await db.delete(policy)
+    await db.commit()
+    return {"detail": "Policy deleted successfully."}
+
+
+@router.post("/{id}/policies/evaluate", response_model=PolicyEvaluationResponse)
+async def evaluate_repository_policies_endpoint(
+    id: uuid.UUID,
+    analysis: Dict[str, Any],
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Evaluates enabled repository policies against a supplied change-set analysis payload.
+    Authenticated owner only.
+    """
+    await get_repository_model_or_404(id, current_user.id, db)
+    policy_stmt = select(RepositoryPolicy).where(RepositoryPolicy.repository_id == id)
+    policies = (await db.execute(policy_stmt)).scalars().all()
+
+    return evaluate_policies_against_analysis(policies=policies, analysis=analysis)
+
 
 
 

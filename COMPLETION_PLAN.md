@@ -923,6 +923,73 @@ Eliminated the zero-risk blindspot for pull requests and change sets that alter 
    - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
    - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, and citations.
 
+---
+
+## Phase 9: Configurable PR Risk Policies & Review Gates (COMPLETED)
+
+### Status: COMPLETED
+Enables repository owners to define, configure, and enforce custom pull-request review policies and deterministic review gates. Evaluates change sets against configured policies and reports whether each rule passes, triggers (violates), or cannot be evaluated due to incomplete technical evidence, without automatically approving, blocking, merging, or modifying pull requests:
+
+1. **Persistent Repository-Scoped Policy Model (`backend/app/models/policy.py`, Alembic Migration `7a3d9e84b2c1`):**
+   - Implemented `RepositoryPolicy` model in PostgreSQL table `repository_policies`:
+     - `id`: UUID primary key.
+     - `repository_id`: UUID foreign key referencing `repositories.id` (with `ON DELETE CASCADE`).
+     - `name`: Human-readable policy name (max 255 chars).
+     - `description`: Optional policy rationale or review gate requirements (max 1000 chars).
+     - `rule_type`: Validated enum (`PolicyRuleType`).
+     - `severity`: Validated enum (`PolicySeverity`: `low`, `medium`, `high`, `critical`).
+     - `is_enabled`: Boolean flag allowing owners to toggle rules on/off without deletion.
+     - `parameters`: JSONB structured configuration parameters (validated thresholds, categories, limits).
+     - `created_at` & `updated_at`: UTC timestamps.
+   - Applied Alembic migration `7a3d9e84b2c1_add_repository_policies.py` cleanly on top of `019539cd8029`.
+
+2. **Bounded Rule Types & Validated Parameter Schemas (`backend/app/schemas/policy.py`):**
+   - Strictly bounded set of 8 supported rule types (rejecting arbitrary Python, SQL, JS, or shell expressions):
+     1. `operational_risk_threshold`: Triggers if `operational_risk_score >= threshold` (validated 0–100).
+     2. `code_impact_threshold`: Triggers if `code_impact_score >= threshold` (validated 0–100).
+     3. `overall_priority_threshold`: Triggers if combined `score >= threshold` (validated 0–100).
+     4. `infrastructure_file_changed`: Triggers if changed files match specified categories (e.g. `docker`, `ci_cd`, `environment`, `scripts`).
+     5. `exported_contract_modified`: Triggers if exported contracts (public API routes, models, interfaces) are modified.
+     6. `source_baseline_incomplete`: Triggers if baseline Git snapshot is partial, mismatched, or unverified against Git tree.
+     7. `unresolved_dependencies_present`: Triggers if unresolved dynamic/unindexed imports exceed `max_allowed` (default 0).
+     8. `verification_gap_present`: Triggers if automated test coverage gaps exist or unexecuted verification recommendations remain.
+   - Pre-configured starter policy templates (`STARTER_POLICY_TEMPLATES`) providing standard industry gates that repository owners can opt-in or seed with a single click.
+
+3. **Deterministic Policy Evaluation Service (`backend/app/services/policy_service.py`):**
+   - Consumes structured change-set analysis and evaluates each enabled policy deterministically.
+   - **Outcomes:** `passed`, `triggered`, or `unevaluable`.
+   - **Honest Unknown Handling:**
+     - Missing risk fields yield `unevaluable` instead of silently assuming zero.
+     - Incomplete or mismatched source baselines trigger the `source_baseline_incomplete` policy or yield `unevaluable` where verified provenance is required.
+     - Disabled policies evaluate to `passed` with `is_enabled = False` and are excluded from active triggering and blocking violations.
+     - Distinguishes technical findings from configured policy outcomes and AI interpretations.
+   - **Traceable Evidence:** Every triggered rule attaches actual technical evidence items (changed files, diff snippets, risk factors, or provenance mismatch counts).
+   - Generates actionable `recommended_action` for each rule.
+
+4. **Authorized REST APIs (`backend/app/api/routers/repositories.py`):**
+   - `GET /repositories/{id}/policies`: List configured policies for repository (owner only).
+   - `POST /repositories/{id}/policies`: Create custom policy with Pydantic parameter validation (owner only).
+   - `GET /repositories/{id}/policies/templates`: Discover available starter templates (owner only).
+   - `POST /repositories/{id}/policies/seed-starter`: Idempotently seed starter gates without overwriting custom policies.
+   - `PUT /repositories/{id}/policies/{policy_id}`: Update name, description, severity, status, or parameters (owner only).
+   - `DELETE /repositories/{id}/policies/{policy_id}`: Delete policy with ownership verification (owner only).
+   - `POST /repositories/{id}/policies/evaluate`: Evaluate repository policies against a supplied change-set analysis.
+   - Automated integration: `POST /repositories/{id}/change-set-impact` and `POST /repositories/{id}/github/pulls/{pr}/analyze` automatically evaluate configured policies and populate `policy_evaluation` in the response.
+
+5. **Frontend UI Integration (`components/repository/ReviewPoliciesModal.tsx`, `components/repository/ChangeSetModal.tsx`, `app/repository/[id]/page.tsx`):**
+   - **Review Policies Modal:** Accessible from the repository header (`Review Policies` button with cyan shield badge). Repository owners can view policies, toggle enabled state, create custom policies with threshold sliders, edit parameters, delete policies with confirmation dialogs, and seed starter templates.
+   - **Review Gates Sub-Tab in ChangeSetModal:** Displays a dedicated tab with triggered/passed count badge. Shows aggregate summary cards (Total Gates, Triggered Violations, Passed, Unevaluable), review guidance disclaimer, and detailed cards for each rule with severity, config vs observed values, technical evidence chips, explanation, and recommended actions.
+
+6. **Automated Test Suite & Build Verification Results:**
+   - [x] Backend test suite: **166 / 166 tests passing** in 32.63s (`pytest backend/tests`).
+   - [x] Added `backend/tests/test_policy_engine.py` (20 comprehensive tests covering threshold boundaries, all 8 rule types, honest `unevaluable` on missing data, disabled policy behavior, deterministic repeated runs, starter template evaluation on PR #219, policy CRUD lifecycle, idempotent starter seeding, input validation error handling (422), and cross-user authorization isolation (404)).
+   - [x] Database migration: Revision `7a3d9e84b2c1` (head) applied cleanly.
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
+   - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, and citations.
+
 
 
 

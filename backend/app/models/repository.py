@@ -23,3 +23,4 @@ class Repository(Base):
     files = relationship("File", back_populates="repository", cascade="all, delete-orphan")
     chunks = relationship("Chunk", back_populates="repository", cascade="all, delete-orphan")
     chat_sessions = relationship("ChatSession", back_populates="repository", cascade="all, delete-orphan")
+    policies = relationship("RepositoryPolicy", back_populates="repository", cascade="all, delete-orphan")
