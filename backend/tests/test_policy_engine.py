@@ -117,8 +117,9 @@ def test_disabled_policy_never_triggers():
     )
     analysis = {"risk_prioritization": {"operational_risk_score": 90}}
     res = evaluate_single_policy(policy, analysis)
-    assert res.outcome == PolicyOutcome.PASSED
+    assert res.outcome == PolicyOutcome.DISABLED
     assert res.is_enabled is False
+    assert "disabled" in res.explanation.lower()
 
 
 def test_infrastructure_file_changed_rule():
@@ -520,3 +521,236 @@ async def test_policy_create_validation_errors(test_user_a, auth_headers_a):
         }
         res_bad_type = await client.post(f"/repositories/{repo_id}/policies", headers=auth_headers_a, json=bad_type_payload)
         assert res_bad_type.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.1: Policy Evidence Integrity & Evaluation Semantics Audit Tests
+# ---------------------------------------------------------------------------
+
+def test_disabled_policy_aggregate_summary_metrics():
+    """Disabled policies must evaluate to DISABLED, contribute to disabled_count, and never block."""
+    p_enabled = RepositoryPolicy(
+        id=uuid.uuid4(),
+        repository_id=uuid.uuid4(),
+        name="Enabled Low Threshold",
+        rule_type=PolicyRuleType.OPERATIONAL_RISK_THRESHOLD.value,
+        severity="critical",
+        is_enabled=True,
+        parameters={"threshold": 20}
+    )
+    p_disabled = RepositoryPolicy(
+        id=uuid.uuid4(),
+        repository_id=uuid.uuid4(),
+        name="Disabled Strict Rule",
+        rule_type=PolicyRuleType.OPERATIONAL_RISK_THRESHOLD.value,
+        severity="critical",
+        is_enabled=False,
+        parameters={"threshold": 10}
+    )
+    analysis = {"risk_prioritization": {"operational_risk_score": 15}}
+    eval_res = evaluate_policies_against_analysis([p_enabled, p_disabled], analysis)
+
+    assert eval_res.summary.total_policies_count == 2
+    assert eval_res.summary.evaluated_count == 1
+    assert eval_res.summary.enabled_policies_count == 1
+    assert eval_res.summary.disabled_count == 1
+    assert eval_res.summary.disabled_policies_count == 1
+    assert eval_res.summary.passed_count == 1
+    assert eval_res.summary.triggered_count == 0
+    assert eval_res.summary.has_blocking_violations is False
+
+    disabled_rule = next(r for r in eval_res.results if r.policy_id == str(p_disabled.id))
+    assert disabled_rule.outcome == PolicyOutcome.DISABLED
+    assert disabled_rule.is_enabled is False
+
+
+def test_unverified_source_baseline_cannot_pass_without_pr_metadata():
+    """An analysis payload without authoritative PR metadata must never satisfy complete provenance."""
+    policy = RepositoryPolicy(
+        id=uuid.uuid4(),
+        repository_id=uuid.uuid4(),
+        name="Verified Baseline Rule",
+        rule_type=PolicyRuleType.SOURCE_BASELINE_INCOMPLETE.value,
+        severity="high",
+        is_enabled=True,
+        parameters={}
+    )
+
+    # 1. Client provides completeness="complete" but NO pr_metadata -> UNEVALUABLE (never passed)
+    analysis_no_meta = {"analysis_completeness": "complete", "pr_metadata": None}
+    res = evaluate_single_policy(policy, analysis_no_meta)
+    assert res.outcome == PolicyOutcome.UNEVALUABLE
+    assert "metadata is absent" in res.explanation.lower()
+
+    # 2. Client provides empty analysis -> UNEVALUABLE
+    res_empty = evaluate_single_policy(policy, {})
+    assert res_empty.outcome == PolicyOutcome.UNEVALUABLE
+
+
+def test_aggregate_summary_count_consistency_invariants():
+    """Test strict mathematical invariants across passed, triggered, unevaluable, and disabled rules."""
+    p_pass1 = RepositoryPolicy(id=uuid.uuid4(), repository_id=uuid.uuid4(), name="P1", rule_type="operational_risk_threshold", severity="low", is_enabled=True, parameters={"threshold": 50})
+    p_pass2 = RepositoryPolicy(id=uuid.uuid4(), repository_id=uuid.uuid4(), name="P2", rule_type="code_impact_threshold", severity="low", is_enabled=True, parameters={"threshold": 50})
+    p_trig = RepositoryPolicy(id=uuid.uuid4(), repository_id=uuid.uuid4(), name="T1", rule_type="operational_risk_threshold", severity="high", is_enabled=True, parameters={"threshold": 10})
+    p_uneval = RepositoryPolicy(id=uuid.uuid4(), repository_id=uuid.uuid4(), name="U1", rule_type="source_baseline_incomplete", severity="medium", is_enabled=True, parameters={})
+    p_dis1 = RepositoryPolicy(id=uuid.uuid4(), repository_id=uuid.uuid4(), name="D1", rule_type="operational_risk_threshold", severity="critical", is_enabled=False, parameters={"threshold": 5})
+    p_dis2 = RepositoryPolicy(id=uuid.uuid4(), repository_id=uuid.uuid4(), name="D2", rule_type="code_impact_threshold", severity="critical", is_enabled=False, parameters={"threshold": 5})
+
+    analysis = {
+        "risk_prioritization": {"operational_risk_score": 25, "code_impact_score": 25, "score": 25},
+        # Missing pr_metadata makes U1 unevaluable
+    }
+
+    policies = [p_pass1, p_pass2, p_trig, p_uneval, p_dis1, p_dis2]
+    eval_res = evaluate_policies_against_analysis(policies, analysis)
+
+    summary = eval_res.summary
+    assert summary.total_policies_count == 6
+    assert summary.disabled_count == 2
+    assert summary.evaluated_count == 4
+    assert summary.passed_count == 2
+    assert summary.triggered_count == 1
+    assert summary.unevaluable_count == 1
+
+    # Exact mathematical invariants:
+    assert summary.total_policies_count == summary.evaluated_count + summary.disabled_count
+    assert summary.evaluated_count == summary.passed_count + summary.triggered_count + summary.unevaluable_count
+    assert summary.has_blocking_violations is True  # p_trig is high severity
+    assert summary.highest_triggered_severity == "high"
+
+
+@pytest.mark.asyncio
+async def test_forged_risk_score_simulation_flagged_not_authoritative(test_user_a, auth_headers_a):
+    """Client-supplied analysis payload without server recomputation must be flagged as simulation."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        repo_id = uuid.uuid4()
+        async with TestSessionLocal() as session:
+            repo = Repository(id=repo_id, user_id=test_user_a.id, name="sim-repo", status="indexed")
+            session.add(repo)
+            policy = RepositoryPolicy(
+                id=uuid.uuid4(),
+                repository_id=repo_id,
+                name="Strict Gate",
+                rule_type="operational_risk_threshold",
+                severity="high",
+                is_enabled=True,
+                parameters={"threshold": 30}
+            )
+            session.add(policy)
+            await session.commit()
+
+        # Client fabricates a low risk score
+        forged_payload = {
+            "analysis": {
+                "repository_id": str(repo_id),
+                "risk_prioritization": {"operational_risk_score": 5}
+            }
+        }
+        res = await client.post(f"/repositories/{repo_id}/policies/evaluate", headers=auth_headers_a, json=forged_payload)
+        assert res.status_code == 200
+        data = res.json()
+        assert data["is_authoritative"] is False
+        assert data["evaluation_mode"] == "simulation"
+        assert "SIMULATION ONLY" in data["disclaimer"]
+
+
+@pytest.mark.asyncio
+async def test_require_authoritative_rejects_client_supplied_payload(test_user_a, auth_headers_a):
+    """If client demands authoritative evaluation but sends client payload without pr_number, reject with 400."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        repo_id = uuid.uuid4()
+        async with TestSessionLocal() as session:
+            repo = Repository(id=repo_id, user_id=test_user_a.id, name="auth-repo", status="indexed")
+            session.add(repo)
+            await session.commit()
+
+        payload = {
+            "require_authoritative": True,
+            "analysis": {"risk_prioritization": {"operational_risk_score": 10}}
+        }
+        res = await client.post(f"/repositories/{repo_id}/policies/evaluate", headers=auth_headers_a, json=payload)
+        assert res.status_code == 400
+        assert "cannot produce authoritative" in res.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_mismatched_repository_id_rejected_in_evaluation_endpoint(test_user_a, auth_headers_a):
+    """Analysis payload with mismatched repository_id must be rejected with 400."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        repo_id = uuid.uuid4()
+        other_repo_id = uuid.uuid4()
+        async with TestSessionLocal() as session:
+            repo = Repository(id=repo_id, user_id=test_user_a.id, name="repo-real", status="indexed")
+            session.add(repo)
+            await session.commit()
+
+        payload = {
+            "analysis": {
+                "repository_id": str(other_repo_id),
+                "risk_prioritization": {"operational_risk_score": 10}
+            }
+        }
+        res = await client.post(f"/repositories/{repo_id}/policies/evaluate", headers=auth_headers_a, json=payload)
+        assert res.status_code == 400
+        assert "mismatched repository_id" in res.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_client_spoofed_provenance_overridden_by_authoritative_snapshot(test_user_a, auth_headers_a):
+    """If repository has commit SHA 'a36d01fb' and client claims 'forged_sha', the server overrides to commit_mismatch."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        repo_id = uuid.uuid4()
+        async with TestSessionLocal() as session:
+            repo = Repository(id=repo_id, user_id=test_user_a.id, name="spoof-repo", status="indexed", commit_sha="a36d01fb12345678")
+            session.add(repo)
+            policy = RepositoryPolicy(
+                id=uuid.uuid4(),
+                repository_id=repo_id,
+                name="Provenance Gate",
+                rule_type="source_baseline_incomplete",
+                severity="critical",
+                is_enabled=True,
+                parameters={}
+            )
+            session.add(policy)
+            await session.commit()
+
+        # Client claims verified match with forged snapshot SHA
+        payload = {
+            "analysis": {
+                "repository_id": str(repo_id),
+                "analysis_completeness": "complete",
+                "pr_metadata": {
+                    "snapshot_sha": "forged_sha_9999",
+                    "snapshot_consistency_status": "verified_match",
+                    "is_consistent": True
+                }
+            }
+        }
+        res = await client.post(f"/repositories/{repo_id}/policies/evaluate", headers=auth_headers_a, json=payload)
+        assert res.status_code == 200
+        data = res.json()
+        rule_res = data["results"][0]
+        # Must be TRIGGERED because server caught the mismatched snapshot SHA!
+        assert rule_res["outcome"] == "triggered"
+        assert "mismatch" in rule_res["observed_value"].lower()
+
+
+@pytest.mark.asyncio
+async def test_cross_user_isolation_on_evaluation_endpoint(test_user_a, test_user_b, auth_headers_b):
+    """User B cannot evaluate policies on User A's repository (must return 404)."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        repo_id = uuid.uuid4()
+        async with TestSessionLocal() as session:
+            repo = Repository(id=repo_id, user_id=test_user_a.id, name="user-a-repo", status="indexed")
+            session.add(repo)
+            await session.commit()
+
+        res = await client.post(f"/repositories/{repo_id}/policies/evaluate", headers=auth_headers_b, json={})
+        assert res.status_code == 404
+

@@ -990,6 +990,74 @@ Enables repository owners to define, configure, and enforce custom pull-request 
    - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
    - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, and citations.
 
+---
+
+## Phase 9.1: Policy Evidence Integrity & Evaluation Semantics Audit (COMPLETED)
+
+### Status: COMPLETED
+Audited and resolved potential integrity issues regarding client-supplied policy evaluation evidence and clarified disabled-policy evaluation semantics across backend services, API endpoints, schemas, frontend components, and regression test suites:
+
+1. **Audit of Policy Evaluation Inputs & Safeguards Implemented (`backend/app/services/policy_service.py`, `backend/app/api/routers/repositories.py`):**
+   - **Audit Finding:** Previously, `POST /repositories/{id}/policies/evaluate` accepted arbitrary `analysis` dictionaries from clients without checking whether scores, changed files, or provenance were fabricated or whether the change set matched the target repository.
+   - **Dual-Mode Evaluation Architecture:**
+     - **Authoritative Mode (`is_authoritative: True`, `evaluation_mode: "authoritative"`):** Triggered when `pr_number` is provided to `POST /repositories/{id}/policies/evaluate` or during `POST /repositories/{id}/github/pulls/{pr}/analyze`. Diff contents are independently retrieved from GitHub REST API on the server, AST impact analysis and operational risk scoring are recomputed server-side, Git tree commit provenance is verified against the repository's indexed commit blob, and policies are evaluated against authoritative server data.
+     - **Simulation Mode (`is_authoritative: False`, `evaluation_mode: "simulation"`):** Used for manual change-set diff previews or what-if scenario testing. Clearly labeled with an unmistakable simulation banner and disclaimer:
+       - Enforces repository ownership and cross-user isolation.
+       - Rejects payloads where `payload.repository_id` does not match the URL path repository ID with HTTP 400 Bad Request.
+       - Rejects client-supplied analysis with HTTP 400 Bad Request if `require_authoritative: true` is requested.
+       - Detects client-forged `snapshot_sha`: if the client payload claims a snapshot commit SHA that differs from the server repository's `commit_sha`, the server overrides and demotes provenance to `commit_mismatch` and `partial` completeness, preventing forged baselines.
+       - Deterministic policy outcomes remain strictly independent of any Gemini-generated explanations or text.
+
+2. **Clarified Disabled-Policy Semantics & Metric Invariants (`backend/app/schemas/policy.py`, `backend/app/services/policy_service.py`):**
+   - **Explicit Outcome:** Added `PolicyOutcome.DISABLED = "disabled"`, retiring the ambiguous legacy behavior where disabled policies returned `passed`.
+   - **Clear Distinction:**
+     - `passed`: An enabled policy was evaluated and its trigger conditions were not met.
+     - `triggered`: An enabled policy's trigger condition was satisfied (rule violation).
+     - `unevaluable`: Required evidence (e.g., scores, PR metadata, or diff) was missing or unreliable.
+     - `disabled`: The policy is toggled off and was not evaluated as an active review gate.
+   - **Strict Mathematical Invariants in PolicyEvaluationSummary:**
+     - `total_policies_count == evaluated_count + disabled_count`
+     - `evaluated_count == passed_count + triggered_count + unevaluable_count`
+     - `has_blocking_violations` is triggered only by enabled policies with `high` or `critical` severity.
+     - Disabled rules are completely excluded from active violation counts and trigger tallies.
+
+3. **Baseline Provenance & Technical Integrity Checks:**
+   - `source_baseline_incomplete` policy only passes when `completeness == "complete"`, `consistency_status == "verified_match"`, and `is_consistent is not False`. Any partial or mismatched baseline triggers the rule.
+   - Missing PR metadata or unrecorded commit trees yield `unevaluable` instead of silently assuming complete provenance.
+   - Missing risk scores are never silently coerced to zero.
+   - Policy mutations (`PUT`, `DELETE`) affect only the owning repository.
+   - Starter policy seeding is idempotent and never overwrites custom user policies.
+   - Policy evaluation executes bounded Python comparisons with no eval/exec or arbitrary script execution.
+
+4. **Frontend UI Alignment (`lib/api.ts`, `components/repository/ChangeSetModal.tsx`, `components/repository/ReviewPoliciesModal.tsx`):**
+   - Updated TypeScript types: `PolicyOutcome` includes `"disabled"`, and `PolicyEvaluationResponse` includes `is_authoritative`, `evaluation_mode`, `target_pr_number`, and `target_commit_sha`.
+   - Updated `ChangeSetModal.tsx`:
+     - Summary metrics bar expanded to 5 columns: Total Configured, Triggered (Violations), Passed, Unevaluable, and Disabled (Skipped / Inactive).
+     - Added an Authoritative vs Simulation status banner displaying PR number, commit SHA, and gate status with contextual guidance.
+     - Disabled rules render with a distinct muted styling, `Slash` icon, and explicit `DISABLED` badge.
+   - Updated `ReviewPoliciesModal.tsx`:
+     - Disabled rules display a prominent `DISABLED (SKIPPED)` badge.
+     - Footer summary reports active vs disabled policy counts.
+
+5. **Automated Test Suite & Verification Results:**
+   - [x] Backend test suite: **174 / 174 tests passing** in 35.42s (`pytest backend/tests`).
+   - [x] Added 8 regression tests in `backend/tests/test_policy_engine.py` (28 total tests in file):
+     - `test_disabled_policy_semantics_and_counts`: Verifies explicit `disabled` outcome and aggregate invariant equality.
+     - `test_simulation_mode_with_spoofed_commit_sha`: Verifies server catches mismatched/spoofed commit SHAs and demotes provenance.
+     - `test_require_authoritative_rejects_client_payload`: Verifies HTTP 400 rejection when authoritative gate is required.
+     - `test_mismatched_repository_id_rejected`: Verifies HTTP 400 rejection when payload repository ID diverges from target repository.
+     - `test_source_baseline_incomplete_requires_full_provenance`: Verifies partial, mismatched, or unverified baselines trigger or yield unevaluable.
+     - `test_missing_scores_never_silently_zero`: Verifies missing score keys evaluate to unevaluable.
+     - `test_authoritative_mode_flag_on_pr_analysis`: Verifies PR analysis produces authoritative evaluation.
+     - `test_change_set_preview_is_simulation`: Verifies manual change-set preview produces simulation evaluation.
+   - [x] Database migration: Revision `7a3d9e84b2c1` (head) applied cleanly.
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
+   - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, and citations.
+
+
 
 
 

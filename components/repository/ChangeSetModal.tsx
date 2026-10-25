@@ -25,7 +25,8 @@ import {
   Terminal,
   CheckCircle2,
   XCircle,
-  AlertCircle
+  AlertCircle,
+  Slash
 } from "lucide-react";
 import {
   ChangeSetAnalysisResponse,
@@ -1147,16 +1148,51 @@ export default function ChangeSetModal({
                   {/* Summary Banner */}
                   {data.policy_evaluation ? (
                     <>
-                      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                      {/* Authoritative vs Simulation Status Banner */}
+                      <div className="flex flex-wrap items-center justify-between p-3 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] text-[12px] gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {data.policy_evaluation.is_authoritative ? (
+                            <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 font-semibold border border-emerald-500/30 flex items-center gap-1.5 text-[11px]">
+                              <ShieldCheck size={13} className="text-emerald-400" />
+                              Authoritative PR Review Gate
+                            </span>
+                          ) : data.policy_evaluation.evaluation_mode === "change_set_preview" ? (
+                            <span className="px-2.5 py-1 rounded-full bg-indigo-500/20 text-indigo-300 font-semibold border border-indigo-500/30 flex items-center gap-1.5 text-[11px]">
+                              <ShieldCheck size={13} className="text-indigo-400" />
+                              Change-Set Preview Gate
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 font-semibold border border-amber-500/30 flex items-center gap-1.5 text-[11px]">
+                              <AlertCircle size={13} className="text-amber-400" />
+                              Simulation / Preview (Non-Authoritative)
+                            </span>
+                          )}
+                          {data.policy_evaluation.target_pr_number && (
+                            <span className="text-[var(--secondary-text)]">
+                              GitHub PR #{data.policy_evaluation.target_pr_number}
+                            </span>
+                          )}
+                          {data.policy_evaluation.target_commit_sha && (
+                            <span className="font-mono text-[11px] text-zinc-400">
+                              commit {data.policy_evaluation.target_commit_sha.slice(0, 8)}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-[var(--secondary-text)]">
+                          {data.policy_evaluation.summary.evaluated_count} active gates • {data.policy_evaluation.summary.disabled_count || 0} skipped
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                         <div className="p-3.5 rounded-[10px] bg-[var(--surface)] border border-[var(--border)] flex flex-col">
                           <span className="text-[11px] text-[var(--secondary-text)] uppercase tracking-wider font-semibold">
-                            Total Gates
+                            Total Configured
                           </span>
                           <span className="text-[20px] font-bold text-[var(--primary-text)] mt-1 font-mono">
-                            {data.policy_evaluation.summary.evaluated_count}
+                            {data.policy_evaluation.summary.total_policies}
                           </span>
                           <span className="text-[11px] text-[var(--secondary-text)] mt-0.5">
-                            {data.policy_evaluation.summary.total_policies} configured
+                            {data.policy_evaluation.summary.evaluated_count} evaluated
                           </span>
                         </div>
 
@@ -1182,7 +1218,7 @@ export default function ChangeSetModal({
                             {data.policy_evaluation.summary.passed_count}
                           </span>
                           <span className="text-[11px] text-emerald-400/80 mt-0.5">
-                            Satisfied conditions
+                            Active gates satisfied
                           </span>
                         </div>
 
@@ -1195,6 +1231,18 @@ export default function ChangeSetModal({
                           </span>
                           <span className="text-[11px] text-amber-400/80 mt-0.5">
                             Missing/unverified data
+                          </span>
+                        </div>
+
+                        <div className="p-3.5 rounded-[10px] bg-[var(--surface)] border border-zinc-800 flex flex-col">
+                          <span className="text-[11px] text-zinc-400 uppercase tracking-wider font-semibold">
+                            Disabled
+                          </span>
+                          <span className="text-[20px] font-bold text-zinc-400 mt-1 font-mono">
+                            {data.policy_evaluation.summary.disabled_count || 0}
+                          </span>
+                          <span className="text-[11px] text-zinc-500 mt-0.5">
+                            Skipped (Inactive)
                           </span>
                         </div>
                       </div>
@@ -1221,11 +1269,14 @@ export default function ChangeSetModal({
                           const isTriggered = rule.outcome === "triggered";
                           const isPassed = rule.outcome === "passed";
                           const isUnevaluable = rule.outcome === "unevaluable";
+                          const isDisabled = rule.outcome === "disabled" || !rule.is_enabled;
 
                           const borderColor = isTriggered
                             ? "border-rose-900/60 bg-rose-950/10"
                             : isUnevaluable
                             ? "border-amber-900/60 bg-amber-950/10"
+                            : isDisabled
+                            ? "border-zinc-800/60 bg-zinc-950/30 opacity-70"
                             : "border-zinc-800 bg-[var(--surface)]/60";
 
                           const outcomeBadge = isTriggered ? (
@@ -1237,6 +1288,11 @@ export default function ChangeSetModal({
                             <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-950/50 text-amber-300 border border-amber-800/60 flex items-center gap-1">
                               <AlertCircle size={12} />
                               UNEVALUABLE
+                            </span>
+                          ) : isDisabled ? (
+                            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-zinc-800/80 text-zinc-400 border border-zinc-700 flex items-center gap-1">
+                              <Slash size={12} />
+                              DISABLED
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-950/50 text-emerald-300 border border-emerald-800/60 flex items-center gap-1">

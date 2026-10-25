@@ -27,6 +27,7 @@ class PolicyOutcome(str, Enum):
     PASSED = "passed"
     TRIGGERED = "triggered"
     UNEVALUABLE = "unevaluable"
+    DISABLED = "disabled"
 
 
 class PolicyCreateRequest(BaseModel):
@@ -132,7 +133,10 @@ class PolicyEvaluationRuleResult(BaseModel):
 
 class PolicyEvaluationSummary(BaseModel):
     total_policies_count: int
+    total_policies: int
     enabled_policies_count: int
+    disabled_policies_count: int
+    disabled_count: int
     evaluated_count: int
     triggered_count: int
     passed_count: int
@@ -145,6 +149,17 @@ class PolicyEvaluationResponse(BaseModel):
     summary: PolicyEvaluationSummary
     results: List[PolicyEvaluationRuleResult]
     evaluated_at: datetime
+    is_authoritative: bool = False
+    evaluation_mode: str = "simulation"  # "authoritative", "simulation", "change_set_preview"
+    target_pr_number: Optional[int] = None
+    target_commit_sha: Optional[str] = None
+    disclaimer: str = ""
+
+
+class PolicyEvaluationRequest(BaseModel):
+    pr_number: Optional[int] = Field(None, description="GitHub PR number for authoritative server-side analysis and evaluation")
+    analysis: Optional[Dict[str, Any]] = Field(None, description="Change-set analysis payload for simulation/preview")
+    require_authoritative: bool = Field(False, description="Reject client-supplied simulation payloads without verified server provenance")
 
 
 class PolicyTemplate(BaseModel):

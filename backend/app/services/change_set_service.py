@@ -1797,6 +1797,7 @@ async def analyze_change_set(
         evaluation = evaluate_policies_against_analysis(
             policies=policies,
             analysis={
+                "repository_id": str(repo.id),
                 "risk_prioritization": risk_info,
                 "changed_files": normalized_changed_files,
                 "summary": {
@@ -1807,7 +1808,10 @@ async def analyze_change_set(
                 "suggested_tests": suggested_tests,
                 "verification_recommendations": verification_recommendations,
                 "analysis_completeness": "complete"
-            }
+            },
+            is_authoritative=False,
+            evaluation_mode="change_set_preview",
+            target_commit_sha=repo.commit_sha
         )
         policy_evaluation_dict = evaluation.model_dump()
 

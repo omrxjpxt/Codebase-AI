@@ -418,8 +418,8 @@ export default function ReviewPoliciesModal({
                             {policy.rule_type}
                           </span>
                           {!policy.is_enabled && (
-                            <span className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-500 text-[11px] italic">
-                              Disabled
+                            <span className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[11px] font-semibold border border-zinc-700">
+                              DISABLED (SKIPPED)
                             </span>
                           )}
                         </div>
@@ -485,7 +485,9 @@ export default function ReviewPoliciesModal({
 
         {/* Footer */}
         <div className="px-6 py-3 border-t border-zinc-800 bg-zinc-900/40 flex items-center justify-between text-[12px] text-zinc-500">
-          <span>{policies.length} total review policies configured</span>
+          <span>
+            {policies.filter((p) => p.is_enabled).length} active • {policies.filter((p) => !p.is_enabled).length} disabled of {policies.length} total review policies
+          </span>
           <button
             onClick={onClose}
             className="px-4 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[12px] font-medium transition-colors"

@@ -5,7 +5,7 @@ import uuid
 import asyncio
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, status, Header, Query
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, status, Header, Query, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
@@ -634,7 +634,11 @@ async def analyze_github_pull_request(
     if policies:
         evaluation = evaluate_policies_against_analysis(
             policies=policies,
-            analysis=analysis
+            analysis=analysis,
+            is_authoritative=True,
+            evaluation_mode="authoritative",
+            target_pr_number=pr_number,
+            target_commit_sha=repo.commit_sha
         )
         analysis["policy_evaluation"] = evaluation.model_dump()
 
@@ -761,6 +765,7 @@ from app.schemas.policy import (
     PolicyCreateRequest,
     PolicyUpdateRequest,
     PolicyResponse,
+    PolicyEvaluationRequest,
     PolicyEvaluationResponse,
     STARTER_POLICY_TEMPLATES,
 )
@@ -922,19 +927,142 @@ async def delete_repository_policy(
 @router.post("/{id}/policies/evaluate", response_model=PolicyEvaluationResponse)
 async def evaluate_repository_policies_endpoint(
     id: uuid.UUID,
-    analysis: Dict[str, Any],
+    request_data: Dict[str, Any] = Body(...),
+    pr_number: Optional[int] = Query(None, description="Optional GitHub PR number to evaluate authoritatively server-side"),
+    x_github_token: Optional[str] = Header(None, alias="X-GitHub-Token"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Evaluates enabled repository policies against a supplied change-set analysis payload.
+    Evaluates enabled repository policies against change-set evidence.
+    - If pr_number is specified (query param or body), performs an AUTHORITATIVE evaluation
+      grounded in server-verified GitHub diff and repository snapshot.
+    - If a client analysis payload is supplied without pr_number, executes a SIMULATION
+      with explicit labeling, rejecting mismatched repository IDs and unverified claims.
     Authenticated owner only.
     """
-    await get_repository_model_or_404(id, current_user.id, db)
+    repo = await get_repository_model_or_404(id, current_user.id, db)
     policy_stmt = select(RepositoryPolicy).where(RepositoryPolicy.repository_id == id)
     policies = (await db.execute(policy_stmt)).scalars().all()
 
-    return evaluate_policies_against_analysis(policies=policies, analysis=analysis)
+    # Determine target PR number (query param or body)
+    effective_pr_number = pr_number or request_data.get("pr_number")
+
+    # Path 1: Authoritative Evaluation of a GitHub Pull Request
+    if effective_pr_number:
+        if not repo.github_url or not repo.commit_sha:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Repository must be linked to GitHub with a recorded commit SHA for authoritative PR evaluation."
+            )
+
+        owner, repo_name = parse_github_repo_owner_name(repo.github_url)
+        token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+
+        # 1. Fetch authoritative PR diff from GitHub REST API
+        diff_text, pr_meta = await fetch_github_pull_request_diff(
+            owner=owner,
+            repo=repo_name,
+            pr_number=effective_pr_number,
+            token=token
+        )
+
+        # 2. Server-side change-set analysis
+        analysis = await analyze_change_set(
+            db=db,
+            repo_id=id,
+            user_id=current_user.id,
+            diff_text=diff_text,
+            max_depth=3,
+            include_ai_explanation=False
+        )
+
+        # 3. Check for unindexed changed files in stored baseline
+        from app.services.git_provenance_service import normalize_repo_stored_path
+        stored_files_stmt = select(DBFile.path).where(DBFile.repository_id == id)
+        stored_paths = (await db.execute(stored_files_stmt)).scalars().all()
+        normalized_stored = {normalize_repo_stored_path(p) for p in stored_paths}
+
+        unindexed_changed_files = []
+        for f in analysis.get("changed_files", []):
+            raw_cf = f.get("path") or f.get("file_path") or ""
+            norm_cf = normalize_repo_stored_path(raw_cf)
+            if f.get("change_type") != "added" and norm_cf not in normalized_stored:
+                unindexed_changed_files.append(norm_cf)
+
+        # 4. Authoritative snapshot consistency check
+        consistency = evaluate_snapshot_consistency(
+            snapshot_sha=repo.commit_sha,
+            pr_base_sha=pr_meta["base_sha"],
+            pr_number=effective_pr_number,
+            unindexed_changed_files=unindexed_changed_files
+        )
+
+        pr_analysis_meta = PullRequestAnalysisMetadata(
+            pr_number=effective_pr_number,
+            title=pr_meta["title"],
+            html_url=pr_meta["html_url"],
+            author=pr_meta.get("author"),
+            base_ref=pr_meta["base_ref"],
+            base_sha=pr_meta["base_sha"],
+            head_ref=pr_meta["head_ref"],
+            head_sha=pr_meta["head_sha"],
+            snapshot_sha=repo.commit_sha,
+            snapshot_consistency_status=consistency["status"],
+            is_consistent=consistency["is_consistent"],
+            consistency_warning=consistency.get("warning"),
+            analysis_completeness=consistency["analysis_classification"]
+        )
+
+        analysis["pr_metadata"] = pr_analysis_meta.model_dump()
+        analysis["analysis_completeness"] = consistency["analysis_classification"]
+
+        return evaluate_policies_against_analysis(
+            policies=policies,
+            analysis=analysis,
+            is_authoritative=True,
+            evaluation_mode="authoritative",
+            target_pr_number=effective_pr_number,
+            target_commit_sha=repo.commit_sha
+        )
+
+    # Path 2: Client-Supplied Payload Evaluation (Simulation / Preview)
+    # Check if caller strictly required an authoritative evaluation
+    if request_data.get("require_authoritative") is True:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client-supplied analysis payload cannot produce authoritative PR gate outcomes. Specify pr_number to run an authoritative server-side evaluation."
+        )
+
+    analysis_payload = request_data.get("analysis") if "analysis" in request_data and isinstance(request_data["analysis"], dict) else request_data
+
+    # Integrity Check: Reject mismatched repository ID in client payload
+    claimed_repo_id = analysis_payload.get("repository_id")
+    if claimed_repo_id and str(claimed_repo_id) != str(id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Mismatched repository_id in analysis payload ('{claimed_repo_id}' != '{id}')."
+        )
+
+    # Integrity Check: Reject client spoofing of verified Git baseline
+    if "pr_metadata" in analysis_payload and isinstance(analysis_payload["pr_metadata"], dict):
+        pr_meta = analysis_payload["pr_metadata"]
+        claimed_snapshot = pr_meta.get("snapshot_sha")
+        # If the repository has a recorded commit SHA and the client provided a different or missing snapshot SHA
+        if repo.commit_sha and claimed_snapshot != repo.commit_sha:
+            pr_meta["snapshot_consistency_status"] = "commit_mismatch"
+            pr_meta["is_consistent"] = False
+            pr_meta["consistency_warning"] = (
+                f"Client-supplied snapshot SHA ('{claimed_snapshot}') does not match repository authoritative commit SHA ('{repo.commit_sha}')."
+            )
+            analysis_payload["analysis_completeness"] = "partial"
+
+    return evaluate_policies_against_analysis(
+        policies=policies,
+        analysis=analysis_payload,
+        is_authoritative=False,
+        evaluation_mode="simulation"
+    )
 
 
 

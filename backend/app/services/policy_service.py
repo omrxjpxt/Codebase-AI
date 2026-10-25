@@ -27,7 +27,7 @@ def evaluate_single_policy(
     recommended_action: Optional[str] = None
     observed_value: Optional[Any] = None
 
-    # Disabled policies should never trigger
+    # Disabled policies should never trigger and return explicit DISABLED outcome
     if not policy.is_enabled:
         return PolicyEvaluationRuleResult(
             policy_id=str(policy.id),
@@ -35,7 +35,7 @@ def evaluate_single_policy(
             rule_type=PolicyRuleType(rule_type),
             severity=PolicySeverity(policy.severity),
             is_enabled=False,
-            outcome=PolicyOutcome.PASSED,
+            outcome=PolicyOutcome.DISABLED,
             configured_condition="Policy is disabled",
             observed_value="disabled",
             explanation="This policy is currently disabled and was not evaluated as an active review gate.",
@@ -231,8 +231,8 @@ def evaluate_single_policy(
         completeness = analysis.get("analysis_completeness")
         pr_meta = analysis.get("pr_metadata")
 
-        # If analysis lacks baseline and PR metadata entirely, it cannot be verified
-        if not completeness and not pr_meta:
+        # A complete-provenance requirement cannot be satisfied without authoritative PR metadata
+        if not pr_meta:
             return PolicyEvaluationRuleResult(
                 policy_id=str(policy.id),
                 name=policy.name,
@@ -242,27 +242,27 @@ def evaluate_single_policy(
                 outcome=PolicyOutcome.UNEVALUABLE,
                 configured_condition=configured_condition,
                 observed_value=None,
-                explanation="Snapshot provenance and PR baseline consistency metadata are absent from this analysis.",
+                explanation="Pull request baseline metadata is absent; snapshot provenance cannot be verified.",
                 actual_evidence=[],
                 recommended_action="Execute pull request analysis against a linked repository with verified commit SHA."
             )
 
+        consistency_status = pr_meta.get("snapshot_consistency_status")
+        is_consistent = (pr_meta.get("is_consistent") is not False) and (consistency_status == "verified_match")
         is_complete = (completeness == "complete")
-        consistency_status = pr_meta.get("snapshot_consistency_status") if pr_meta else None
-        is_consistent = (pr_meta.get("is_consistent", True) if pr_meta else True) and (consistency_status != "commit_mismatch")
 
         if not is_complete or not is_consistent:
             outcome = PolicyOutcome.TRIGGERED
             observed_value = f"completeness={completeness}, status={consistency_status}"
             explanation = "Pull request source baseline is incomplete or mismatched against the stored repository snapshot. Analysis may omit modified baseline files."
-            if pr_meta and pr_meta.get("consistency_warning"):
+            if pr_meta.get("consistency_warning"):
                 evidence.append(pr_meta["consistency_warning"])
             else:
-                evidence.append(f"Analysis classified as '{completeness}' due to unindexed files or commit divergence.")
+                evidence.append(f"Analysis classified as '{completeness}' due to unindexed files or commit divergence ({consistency_status}).")
             recommended_action = "Import the exact baseline commit SHA or re-synchronize the repository before trusting blast radius calculations."
         else:
             outcome = PolicyOutcome.PASSED
-            observed_value = f"verified_match (complete)"
+            observed_value = "verified_match (complete)"
             explanation = "Pull request base commit SHA matches the verified indexed repository snapshot exactly."
 
     # 7. Unresolved Dependencies Present
@@ -365,16 +365,22 @@ def evaluate_single_policy(
 
 def evaluate_policies_against_analysis(
     policies: List[RepositoryPolicy],
-    analysis: Dict[str, Any]
+    analysis: Dict[str, Any],
+    is_authoritative: bool = False,
+    evaluation_mode: str = "simulation",
+    target_pr_number: Optional[int] = None,
+    target_commit_sha: Optional[str] = None
 ) -> PolicyEvaluationResponse:
     """
     Evaluates a collection of repository policies deterministically against a change-set analysis.
-    Produces an aggregate summary and itemized results for each policy.
+    Produces an aggregate summary with strict mathematical agreement and itemized results for each policy.
+    Differentiates between authoritative review gates and client simulations.
     """
     # Deterministic sorting by policy id
     sorted_policies = sorted(policies, key=lambda p: str(p.id))
 
     results: List[PolicyEvaluationRuleResult] = []
+    disabled_count = 0
     triggered_count = 0
     passed_count = 0
     unevaluable_count = 0
@@ -394,7 +400,8 @@ def evaluate_policies_against_analysis(
         res = evaluate_single_policy(pol, analysis)
         results.append(res)
 
-        if not pol.is_enabled:
+        if not pol.is_enabled or res.outcome == PolicyOutcome.DISABLED:
+            disabled_count += 1
             continue
 
         if res.outcome == PolicyOutcome.TRIGGERED:
@@ -410,10 +417,17 @@ def evaluate_policies_against_analysis(
         elif res.outcome == PolicyOutcome.UNEVALUABLE:
             unevaluable_count += 1
 
+    total_policies = len(sorted_policies)
+    evaluated_count = passed_count + triggered_count + unevaluable_count
+    enabled_count = evaluated_count
+
     summary = PolicyEvaluationSummary(
-        total_policies_count=len(sorted_policies),
-        enabled_policies_count=sum(1 for p in sorted_policies if p.is_enabled),
-        evaluated_count=len(sorted_policies),
+        total_policies_count=total_policies,
+        total_policies=total_policies,
+        enabled_policies_count=enabled_count,
+        disabled_policies_count=disabled_count,
+        disabled_count=disabled_count,
+        evaluated_count=evaluated_count,
         triggered_count=triggered_count,
         passed_count=passed_count,
         unevaluable_count=unevaluable_count,
@@ -421,8 +435,29 @@ def evaluate_policies_against_analysis(
         has_blocking_violations=has_blocking
     )
 
+    if is_authoritative:
+        disclaimer = (
+            f"AUTHORITATIVE REVIEW GATE: Grounded in GitHub PR #{target_pr_number} diff and verified repository snapshot ({target_commit_sha[:8] if target_commit_sha else 'verified'}). "
+            "Policies provide deterministic review guidance and do not automatically approve, block, or merge pull requests."
+        )
+    elif evaluation_mode == "change_set_preview":
+        disclaimer = (
+            "CHANGE-SET PREVIEW GATE: Grounded in server-side AST impact analysis and repository source snapshot. "
+            "Policies provide review guidance and do not constitute an authoritative GitHub pull-request review gate."
+        )
+    else:
+        disclaimer = (
+            "SIMULATION ONLY: This evaluation was executed on client-supplied input and does NOT constitute an authoritative review gate. "
+            "Risk scores, changed files, and provenance status have not been verified by the server."
+        )
+
     return PolicyEvaluationResponse(
         summary=summary,
         results=results,
-        evaluated_at=datetime.now(timezone.utc)
+        evaluated_at=datetime.now(timezone.utc),
+        is_authoritative=is_authoritative,
+        evaluation_mode=evaluation_mode,
+        target_pr_number=target_pr_number,
+        target_commit_sha=target_commit_sha,
+        disclaimer=disclaimer
     )

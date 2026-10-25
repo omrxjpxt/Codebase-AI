@@ -588,7 +588,7 @@ export type PolicyRuleType =
 
 export type PolicySeverity = "low" | "medium" | "high" | "critical";
 
-export type PolicyOutcome = "passed" | "triggered" | "unevaluable";
+export type PolicyOutcome = "passed" | "triggered" | "unevaluable" | "disabled";
 
 export interface RepositoryPolicy {
   id: string;
@@ -648,6 +648,11 @@ export interface PolicyEvaluationSummary {
 export interface PolicyEvaluationResponse {
   summary: PolicyEvaluationSummary;
   results: PolicyEvaluationRuleResult[];
+  evaluated_at?: string;
+  is_authoritative?: boolean;
+  evaluation_mode?: "authoritative" | "simulation" | "change_set_preview";
+  target_pr_number?: number | null;
+  target_commit_sha?: string | null;
   disclaimer: string;
 }
 
@@ -717,11 +722,26 @@ export async function getPolicyTemplates(
 
 export async function evaluateRepositoryPolicies(
   repositoryId: string,
-  analysis: any
+  options: {
+    prNumber?: number;
+    analysis?: any;
+    requireAuthoritative?: boolean;
+    githubToken?: string;
+  }
 ): Promise<PolicyEvaluationResponse> {
+  const headers: Record<string, string> = {};
+  if (options?.githubToken) {
+    headers["X-GitHub-Token"] = options.githubToken;
+  }
+  const payload: Record<string, any> = {};
+  if (options.prNumber) payload.pr_number = options.prNumber;
+  if (options.analysis) payload.analysis = options.analysis;
+  if (options.requireAuthoritative !== undefined) payload.require_authoritative = options.requireAuthoritative;
+
   return await fetchApi(`/repositories/${repositoryId}/policies/evaluate`, {
     method: "POST",
-    body: JSON.stringify(analysis),
+    headers,
+    body: JSON.stringify(payload),
   });
 }
 
