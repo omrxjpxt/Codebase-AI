@@ -302,21 +302,33 @@ export interface ChangedFileDetail {
   is_public_api_modified: boolean;
   diff_snippet?: string | null;
   imports_from_changed_files?: string[];
+  category?: string;
+  category_label?: string;
+  classification_reason?: string;
+  evidence_details?: string[];
+  operational_risks?: string[];
+  recommended_validations?: string[];
 }
 
 export interface RiskFactor {
   factor: string;
   points: number;
   reason: string;
+  dimension?: "code" | "operational" | "boundary";
 }
 
 export interface RiskPrioritization {
   risk_level: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
   score: number;
   raw_score?: number;
+  code_impact_score?: number;
+  code_impact_level?: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+  operational_risk_score?: number;
+  operational_risk_level?: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
   factors: RiskFactor[];
   summary_headline?: string;
   explanation?: string;
+  dimensions?: Record<string, any>;
 }
 
 export interface MergedCausalLink {
@@ -421,6 +433,15 @@ export interface PullRequestAnalysisMetadata {
   analysis_completeness: "complete" | "partial";
 }
 
+export interface VerificationCheck {
+  category: string;
+  title: string;
+  description: string;
+  target_files: string[];
+  status: string;
+  execution_notes?: string;
+}
+
 export interface ChangeSetAnalysisResponse {
   change_set_id: string;
   repository_id: string;
@@ -434,6 +455,9 @@ export interface ChangeSetAnalysisResponse {
   limitations: string[];
   pr_metadata?: PullRequestAnalysisMetadata | null;
   analysis_completeness?: "complete" | "partial";
+  verification_recommendations?: VerificationCheck[];
+  executed_checks?: any[];
+  checks_execution_policy?: string;
 }
 
 export interface ChangeSetAnalysisRequest {

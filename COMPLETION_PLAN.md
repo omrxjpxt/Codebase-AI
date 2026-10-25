@@ -851,6 +851,79 @@ Validated and completed the exact-commit import workflow, expanded file processo
    - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
    - [x] Preserved all existing repositories (`samay-main`), files (42), chunks (430), embeddings (430), chat sessions (4), messages (6), and citations (1).
 
+---
+
+## Phase 8.4: Infrastructure-Aware Change Risk Analysis (COMPLETED)
+
+### Status: COMPLETED
+Eliminated the zero-risk blindspot for pull requests and change sets that alter infrastructure, configuration, workflows, scripts, or runtime environments without modifying static application code dependencies. Statically separates Code Dependency Impact from Operational Infrastructure Risk, introduces a deterministic evidence-based file classifier, enforces mathematical score reconciliation, and generates targeted, analysis-only verification recommendations without executing untrusted PR code:
+
+1. **Separation of Risk Dimensions (`backend/app/schemas/change_set.py`, `backend/app/services/change_set_service.py`):**
+   - **Code Dependency Impact Dimension:** Evaluates AST downstream dependents (direct and transitive), exported contract modifications, entry point regressions, test coverage gaps, and dynamic import uncertainty.
+   - **Operational Infrastructure Risk Dimension:** Evaluates container definitions (`Dockerfile`, `compose.yaml`), CI/build workflows (`.github/workflows/*.yml`), deployment/shell scripts (`*.sh`), configuration templates (`.env.example`), package dependencies (`package.json`), compiler tooling (`tsconfig.json`), and newly introduced API routes.
+   - **Independent Scoring & Categorization:**
+     - `code_impact_score`: 0–100 scale with independent `code_impact_level` (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`).
+     - `operational_risk_score`: 0–100 scale with independent `operational_risk_level` (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`).
+     - `score`: Combined heuristic priority index derived as $\min(100, \text{raw\_code\_impact} + \text{raw\_operational\_risk})$.
+     - Reconciled Scale Boundary Factor: When raw combined score exceeds 100 or drops below 0, a mathematically exact normalization factor reconciles $\sum \text{factor points} \equiv \text{final\_score}$.
+
+2. **Evidence-Based Deterministic File Classifier (`classify_changed_file`):**
+   - Categorizes changed files into 12 distinct categories:
+     - `container_infrastructure`: `Dockerfile`, `compose.yaml`, `.dockerignore` (inspects `FROM`, `RUN`, `EXPOSE`, `ENTRYPOINT`, `CMD`, `HEALTHCHECK`, `depends_on: condition: service_healthy`, `ports`).
+     - `ci_workflow`: `.github/workflows/*.yml`, `Jenkinsfile`, `.gitlab-ci.yml` (inspects toolchain versions, `runs-on`, and commands like `npm ci --omit=dev`).
+     - `configuration_template`: `.env.example`, `.env.template` (extracts modified variable keys, e.g. `NEXT_MONGODB_URI`).
+     - `deployment_script`: `*.sh`, `*.bash`, deployment automation (inspects shebang, exit traps, and execution steps).
+     - `package_dependency`: `package.json`, lockfiles.
+     - `compiler_build_config`: `tsconfig.json`, `next.config.js`, bundler configurations.
+     - `api_route_or_endpoint`: `pages/api/*`, `app/api/*`, route controllers (inspects database calls and HTTP response codes).
+     - `shared_type_contract`: `models/*`, `types/*`, `*.d.ts`.
+     - `application_code`: general TypeScript, JavaScript, Python source modules.
+     - `stylesheet_or_asset`: `.css`, `.scss`, `.svg`, images.
+     - `documentation`: `README.md`, `*.md`.
+     - `unknown`: unclassified file types.
+   - Yields structured `category`, `category_label`, `classification_reason`, `evidence_details`, `operational_risks`, and `recommended_validations` grounded in diff snippets and file content.
+
+3. **Analysis-Only Verification Recommendations Engine (`generate_verification_recommendations`):**
+   - Generates concrete, contextual checks based on diff evidence:
+     - Container builds: `docker build -t app-test -f Dockerfile .` and container health check smoke tests.
+     - Compose orchestration: `docker compose config` syntax validation, port conflict checks, service dependency health ordering.
+     - CI workflows: `actionlint` workflow syntax validation, verification that `--omit=dev` does not omit linters.
+     - Configuration templates: environment variable schema consistency checks against Docker ARGs and Compose blocks.
+     - Shell scripts: `bash -n` / `shellcheck` syntax validation and isolated sandbox execution.
+     - API endpoints: automated integration tests for route handlers and HTTP status codes.
+   - **Safety Execution Policy:** Strictly analysis-only (`checks_execution_policy = "analysis_only_untrusted_execution_blocked"`). All recommendations explicitly flagged with `status = "recommended_not_executed"` and safety callouts. Untrusted PR scripts, Docker builds, and commands are never executed automatically.
+
+4. **PR #219 Re-evaluation Against Verified Snapshot `samay-exact-a36d01fb`:**
+   - **Prior Phase 8.3 Classification:** `0/100 LOW` (Code blast radius: 0 downstream dependents).
+   - **Revised Phase 8.4 Classification:** `75/100 CRITICAL`.
+   - **Dimension Breakdown:**
+     - Code Impact Score: `0/100 LOW` (0 static dependents, no modified TS/JS code contracts).
+     - Operational Risk Score: `75/100 CRITICAL`.
+   - **Factor Contributions:**
+     - Container Infrastructure Modified: **+20 pts** (`Dockerfile`, `compose.yaml`, `.dockerignore` - Node 22 base upgrade, exposed port 3000, Mongo healthcheck dependency).
+     - CI / Build Workflow Modified: **+15 pts** (`.github/workflows/linter.yml` - `npm ci --omit=dev` omits eslint devDependencies).
+     - Deployment / Shell Script Added: **+15 pts** (`quickstart.sh` - automated docker compose launcher).
+     - Configuration Template Modified: **+10 pts** (`.env.example` - added `NEXT_MONGODB_URI`).
+     - Unbacked API Route Added: **+15 pts** (`pages/api/ping.ts` - new endpoint without test coverage).
+     - Raw Score = 75, Displayed Score = 75, $\sum \text{points} \equiv 75$ (True).
+   - Generated 6 targeted verification recommendations for Docker build, Compose config, actionlint, environment schema, shellcheck, and endpoint testing.
+
+5. **Frontend UI Enhancements (`components/repository/ChangeSetModal.tsx`, `lib/api.ts`):**
+   - Dual-score risk banner displaying separate `Code Impact: X/100 (LEVEL)` and `Operational Risk: Y/100 (LEVEL)` alongside `Overall Heuristic Priority Index`.
+   - Risk factor chips tagged with dimension badges (`[Code]`, `[Ops]`, `[Scale]`).
+   - "Changed Files" tab upgraded with category badges, classification explanations, evidence chips, and operational risk alert callouts.
+   - Added dedicated "Verification Checks" tab displaying recommended commands, target files, rationale, safety callouts, and the analysis-only safety execution policy.
+
+6. **Regression Test Suite & Build Verification Results:**
+   - [x] Backend test suite: **146 / 146 tests passing** in 31.30s (`pytest backend/tests`).
+   - [x] Added `backend/tests/test_infrastructure_risk.py` (16 tests covering infra-only changes, Dockerfile/Compose, CI workflows, env templates, package manifests, code-only large blast radius, mixed change sets, zero-change sets, strict arithmetic invariants across parameterized boundaries, verification recommendation generation and policy, real PR #219 diff evaluation, and end-to-end authorization isolation).
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
+   - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, and citations.
+
+
 
 
 

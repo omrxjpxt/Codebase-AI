@@ -15,11 +15,14 @@ import {
   PlusCircle,
   Trash2,
   ShieldAlert,
+  ShieldCheck,
   TestTube2,
   HelpCircle,
   FileDiff,
   Flame,
-  Info
+  Info,
+  Server,
+  Terminal
 } from "lucide-react";
 import {
   ChangeSetAnalysisResponse,
@@ -89,7 +92,7 @@ export default function ChangeSetModal({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState<ChangeSetAnalysisResponse | null>(initialData || null);
-  const [activeTab, setActiveTab] = useState<"blast_radius" | "changed_files" | "ai" | "tests" | "limitations">("blast_radius");
+  const [activeTab, setActiveTab] = useState<"blast_radius" | "changed_files" | "ai" | "tests" | "verifications" | "limitations">("blast_radius");
 
   useEffect(() => {
     if (initialData) {
@@ -183,6 +186,31 @@ export default function ChangeSetModal({
         return "bg-blue-500/15 text-blue-400 border-blue-500/30";
       default:
         return "bg-indigo-500/15 text-indigo-400 border-indigo-500/30";
+    }
+  };
+
+  const getCategoryBadge = (category?: string) => {
+    switch (category) {
+      case "container_infrastructure":
+        return "bg-cyan-500/15 text-cyan-400 border-cyan-500/30";
+      case "ci_workflow":
+        return "bg-amber-500/15 text-amber-400 border-amber-500/30";
+      case "configuration_template":
+        return "bg-emerald-500/15 text-emerald-400 border-emerald-500/30";
+      case "deployment_script":
+        return "bg-rose-500/15 text-rose-400 border-rose-500/30";
+      case "package_dependency":
+        return "bg-yellow-500/15 text-yellow-400 border-yellow-500/30";
+      case "compiler_build_config":
+        return "bg-violet-500/15 text-violet-400 border-violet-500/30";
+      case "api_route_or_endpoint":
+        return "bg-purple-500/15 text-purple-400 border-purple-500/30";
+      case "shared_type_contract":
+        return "bg-sky-500/15 text-sky-400 border-sky-500/30";
+      case "stylesheet_or_asset":
+        return "bg-pink-500/15 text-pink-400 border-pink-500/30";
+      default:
+        return "bg-zinc-500/15 text-zinc-400 border-zinc-500/30";
     }
   };
 
@@ -474,12 +502,27 @@ export default function ChangeSetModal({
 
             {/* Risk Prioritization & Summary Banner */}
             <div className="px-6 py-4 bg-[var(--surface)] border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-4">
+              <div className="flex flex-wrap items-center gap-4">
                 <div className={`px-3 py-1.5 rounded-[10px] border font-bold text-[14px] flex items-center gap-2 ${getRiskBadge(data.risk_prioritization.risk_level)}`}>
                   <ShieldAlert size={18} />
                   <span>{data.risk_prioritization.risk_level}</span>
                   <span className="text-[12px] font-mono opacity-80">({data.risk_prioritization.score}/100)</span>
                 </div>
+
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] px-2.5 py-1 rounded-[8px] bg-[var(--background)] border border-[var(--border)] text-[var(--secondary-text)] flex items-center gap-1.5">
+                    <Layers size={13} className="text-indigo-400" />
+                    Code Impact: <strong className="text-[var(--primary-text)] font-mono">{data.risk_prioritization.code_impact_score ?? 0}/100</strong>
+                    <span className="opacity-75 font-semibold text-[10px]">({data.risk_prioritization.code_impact_level || "LOW"})</span>
+                  </span>
+
+                  <span className="text-[11px] px-2.5 py-1 rounded-[8px] bg-[var(--background)] border border-[var(--border)] text-[var(--secondary-text)] flex items-center gap-1.5">
+                    <Server size={13} className="text-amber-400" />
+                    Operational Risk: <strong className="text-[var(--primary-text)] font-mono">{data.risk_prioritization.operational_risk_score ?? 0}/100</strong>
+                    <span className="opacity-75 font-semibold text-[10px]">({data.risk_prioritization.operational_risk_level || "LOW"})</span>
+                  </span>
+                </div>
+
                 <div>
                   <div className="flex items-center gap-2">
                     <h4 className="text-[14px] font-semibold text-[var(--primary-text)]">
@@ -513,8 +556,15 @@ export default function ChangeSetModal({
                   <span
                     key={i}
                     title={f.reason}
-                    className="flex-shrink-0 px-2 py-0.5 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[var(--primary-text)] flex items-center gap-1"
+                    className="flex-shrink-0 px-2 py-0.5 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[var(--primary-text)] flex items-center gap-1.5"
                   >
+                    {f.dimension === "operational" ? (
+                      <span className="text-[9px] uppercase font-bold px-1 rounded bg-amber-500/20 text-amber-300">Ops</span>
+                    ) : f.dimension === "boundary" ? (
+                      <span className="text-[9px] uppercase font-bold px-1 rounded bg-zinc-500/20 text-zinc-300">Scale</span>
+                    ) : (
+                      <span className="text-[9px] uppercase font-bold px-1 rounded bg-indigo-500/20 text-indigo-300">Code</span>
+                    )}
                     <span className={`font-semibold ${f.points < 0 ? "text-emerald-400" : "text-indigo-400"}`}>
                       {f.points > 0 ? `+${f.points}` : f.points}
                     </span>
@@ -582,6 +632,21 @@ export default function ChangeSetModal({
                 Suggested Tests
                 <span className="px-1.5 py-0.2 rounded-full bg-[var(--border)] text-[10px]">
                   {data.suggested_tests.length}
+                </span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab("verifications")}
+                className={`py-3 px-3 text-[13px] font-medium border-b-2 transition-all flex items-center gap-2 ${
+                  activeTab === "verifications"
+                    ? "border-indigo-500 text-indigo-400"
+                    : "border-transparent text-[var(--secondary-text)] hover:text-[var(--primary-text)]"
+                }`}
+              >
+                <ShieldCheck size={14} />
+                Verification Checks
+                <span className="px-1.5 py-0.2 rounded-full bg-[var(--border)] text-[10px]">
+                  {data.verification_recommendations?.length || 0}
                 </span>
               </button>
 
@@ -703,13 +768,18 @@ export default function ChangeSetModal({
                   {data.changed_files.map((cf, idx) => (
                     <div
                       key={idx}
-                      className="p-4 rounded-[10px] bg-[var(--surface)] border border-[var(--border)] flex flex-col gap-2"
+                      className="p-4 rounded-[10px] bg-[var(--surface)] border border-[var(--border)] flex flex-col gap-2.5"
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${getChangeTypeBadge(cf.change_type)}`}>
                             {cf.change_type}
                           </span>
+                          {cf.category_label && (
+                            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadge(cf.category)}`}>
+                              {cf.category_label}
+                            </span>
+                          )}
                           <span className="font-mono text-[13px] font-medium text-[var(--primary-text)]">
                             {cf.path}
                           </span>
@@ -720,6 +790,53 @@ export default function ChangeSetModal({
                           </span>
                         )}
                       </div>
+
+                      {cf.classification_reason && (
+                        <p className="text-[12px] text-[var(--secondary-text)]">
+                          {cf.classification_reason}
+                        </p>
+                      )}
+
+                      {/* Evidence Details */}
+                      {cf.evidence_details && cf.evidence_details.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 mt-0.5">
+                          {cf.evidence_details.map((ev, eIdx) => (
+                            <span key={eIdx} className="px-2 py-0.5 rounded bg-black/30 border border-[var(--border)] text-[11px] text-[var(--secondary-text)] font-mono">
+                              • {ev}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Operational Risks */}
+                      {cf.operational_risks && cf.operational_risks.length > 0 && (
+                        <div className="p-2.5 rounded-[8px] bg-amber-500/10 border border-amber-500/20 text-[12px]">
+                          <div className="text-[11px] font-semibold text-amber-300 mb-1 flex items-center gap-1.5">
+                            <AlertTriangle size={12} />
+                            Operational / Configuration Risks:
+                          </div>
+                          <ul className="space-y-1 text-amber-200/90 pl-3 list-disc text-[11px]">
+                            {cf.operational_risks.map((op, oIdx) => (
+                              <li key={oIdx}>{op}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Recommended Validations */}
+                      {cf.recommended_validations && cf.recommended_validations.length > 0 && (
+                        <div className="p-2.5 rounded-[8px] bg-emerald-500/10 border border-emerald-500/20 text-[12px]">
+                          <div className="text-[11px] font-semibold text-emerald-300 mb-1 flex items-center gap-1.5">
+                            <ShieldCheck size={12} />
+                            Recommended Validations:
+                          </div>
+                          <ul className="space-y-1 text-emerald-200/90 pl-3 list-disc text-[11px]">
+                            {cf.recommended_validations.map((val, vIdx) => (
+                              <li key={vIdx}>{val}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
 
                       {cf.changed_symbols && cf.changed_symbols.length > 0 && (
                         <div className="flex items-center gap-1.5 mt-1">
@@ -896,6 +1013,90 @@ export default function ChangeSetModal({
                           <span className="px-2.5 py-1 rounded-[6px] bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 text-[11px] font-medium flex-shrink-0">
                             Suggested Test
                           </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: Verification Recommendations */}
+              {activeTab === "verifications" && (
+                <div className="space-y-4">
+                  {/* Security Policy Callout */}
+                  <div className="p-4 rounded-[10px] bg-indigo-500/10 border border-indigo-500/25 flex items-start gap-3">
+                    <ShieldCheck size={18} className="text-indigo-400 mt-0.5 flex-shrink-0" />
+                    <div>
+                      <h4 className="text-[13px] font-semibold text-indigo-300">
+                        Analysis-Only Recommendations &amp; Safety Policy
+                      </h4>
+                      <p className="text-[12px] text-[var(--secondary-text)] mt-1">
+                        {data.checks_execution_policy ||
+                          "Untrusted pull-request scripts, shell commands, and Docker builds are never executed automatically. These checks are recommended for developer or CI validation in an isolated environment."}
+                      </p>
+                      <div className="flex items-center gap-2 mt-2 text-[11px] text-[var(--secondary-text)]">
+                        <span className="font-medium text-[var(--primary-text)]">Executed Checks:</span>
+                        {data.executed_checks && data.executed_checks.length > 0 ? (
+                          <span className="text-emerald-400">{data.executed_checks.join(", ")}</span>
+                        ) : (
+                          <span className="text-zinc-400 italic">None (analysis-only mode)</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {!data.verification_recommendations || data.verification_recommendations.length === 0 ? (
+                    <div className="text-center py-16 text-[var(--secondary-text)]">
+                      <ShieldCheck size={36} className="mx-auto mb-3 opacity-40" />
+                      <p className="text-[14px] font-semibold text-[var(--primary-text)]">
+                        No specific verification checks recommended
+                      </p>
+                      <p className="text-[12px] max-w-md mx-auto mt-1">
+                        Standard testing and review apply. No specialized container, workflow, environment, or script checks were triggered.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {data.verification_recommendations.map((rec, rIdx) => (
+                        <div
+                          key={rIdx}
+                          className="p-4 rounded-[10px] bg-[var(--surface)] border border-[var(--border)] flex flex-col gap-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase bg-indigo-500/15 text-indigo-400 border border-indigo-500/25">
+                                {rec.category.replace(/_/g, " ")}
+                              </span>
+                              <h4 className="text-[13px] font-semibold text-[var(--primary-text)]">
+                                {rec.title}
+                              </h4>
+                            </div>
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/25">
+                              {rec.status === "recommended_not_executed" ? "Recommended (Not Executed)" : rec.status}
+                            </span>
+                          </div>
+
+                          <p className="text-[12px] text-[var(--secondary-text)]">
+                            {rec.description}
+                          </p>
+
+                          {rec.target_files && rec.target_files.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-[var(--secondary-text)] font-medium">Target Files:</span>
+                              {rec.target_files.map((tf, tIdx) => (
+                                <span key={tIdx} className="px-2 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] font-mono text-indigo-300">
+                                  {tf}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {rec.execution_notes && (
+                            <div className="flex items-start gap-1.5 text-[11px] text-amber-300/90 bg-amber-500/10 rounded-[6px] px-2.5 py-1.5 border border-amber-500/20">
+                              <ShieldAlert size={13} className="flex-shrink-0 mt-0.5 text-amber-400" />
+                              <span>{rec.execution_notes}</span>
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>

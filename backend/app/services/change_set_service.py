@@ -32,6 +32,36 @@ ENTRY_POINT_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# Evidence-Based File Category Constants
+CATEGORY_CONTAINER_INFRA = "container_infrastructure"
+CATEGORY_CI_WORKFLOW = "ci_workflow"
+CATEGORY_CONFIG_TEMPLATE = "configuration_template"
+CATEGORY_DEPLOYMENT_SCRIPT = "deployment_script"
+CATEGORY_PACKAGE_DEPENDENCY = "package_dependency"
+CATEGORY_COMPILER_BUILD_CONFIG = "compiler_build_config"
+CATEGORY_API_ROUTE = "api_route_or_endpoint"
+CATEGORY_SHARED_TYPE = "shared_type_contract"
+CATEGORY_STYLESHEET_ASSET = "stylesheet_or_asset"
+CATEGORY_DOCUMENTATION = "documentation"
+CATEGORY_APPLICATION_CODE = "application_code"
+CATEGORY_UNKNOWN = "unknown"
+
+CATEGORY_LABELS = {
+    CATEGORY_CONTAINER_INFRA: "Container Infrastructure",
+    CATEGORY_CI_WORKFLOW: "CI / Build Workflow",
+    CATEGORY_CONFIG_TEMPLATE: "Configuration Template",
+    CATEGORY_DEPLOYMENT_SCRIPT: "Deployment Script",
+    CATEGORY_PACKAGE_DEPENDENCY: "Package Dependency",
+    CATEGORY_COMPILER_BUILD_CONFIG: "Compiler / Build Tooling",
+    CATEGORY_API_ROUTE: "API Route / Endpoint",
+    CATEGORY_SHARED_TYPE: "Shared Type Contract",
+    CATEGORY_STYLESHEET_ASSET: "Stylesheet & Static Assets",
+    CATEGORY_DOCUMENTATION: "Documentation",
+    CATEGORY_APPLICATION_CODE: "Application Code",
+    CATEGORY_UNKNOWN: "Unknown / Unclassified"
+}
+
+
 
 def parse_unified_diff(diff_text: str) -> List[dict]:
     """
@@ -127,6 +157,7 @@ def parse_unified_diff(diff_text: str) -> List[dict]:
 
     # Cleanup snippets (cap raw diff to 60 lines per file for context)
     for f in files:
+        f["path"] = f.get("new_path") or f.get("old_path") or ""
         f["diff_snippet"] = "\n".join(f.get("raw_diff_lines", [])[:60])
 
     return files
@@ -198,6 +229,486 @@ def detect_changed_symbols(
     return sorted(list(changed_symbols_set)), is_public_api_modified
 
 
+def classify_changed_file(
+    file_path: str,
+    diff_file: dict,
+    file_content: Optional[str] = None
+) -> dict:
+    """
+    Evidence-based deterministic classifier for changed files in pull requests and change sets.
+    Categorizes files into operational and code dimensions, inspecting actual filenames,
+    diff changes, modified lines, and content to provide grounded evidence.
+    """
+    p_norm = file_path.replace("\\", "/").strip()
+    p_lower = p_norm.lower()
+    base_name = p_norm.split("/")[-1]
+    base_lower = base_name.lower()
+
+    diff_file = diff_file or {}
+    raw_lines = diff_file.get("raw_diff_lines", [])
+    raw_diff_text = "\n".join(raw_lines) if raw_lines else (file_content or "")
+    added_lines = [l[1:].strip() for l in raw_lines if l.startswith("+") and not l.startswith("+++")]
+    deleted_lines = [l[1:].strip() for l in raw_lines if l.startswith("-") and not l.startswith("---")]
+    if not added_lines and not deleted_lines and file_content:
+        added_lines = [l.strip() for l in file_content.splitlines() if l.strip()]
+
+    evidence: List[str] = []
+    risks: List[str] = []
+    validations: List[str] = []
+
+    # 1. Container Infrastructure: Dockerfile, Compose, .dockerignore
+    if (
+        base_lower in ("dockerfile", "containerfile", ".dockerignore")
+        or base_lower.startswith("dockerfile.")
+        or base_lower.endswith(".dockerfile")
+        or base_lower in ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+        or base_lower.startswith("compose.")
+        or base_lower.startswith("docker-compose.")
+    ):
+        category = CATEGORY_CONTAINER_INFRA
+        if "dockerfile" in base_lower or "containerfile" in base_lower:
+            classification_reason = f"Identified container build definition ({base_name})."
+            for l in added_lines:
+                if l.startswith("FROM "):
+                    evidence.append(f"Container base image updated: {l}")
+                    risks.append(f"Base image update ({l}) alters the runtime environment and OS libraries.")
+                elif l.startswith("RUN ") and any(pkg in l for pkg in ("npm", "yarn", "pip", "apk", "apt")):
+                    evidence.append(f"Container dependency install command: {l}")
+                    if "--omit=dev" in l:
+                        risks.append("Using '--omit=dev' in container build omits devDependencies needed during build phases.")
+                elif l.startswith("EXPOSE "):
+                    evidence.append(f"Exposed container port: {l}")
+                elif l.startswith("ENTRYPOINT ") or l.startswith("CMD "):
+                    evidence.append(f"Container runtime entrypoint: {l}")
+                    risks.append("Altered entrypoint or command changes how the container executes at runtime.")
+                elif l.startswith("HEALTHCHECK "):
+                    evidence.append(f"Container healthcheck: {l}")
+            for l in deleted_lines:
+                if l.startswith("ARG "):
+                    evidence.append(f"Removed build argument: {l}")
+            if not evidence:
+                evidence.append(f"Modified container build instructions in {base_name}.")
+            validations.append(f"Run 'docker build -t {base_name.lower()}-test -f {p_norm} .' to verify clean build.")
+            validations.append("Execute container smoke test verifying clean startup and health check response.")
+
+        elif "compose" in base_lower:
+            classification_reason = f"Identified multi-container Compose orchestration manifest ({base_name})."
+            for l in added_lines:
+                if "healthcheck:" in l or ("test:" in l and ("wget" in l or "curl" in l)):
+                    evidence.append(f"Service health check definition: {l}")
+                elif "depends_on:" in l or "service_healthy" in l:
+                    evidence.append(f"Service dependency ordering condition: {l}")
+                    risks.append("Service startup depends on healthy state; misconfigured healthchecks will prevent container startup.")
+                elif "ports:" in l or re.match(r'^\d+:\d+', l):
+                    evidence.append(f"Port mapping: {l}")
+                elif "environment:" in l or "env_file:" in l:
+                    evidence.append(f"Environment variable mapping: {l}")
+            if not evidence:
+                evidence.append(f"Modified multi-service orchestration in {base_name}.")
+            validations.append("Run 'docker compose config' to validate syntax and environment variable interpolation.")
+            validations.append("Execute 'docker compose up -d' in a staging sandbox and verify service health transitions.")
+
+        else:  # .dockerignore
+            classification_reason = f"Identified Docker build context filter ({base_name})."
+            evidence.append(f"Modified build context exclusion patterns in {base_name}.")
+            validations.append("Verify that necessary build files are not accidentally excluded from the container context.")
+
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 2. CI / Build Workflow: GitHub Actions, GitLab CI, etc.
+    if (
+        "/.github/workflows/" in p_lower
+        or p_lower.startswith(".github/workflows/")
+        or base_lower in (".gitlab-ci.yml", ".gitlab-ci.yaml", "jenkinsfile", ".travis.yml")
+        or "/.circleci/" in p_lower
+    ):
+        category = CATEGORY_CI_WORKFLOW
+        classification_reason = f"Identified continuous integration workflow pipeline ({base_name})."
+        for l in added_lines:
+            if "node-version:" in l or "python-version:" in l or "go-version:" in l:
+                evidence.append(f"CI runtime toolchain version: {l}")
+                risks.append(f"Runtime version change ({l}) may introduce toolchain incompatibilities in CI.")
+            elif "run:" in l and any(k in l for k in ("npm", "yarn", "pip", "pytest", "eslint", "test")):
+                evidence.append(f"CI execution command: {l}")
+                if "eslint" in raw_diff_text and "--omit=dev" in l:
+                    risks.append("Running '--omit=dev' in CI workflow omits devDependencies, which will cause 'eslint' to fail if not globally installed.")
+            elif "runs-on:" in l:
+                evidence.append(f"CI runner operating system: {l}")
+        if not evidence:
+            evidence.append(f"Modified automated CI pipeline workflow in {base_name}.")
+        validations.append(f"Run actionlint or CI syntax validation on {p_norm}.")
+        validations.append("Test workflow steps in an isolated environment to verify dependencies and linters pass.")
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 3. Configuration Template: .env.example, .env.template, config schemas
+    if (
+        base_lower in (".env.example", ".env.template", ".env.sample", "env.example", "env.template", "env.sample")
+        or base_lower.endswith(".env.example")
+        or base_lower.endswith(".env.template")
+        or base_lower in ("config.example.json", "config.schema.json")
+    ):
+        category = CATEGORY_CONFIG_TEMPLATE
+        classification_reason = f"Identified configuration template or environment schema ({base_name})."
+        var_keys = set()
+        for l in added_lines + deleted_lines:
+            m = re.match(r'^#?\s*([A-Z0-9_]{3,})\s*=', l)
+            if m:
+                var_keys.add(m.group(1))
+        if var_keys:
+            evidence.append(f"Altered environment configuration keys: {', '.join(sorted(var_keys))}.")
+            risks.append(f"Environment variables ({', '.join(sorted(var_keys))}) modified; missing variables in production will cause runtime startup failures.")
+        else:
+            evidence.append(f"Modified configuration documentation/defaults in {base_name}.")
+        validations.append(f"Audit {base_name} against production environment configuration and deployment templates.")
+        validations.append("Verify application initialization handles missing or optional environment variables gracefully.")
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 4. Deployment Script: *.sh, *.bash, *.zsh, scripts/*
+    if (
+        base_lower.endswith((".sh", ".bash", ".zsh"))
+        or p_lower.startswith("scripts/")
+        or "/scripts/" in p_lower
+        or p_lower.startswith("bin/")
+    ):
+        category = CATEGORY_DEPLOYMENT_SCRIPT
+        classification_reason = f"Identified executable deployment or automation script ({base_name})."
+        commands_found = []
+        for cmd in ("docker", "docker compose", "openssl", "git", "curl", "wget", "chmod", "systemctl"):
+            if re.search(r'\b' + re.escape(cmd) + r'\b', raw_diff_text):
+                commands_found.append(cmd)
+        if commands_found:
+            evidence.append(f"Script invokes host utilities: {', '.join(commands_found)}.")
+            risks.append(f"Script executes host commands ({', '.join(commands_found)}) with ambient system privileges.")
+        if diff_file.get("change_type") == "added":
+            evidence.append(f"New executable script added ({len(diff_file.get('modified_lines', []))} lines).")
+        validations.append(f"Run 'bash -n {p_norm}' or 'shellcheck {p_norm}' to verify script syntax.")
+        validations.append("Execute script strictly in an isolated container/sandbox, never with elevated host privileges.")
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 5. Package Dependency: package.json, requirements.txt, lockfiles
+    if base_lower in (
+        "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+        "requirements.txt", "pipfile", "pipfile.lock", "pyproject.toml",
+        "go.mod", "go.sum", "cargo.toml", "cargo.lock"
+    ):
+        category = CATEGORY_PACKAGE_DEPENDENCY
+        classification_reason = f"Identified package manifest or dependency lockfile ({base_name})."
+        evidence.append(f"Package dependency manifest modified ({base_name}).")
+        risks.append("Altered dependency tree may introduce transitive version drift or supply chain vulnerabilities.")
+        validations.append("Run clean dependency installation ('npm ci' / 'yarn install --frozen-lockfile') to verify lockfile integrity.")
+        validations.append("Execute package security audit ('npm audit' / 'safety check').")
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 6. Compiler / Build Config: tsconfig, next.config, etc.
+    if (
+        base_lower in (
+            "next.config.js", "next.config.mjs", "next.config.ts",
+            "webpack.config.js", "vite.config.js", "vite.config.ts",
+            "tailwind.config.js", "tailwind.config.ts"
+        )
+        or base_lower == "tsconfig.json"
+        or base_lower.startswith("tsconfig.")
+    ):
+        category = CATEGORY_COMPILER_BUILD_CONFIG
+        classification_reason = f"Identified compiler or build tooling configuration ({base_name})."
+        evidence.append(f"Modified build tooling and compilation rules in {base_name}.")
+        risks.append("Compiler configuration changes alter typechecking strictness, target outputs, or bundler plugins.")
+        validations.append("Run full TypeScript typecheck ('npx tsc --noEmit') across the entire repository.")
+        validations.append("Execute production build ('npm run build') to verify bundler compatibility.")
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 7. API Route / Endpoint: pages/api, app/api, routes, controllers
+    if (
+        "pages/api/" in p_lower
+        or "app/api/" in p_lower
+        or "/routes/" in p_lower
+        or p_lower.startswith("routes/")
+        or "/controllers/" in p_lower
+        or p_lower.startswith("controllers/")
+        or ENTRY_POINT_PATTERN.search(p_norm)
+    ):
+        category = CATEGORY_API_ROUTE
+        classification_reason = f"Identified HTTP API route or application entry point ({base_name})."
+        if "mongoose" in raw_diff_text or "db" in raw_diff_text:
+            evidence.append("API endpoint interacts with database connection.")
+        if "res.status(" in raw_diff_text or "Response(" in raw_diff_text:
+            evidence.append("Endpoint defines custom HTTP response status codes.")
+        if not evidence:
+            evidence.append(f"API route handler modified in {base_name}.")
+        risks.append("Publicly accessible endpoint; unauthorized access or unhandled exceptions will impact consumers.")
+        validations.append(f"Add automated integration tests for route handler ({p_norm}).")
+        validations.append("Verify error handling returns structured error responses (e.g. HTTP 500/400).")
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 8. Shared Type Contract: models, types, interfaces, *.d.ts
+    if (
+        "/models/" in p_lower
+        or p_lower.startswith("models/")
+        or "/types/" in p_lower
+        or p_lower.startswith("types/")
+        or base_lower.endswith(".d.ts")
+    ):
+        category = CATEGORY_SHARED_TYPE
+        classification_reason = f"Identified shared data model or TypeScript type definition ({base_name})."
+        evidence.append(f"Shared type/contract modified in {base_name}.")
+        risks.append("Changes to shared type interfaces may break downstream consumers and data deserialization.")
+        validations.append("Verify TypeScript compilation and test all downstream modules importing this interface.")
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": classification_reason,
+            "evidence_details": evidence,
+            "operational_risks": risks,
+            "recommended_validations": validations
+        }
+
+    # 9. Stylesheet & Static Assets
+    if base_lower.endswith((".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".ico", ".webp")):
+        category = CATEGORY_STYLESHEET_ASSET
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": f"Identified static styling or asset file ({base_name}).",
+            "evidence_details": [f"Static presentation asset modified ({base_name})."],
+            "operational_risks": [],
+            "recommended_validations": ["Perform visual regression check on affected UI pages."]
+        }
+
+    # 10. Documentation
+    if (
+        base_lower.endswith((".md", ".txt", ".rst"))
+        or base_lower in ("license", "license.md", "license.txt", "notice")
+        or p_lower.startswith("docs/")
+        or "/docs/" in p_lower
+    ):
+        category = CATEGORY_DOCUMENTATION
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": f"Identified project documentation ({base_name}).",
+            "evidence_details": [f"Documentation updated in {base_name}."],
+            "operational_risks": [],
+            "recommended_validations": ["Check markdown syntax and documentation link integrity."]
+        }
+
+    # 11. Application Code: default for source code
+    if base_lower.endswith((".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".java", ".c", ".cpp")):
+        category = CATEGORY_APPLICATION_CODE
+        return {
+            "category": category,
+            "category_label": CATEGORY_LABELS[category],
+            "classification_reason": f"Identified application source code file ({base_name}).",
+            "evidence_details": [f"Application source logic modified in {base_name}."],
+            "operational_risks": ["Application logic changes require unit and integration testing."],
+            "recommended_validations": ["Run relevant test suites exercising modified functions and classes."]
+        }
+
+    # 12. Unknown
+    return {
+        "category": CATEGORY_UNKNOWN,
+        "category_label": CATEGORY_LABELS[CATEGORY_UNKNOWN],
+        "classification_reason": f"Unrecognized file format or path pattern ({base_name}).",
+        "evidence_details": [f"Change detected in unclassified file: {p_norm}."],
+        "operational_risks": ["File type is not covered by automated AST or infrastructure classifiers."],
+        "recommended_validations": ["Manually review change details and verify expected behavior."]
+    }
+
+
+def generate_verification_recommendations(
+    changed_files: List[dict],
+    risk_info: dict,
+    suggested_tests: List[dict]
+) -> List[dict]:
+    """
+    Produces concrete, evidence-based verification recommendations based on the actual
+    files and change patterns detected in the diff.
+    Clearly marks recommendations as suggested/recommended (never executed automatically).
+    """
+    recommendations: List[dict] = []
+
+    # 1. Container recommendations
+    container_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_CONTAINER_INFRA]
+    if container_files:
+        dockerfiles = [p for p in container_files if "dockerfile" in p.lower() or "containerfile" in p.lower()]
+        compose_files = [p for p in container_files if "compose" in p.lower()]
+        dockerignore_files = [p for p in container_files if ".dockerignore" in p.lower()]
+
+        if dockerfiles:
+            recommendations.append({
+                "category": "container",
+                "title": "Validate Dockerfile Build & Container Startup",
+                "description": f"Execute 'docker build -t app-test -f {dockerfiles[0]} .' and verify container startup in an isolated Docker runtime.",
+                "target_files": dockerfiles,
+                "status": "recommended_not_executed",
+                "execution_notes": "Analysis-only: Automatic execution of container builds is disabled for safety."
+            })
+        if compose_files:
+            recommendations.append({
+                "category": "compose",
+                "title": "Validate Docker Compose Config & Service Health",
+                "description": f"Execute 'docker compose config' on {', '.join(compose_files)} to validate syntax, port bindings, health checks, and service dependency ordering.",
+                "target_files": compose_files,
+                "status": "recommended_not_executed",
+                "execution_notes": "Analysis-only: Automatic execution of container services is disabled for safety."
+            })
+        if dockerignore_files and not dockerfiles:
+            recommendations.append({
+                "category": "container",
+                "title": "Verify Docker Build Context Filtering",
+                "description": f"Check {dockerignore_files[0]} to confirm necessary source files remain included and sensitive files are excluded.",
+                "target_files": dockerignore_files,
+                "status": "recommended_not_executed",
+                "execution_notes": "Analysis-only: Context audit recommended."
+            })
+
+    # 2. CI / Workflow recommendations
+    ci_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_CI_WORKFLOW]
+    if ci_files:
+        recommendations.append({
+            "category": "ci_workflow",
+            "title": "Verify CI Workflow Syntax & Toolchain Gates",
+            "description": f"Validate workflow syntax on {', '.join(ci_files)} (e.g. using actionlint) and verify that dependency installation (e.g. --omit=dev) does not break linter steps.",
+            "target_files": ci_files,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Automatic workflow execution disabled."
+        })
+
+    # 3. Deployment Script recommendations
+    script_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_DEPLOYMENT_SCRIPT]
+    if script_files:
+        recommendations.append({
+            "category": "deployment_script",
+            "title": "Static Shell Script Syntax & Safety Check",
+            "description": f"Run 'bash -n {script_files[0]}' or 'shellcheck {script_files[0]}' in an isolated environment. Verify prerequisites check and safe key generation.",
+            "target_files": script_files,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Untrusted shell scripts are never executed automatically."
+        })
+
+    # 4. Configuration Template recommendations
+    config_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_CONFIG_TEMPLATE]
+    if config_files:
+        recommendations.append({
+            "category": "configuration",
+            "title": "Verify Environment Variable Schema & Consistency",
+            "description": f"Audit environment keys in {', '.join(config_files)} against application configuration loaders, Dockerfile ARGs, and Compose environment blocks.",
+            "target_files": config_files,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Configuration schema audit recommended."
+        })
+
+    # 5. Package Dependency recommendations
+    pkg_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_PACKAGE_DEPENDENCY]
+    if pkg_files:
+        recommendations.append({
+            "category": "package_dependency",
+            "title": "Clean Dependency Installation & Lockfile Audit",
+            "description": f"Verify clean dependency installation and run security vulnerability audit on {', '.join(pkg_files)}.",
+            "target_files": pkg_files,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Dependency installation audit recommended."
+        })
+
+    # 6. Compiler / Build Config recommendations
+    build_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_COMPILER_BUILD_CONFIG]
+    if build_files:
+        recommendations.append({
+            "category": "type_check",
+            "title": "Repository Typecheck & Build Validation",
+            "description": f"Run 'npx tsc --noEmit' and production build ('npm run build') following configuration changes in {', '.join(build_files)}.",
+            "target_files": build_files,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Automated compiler execution disabled."
+        })
+
+    # 7. API Route recommendations
+    api_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_API_ROUTE]
+    if api_files:
+        recommendations.append({
+            "category": "api_endpoint",
+            "title": "Automated Endpoint Health & Response Validation",
+            "description": f"Add automated unit/integration test coverage for {', '.join(api_files)}, verifying valid request handling and database error status codes.",
+            "target_files": api_files,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Endpoint test recommended."
+        })
+
+    # 8. Shared Type Contract recommendations
+    type_files = [f["path"] for f in changed_files if f.get("category") == CATEGORY_SHARED_TYPE or f.get("is_public_api_modified")]
+    if type_files:
+        recommendations.append({
+            "category": "type_check",
+            "title": "Downstream Consumer Contract Verification",
+            "description": f"Verify TypeScript type check across all downstream consumers of modified interfaces in {', '.join([p.split('/')[-1] for p in type_files[:3]])}.",
+            "target_files": type_files,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Downstream contract check recommended."
+        })
+
+    # 9. Identified Downstream Test Suites
+    if suggested_tests:
+        test_paths = [t["path"] for t in suggested_tests]
+        recommendations.append({
+            "category": "test_suite",
+            "title": f"Execute Downstream Test Suites ({len(suggested_tests)})",
+            "description": f"Run the {len(suggested_tests)} test suite(s) identified in the blast radius: {', '.join([p.split('/')[-1] for p in test_paths[:4]])}.",
+            "target_files": test_paths,
+            "status": "recommended_not_executed",
+            "execution_notes": "Analysis-only: Test suites identified but not automatically executed."
+        })
+
+    return recommendations
+
+
 def calculate_risk_prioritization(
     changed_files: List[dict],
     direct_dependents_count: int,
@@ -210,149 +721,312 @@ def calculate_risk_prioritization(
 ) -> dict:
     """
     Computes a transparent, explainable impact risk score and classification.
+    Separates Code Dependency Impact and Operational Infrastructure Risk dimensions,
+    ensuring factor contributions mathematically reconcile with the displayed score.
     Produces: CRITICAL, HIGH, MEDIUM, or LOW with explicit scoring factors.
     """
-    score = 0
-    factors = []
+    code_factors = []
+    operational_factors = []
 
-    # Factor 1: Blast Radius Size
+    # -----------------
+    # DIMENSION 1: Code Dependency Impact
+    # -----------------
+    # Factor 1: Blast Radius Size (Direct)
     if direct_dependents_count >= 8:
-        pts = 40
-        factors.append({
+        code_factors.append({
             "factor": "Blast Radius (Direct)",
-            "points": pts,
-            "reason": f"Broad direct blast radius ({direct_dependents_count} directly dependent files)"
+            "points": 40,
+            "reason": f"Broad direct blast radius ({direct_dependents_count} directly dependent files)",
+            "dimension": "code"
         })
-        score += pts
     elif direct_dependents_count >= 3:
-        pts = 25
-        factors.append({
+        code_factors.append({
             "factor": "Blast Radius (Direct)",
-            "points": pts,
-            "reason": f"Moderate direct blast radius ({direct_dependents_count} directly dependent files)"
+            "points": 25,
+            "reason": f"Moderate direct blast radius ({direct_dependents_count} directly dependent files)",
+            "dimension": "code"
         })
-        score += pts
     elif direct_dependents_count > 0:
-        pts = 10
-        factors.append({
+        code_factors.append({
             "factor": "Blast Radius (Direct)",
-            "points": pts,
-            "reason": f"Narrow direct blast radius ({direct_dependents_count} directly dependent files)"
+            "points": 10,
+            "reason": f"Narrow direct blast radius ({direct_dependents_count} directly dependent files)",
+            "dimension": "code"
         })
-        score += pts
 
+    # Factor 2: Transitive Propagation
     if transitive_dependents_count > 0:
         trans_pts = min(20, transitive_dependents_count * 5)
-        factors.append({
+        code_factors.append({
             "factor": "Transitive Propagation",
             "points": trans_pts,
-            "reason": f"Propagates to {transitive_dependents_count} downstream transitive files across multiple hops"
+            "reason": f"Propagates to {transitive_dependents_count} downstream transitive files across multiple hops",
+            "dimension": "code"
         })
-        score += trans_pts
 
-    # Factor 2: Public API & Shared Types Modification
+    # Factor 3: Exported Contract & Shared Types Modified
     deleted_files = [f for f in changed_files if f.get("change_type") == "deleted"]
     if deleted_files:
-        pts = 35
-        factors.append({
+        code_factors.append({
             "factor": "File Deletion",
-            "points": pts,
-            "reason": f"{len(deleted_files)} file(s) deleted; existing imports are at immediate risk of breakage"
+            "points": 35,
+            "reason": f"{len(deleted_files)} file(s) deleted; existing imports are at immediate risk of breakage",
+            "dimension": "code"
         })
-        score += pts
     elif is_any_public_api_modified:
-        pts = 25
-        factors.append({
+        code_factors.append({
             "factor": "Exported Contract Modified",
-            "points": pts,
-            "reason": "Change touches exported symbols, public APIs, or shared type definitions"
+            "points": 25,
+            "reason": "Change touches exported symbols, public APIs, or shared type definitions",
+            "dimension": "code"
         })
-        score += pts
 
-    # Factor 3: Application Entry Points & API Routes Affected
-    if entry_points_affected:
-        pts = 20
-        factors.append({
+    # Factor 4: Application Entry Points & API Routes Affected (from code blast radius)
+    code_entry_points = [p for p in entry_points_affected if not any(
+        f.get("path") == p and f.get("category") == CATEGORY_API_ROUTE for f in changed_files
+    )]
+    if code_entry_points:
+        code_factors.append({
             "factor": "Entry Points / Routes Affected",
-            "points": pts,
-            "reason": f"Blast radius touches {len(entry_points_affected)} entry points or API routes: {', '.join([p.split('/')[-1] for p in entry_points_affected[:3]])}"
+            "points": 20,
+            "reason": f"Blast radius touches {len(code_entry_points)} entry points or API routes: {', '.join([p.split('/')[-1] for p in code_entry_points[:3]])}",
+            "dimension": "code"
         })
-        score += pts
 
-    # Factor 4: Test Coverage Presence
+    # Factor 5: Test Coverage Presence
     if total_blast_radius > 0:
         if len(suggested_tests) == 0:
-            pts = 15
-            factors.append({
+            code_factors.append({
                 "factor": "Test Coverage Gap",
-                "points": pts,
-                "reason": "No downstream test suites detected to catch regressions in the blast radius"
+                "points": 15,
+                "reason": "No downstream test suites detected to catch regressions in the blast radius",
+                "dimension": "code"
             })
-            score += pts
         else:
-            pts = -10
-            factors.append({
+            code_factors.append({
                 "factor": "Test Suites Available",
-                "points": pts,
-                "reason": f"{len(suggested_tests)} downstream test suite(s) available to verify changes"
+                "points": -10,
+                "reason": f"{len(suggested_tests)} downstream test suite(s) available to verify changes",
+                "dimension": "code"
             })
-            score += pts
 
-    # Factor 5: Unresolved / Dynamic Dependency Uncertainty
+    # Factor 6: Unresolved / Dynamic Dependency Uncertainty
     if has_unresolved_dependencies:
-        pts = 10
-        factors.append({
+        code_factors.append({
             "factor": "Unresolved Dependency Uncertainty",
-            "points": pts,
-            "reason": "Dynamic or unresolvable imports detected; actual blast radius could extend beyond static graph"
+            "points": 10,
+            "reason": "Dynamic or unresolvable imports detected; actual blast radius could extend beyond static graph",
+            "dimension": "code"
         })
-        score += pts
 
-    # Bound score to [0, 100]
-    raw_score = score
-    final_score = max(0, min(100, raw_score))
+    # -----------------
+    # DIMENSION 2: Operational Infrastructure Risk
+    # -----------------
+    categories_present = {f.get("category") for f in changed_files}
 
-    # Boundary normalization: ensure displayed factors sum mathematically to final_score
-    if raw_score > 100:
-        capping_pts = 100 - raw_score
+    # Operational Factor 1: Container Infrastructure Modified
+    container_files = [f for f in changed_files if f.get("category") == CATEGORY_CONTAINER_INFRA]
+    if container_files:
+        has_runtime_or_compose = any(
+            "dockerfile" in f["path"].lower() or "compose" in f["path"].lower() or "containerfile" in f["path"].lower()
+            for f in container_files
+        )
+        if has_runtime_or_compose:
+            operational_factors.append({
+                "factor": "Container Infrastructure Modified",
+                "points": 20,
+                "reason": f"Dockerfile or Compose manifest modified ({len(container_files)} file(s)); container runtime, ports, or healthchecks altered",
+                "dimension": "operational"
+            })
+        else:
+            operational_factors.append({
+                "factor": "Container Infrastructure Modified",
+                "points": 10,
+                "reason": f"Container build context or configuration modified ({len(container_files)} file(s))",
+                "dimension": "operational"
+            })
+
+    # Operational Factor 2: CI / Build Workflow Modified
+    ci_files = [f for f in changed_files if f.get("category") == CATEGORY_CI_WORKFLOW]
+    if ci_files:
+        operational_factors.append({
+            "factor": "CI / Build Workflow Modified",
+            "points": 15,
+            "reason": f"GitHub Actions or CI pipeline modified ({len(ci_files)} workflow(s)); verification gates or runner environments altered",
+            "dimension": "operational"
+        })
+
+    # Operational Factor 3: Deployment / Shell Script Added or Modified
+    script_files = [f for f in changed_files if f.get("category") == CATEGORY_DEPLOYMENT_SCRIPT]
+    if script_files:
+        operational_factors.append({
+            "factor": "Deployment / Shell Script Added",
+            "points": 15,
+            "reason": f"Executable shell script added or altered ({len(script_files)} script(s)); executes host commands and manages environment credentials",
+            "dimension": "operational"
+        })
+
+    # Operational Factor 4: Environment & Configuration Template Modified
+    config_files = [f for f in changed_files if f.get("category") == CATEGORY_CONFIG_TEMPLATE]
+    if config_files:
+        operational_factors.append({
+            "factor": "Configuration Template Modified",
+            "points": 10,
+            "reason": f"Environment variable template altered ({len(config_files)} file(s)); configuration schemas and required environment variables modified",
+            "dimension": "operational"
+        })
+
+    # Operational Factor 5: Package Dependency Manifest Modified
+    pkg_files = [f for f in changed_files if f.get("category") == CATEGORY_PACKAGE_DEPENDENCY]
+    if pkg_files:
+        operational_factors.append({
+            "factor": "Package Dependency Modified",
+            "points": 15,
+            "reason": f"Dependency manifest altered ({len(pkg_files)} file(s)); external package tree or lockfile modified",
+            "dimension": "operational"
+        })
+
+    # Operational Factor 6: Compiler & Build Tooling Modified
+    build_files = [f for f in changed_files if f.get("category") == CATEGORY_COMPILER_BUILD_CONFIG]
+    if build_files:
+        operational_factors.append({
+            "factor": "Compiler / Build Tooling Modified",
+            "points": 15,
+            "reason": f"TypeScript or bundler configuration altered ({len(build_files)} file(s)); compilation options or build plugins modified",
+            "dimension": "operational"
+        })
+
+    # Operational Factor 7: New Unbacked API Endpoint / Production Route
+    api_files = [f for f in changed_files if f.get("category") == CATEGORY_API_ROUTE]
+    if api_files:
+        has_tests = any(
+            any(api_f["path"] in t["reason"] or api_f["path"].split("/")[-1] in t["path"] for t in suggested_tests)
+            for api_f in api_files
+        )
+        if not has_tests:
+            operational_factors.append({
+                "factor": "Unbacked API Route Added",
+                "points": 15,
+                "reason": f"New or modified API route ({len(api_files)} endpoint(s): {', '.join([p['path'].split('/')[-1] for p in api_files[:2]])}) without automated test suite",
+                "dimension": "operational"
+            })
+
+    # -----------------
+    # Compute Sub-dimension Scores
+    # -----------------
+    code_raw_score = sum(f["points"] for f in code_factors)
+    code_impact_score = max(0, min(100, code_raw_score))
+
+    if code_impact_score >= 70:
+        code_impact_level = "CRITICAL"
+    elif code_impact_score >= 45:
+        code_impact_level = "HIGH"
+    elif code_impact_score >= 25 or is_any_public_api_modified:
+        code_impact_level = "MEDIUM"
+    else:
+        code_impact_level = "LOW"
+
+    operational_raw_score = sum(f["points"] for f in operational_factors)
+    operational_risk_score = max(0, min(100, operational_raw_score))
+
+    if operational_risk_score >= 70:
+        operational_risk_level = "CRITICAL"
+    elif operational_risk_score >= 45:
+        operational_risk_level = "HIGH"
+    elif operational_risk_score >= 25:
+        operational_risk_level = "MEDIUM"
+    else:
+        operational_risk_level = "LOW"
+
+    # -----------------
+    # Overall Reconciliation & Scaling
+    # -----------------
+    overall_raw_score = code_raw_score + operational_raw_score
+    final_score = max(0, min(100, overall_raw_score))
+
+    factors = []
+    for f in code_factors:
+        factors.append(f)
+    for f in operational_factors:
+        factors.append(f)
+
+    # Scale boundary normalization to ensure displayed factors sum mathematically to final_score
+    if overall_raw_score > 100:
+        capping_pts = 100 - overall_raw_score
         factors.append({
             "factor": "Scale Boundary (Capped at 100)",
             "points": capping_pts,
-            "reason": f"Cumulative raw risk points ({raw_score} pts) exceed maximum heuristic index scale; capped at 100."
+            "reason": f"Cumulative raw risk points ({overall_raw_score} pts) exceed maximum heuristic index scale; capped at 100.",
+            "dimension": "boundary"
         })
-    elif raw_score < 0:
-        capping_pts = -raw_score
+    elif overall_raw_score < 0:
+        flooring_pts = -overall_raw_score
         factors.append({
             "factor": "Scale Boundary (Floored at 0)",
-            "points": capping_pts,
-            "reason": f"Cumulative raw risk points ({raw_score} pts) fell below 0; floored at 0."
+            "points": flooring_pts,
+            "reason": f"Cumulative raw risk points ({overall_raw_score} pts) fell below 0; floored at 0.",
+            "dimension": "boundary"
         })
 
+    # Classification logic
     if final_score >= 70:
         risk_level = "CRITICAL"
-        explanation = "Critical heuristic risk priority: broad blast radius, public API modifications, or entry points affected without test coverage."
+        explanation = (
+            f"Critical heuristic risk priority (Score: {final_score}/100): "
+            f"Substantial code blast radius or high-impact operational changes detected. "
+            f"[Code Impact: {code_impact_score}/100 {code_impact_level}, Operational Risk: {operational_risk_score}/100 {operational_risk_level}]."
+        )
     elif final_score >= 45:
         risk_level = "HIGH"
-        explanation = "High heuristic risk priority: elevated impact affecting multiple dependent components or shared contracts."
-    elif final_score >= 25 or is_any_public_api_modified or has_unresolved_dependencies:
+        explanation = (
+            f"High heuristic risk priority (Score: {final_score}/100): "
+            f"Elevated risk affecting infrastructure, configuration, or multiple dependent code components. "
+            f"[Code Impact: {code_impact_score}/100 {code_impact_level}, Operational Risk: {operational_risk_score}/100 {operational_risk_level}]."
+        )
+    elif final_score >= 25 or is_any_public_api_modified or has_unresolved_dependencies or operational_risk_score >= 20:
         risk_level = "MEDIUM"
-        if is_any_public_api_modified:
-            explanation = "Moderate heuristic risk priority: public contracts or exported symbols were modified, requiring verification across consumers."
-        elif has_unresolved_dependencies:
-            explanation = "Moderate heuristic risk priority: dynamic or unresolved dependencies detected; actual blast radius may extend beyond static graph."
-        else:
-            explanation = "Moderate heuristic risk priority: localized impact with defined dependents or existing test coverage."
+        explanation = (
+            f"Moderate heuristic risk priority (Score: {final_score}/100): "
+            f"Changes touch public contracts, configuration templates, or isolated operational components. "
+            f"[Code Impact: {code_impact_score}/100 {code_impact_level}, Operational Risk: {operational_risk_score}/100 {operational_risk_level}]."
+        )
     else:
         risk_level = "LOW"
-        explanation = "Low heuristic risk priority: minimal or isolated downstream dependencies with low blast radius."
+        explanation = (
+            f"Low heuristic risk priority (Score: {final_score}/100): "
+            f"Minimal downstream code impact and no sensitive infrastructure modifications. "
+            f"[Code Impact: {code_impact_score}/100 {code_impact_level}, Operational Risk: {operational_risk_score}/100 {operational_risk_level}]."
+        )
 
     return {
         "risk_level": risk_level,
         "score": final_score,
-        "raw_score": raw_score,
+        "raw_score": overall_raw_score,
+        "code_impact_score": code_impact_score,
+        "code_impact_level": code_impact_level,
+        "operational_risk_score": operational_risk_score,
+        "operational_risk_level": operational_risk_level,
         "factors": factors,
         "explanation": explanation,
-        "summary_headline": explanation
+        "summary_headline": explanation,
+        "dimensions": {
+            "code_dependency": {
+                "score": code_impact_score,
+                "level": code_impact_level,
+                "raw_score": code_raw_score,
+                "factors_count": len(code_factors),
+                "direct_dependents": direct_dependents_count,
+                "transitive_dependents": transitive_dependents_count,
+                "total_blast_radius": total_blast_radius
+            },
+            "operational_infrastructure": {
+                "score": operational_risk_score,
+                "level": operational_risk_level,
+                "raw_score": operational_raw_score,
+                "factors_count": len(operational_factors),
+                "categories": sorted(list(categories_present))
+            }
+        }
     }
 
 
@@ -491,15 +1165,19 @@ def generate_fallback_static_explanation(
     sym_details = []
     for cf in changed_files:
         syms = cf.get("changed_symbols", [])
+        cat_lbl = cf.get("category_label")
         if syms:
             sym_details.append(f"{cf['path'].split('/')[-1]} ({', '.join(syms)})")
+        elif cat_lbl and cat_lbl != "Application Code":
+            sym_details.append(f"{cf['path'].split('/')[-1]} [{cat_lbl}]")
         else:
             sym_details.append(cf['path'].split('/')[-1])
 
     summary = (
         f"Proposed changes affect {len(changed_files)} file(s) [{', '.join(sym_details)}], "
         f"producing an impact blast radius across {len(merged_dependents)} downstream dependent file(s). "
-        f"Overall risk is classified as {risk_info['risk_level']} (Score: {risk_info['score']}/100) based on observable dependency evidence."
+        f"Overall risk is classified as {risk_info['risk_level']} (Score: {risk_info['score']}/100, "
+        f"Code Impact: {risk_info.get('code_impact_score', 0)}/100, Operational Risk: {risk_info.get('operational_risk_score', 0)}/100)."
     )
 
     breaking_risks = []
@@ -515,6 +1193,8 @@ def generate_fallback_static_explanation(
                 breaking_risks.append(
                     f"Public API or contract changes in `{p}` require downstream dependency verification."
                 )
+        for r in cf.get("operational_risks", []):
+            breaking_risks.append(f"[{cf.get('category_label', 'Operational Risk')}] {r}")
 
     component_impacts = []
     for d in merged_dependents[:8]:
@@ -525,14 +1205,27 @@ def generate_fallback_static_explanation(
             "risk": f"{d['relationship'].capitalize()} dependent (depth {d['min_depth']}) consuming {cause_str}."
         })
 
+    for cf in changed_files:
+        if cf.get("category") in (CATEGORY_CONTAINER_INFRA, CATEGORY_CI_WORKFLOW, CATEGORY_DEPLOYMENT_SCRIPT, CATEGORY_CONFIG_TEMPLATE):
+            component_impacts.append({
+                "component": cf["path"],
+                "risk": f"{cf.get('category_label', 'Infrastructure')}: {'; '.join(cf.get('evidence_details', ['Configuration modified']))}"
+            })
+
     verification_checklist = []
     if suggested_tests:
         test_names = [t["path"].split("/")[-1] for t in suggested_tests]
         verification_checklist.append(f"Execute relevant repository test suite(s): {', '.join(test_names)}.")
-    else:
+    elif merged_dependents:
         verification_checklist.append("No automated test suite directly imports the modified modules; manual verification is recommended.")
 
-    verification_checklist.append(f"Verify TypeScript type check and compilation across {len(merged_dependents)} affected downstream files.")
+    for cf in changed_files:
+        for val in cf.get("recommended_validations", []):
+            if val not in verification_checklist:
+                verification_checklist.append(val)
+
+    if merged_dependents:
+        verification_checklist.append(f"Verify TypeScript type check and compilation across {len(merged_dependents)} affected downstream files.")
 
     val_notes = None
     if validation_errors:
@@ -541,7 +1234,7 @@ def generate_fallback_static_explanation(
     return {
         "change_set_id": change_set_id,
         "summary": summary,
-        "breaking_risks": breaking_risks or ["No immediate exported contract breaks identified by static analysis."],
+        "breaking_risks": breaking_risks or ["No immediate exported contract breaks or operational risks identified by static analysis."],
         "component_impacts": component_impacts,
         "verification_checklist": verification_checklist,
         "is_fallback": True,
@@ -576,9 +1269,13 @@ async def generate_change_set_explanation(
     machine_changes = [
         {
             "file": f["path"],
+            "category": f.get("category", "application_code"),
+            "category_label": f.get("category_label", "Application Code"),
             "change_type": f["change_type"],
             "changed_symbols": f.get("changed_symbols", []),
-            "is_public_api_modified": f.get("is_public_api_modified", False)
+            "is_public_api_modified": f.get("is_public_api_modified", False),
+            "evidence_details": f.get("evidence_details", []),
+            "operational_risks": f.get("operational_risks", [])
         }
         for f in changed_files
     ]
@@ -602,9 +1299,10 @@ CRITICAL INTEGRITY INSTRUCTIONS:
 1. Base your explanation ENTIRELY on the provided static evidence below.
 2. The change set modifies ONLY the files and symbols listed in PROPOSED_CHANGES.
    DO NOT claim or imply that any other function or symbol in these files was changed!
-   (For example, if 'deletePoll' is changed in server.ts, you must NOT describe 'markFinalTime' or 'getPoll' as changed).
 3. Every item in 'component_impacts' MUST reference either one of the changed files or one of the confirmed downstream dependents.
 4. DO NOT invent unverified dependencies, external files, or fake test results.
+5. If changes affect infrastructure (Docker, Compose), CI workflows, shell scripts, or environment configuration, address those operational risks and recommended validation steps alongside code dependencies.
+6. DO NOT claim that recommended checks or tests were actually executed; all checks are recommendations.
 
 PROPOSED_CHANGES:
 {json.dumps(machine_changes, indent=2)}
@@ -613,7 +1311,9 @@ STATIC_BLAST_RADIUS ({len(merged_dependents)} affected files):
 {json.dumps(machine_dependents, indent=2)}
 
 DETERMINISTIC_RISK:
-- Level: {risk_info['risk_level']} (Score: {risk_info['score']}/100)
+- Overall Level: {risk_info['risk_level']} (Overall Score: {risk_info['score']}/100)
+- Code Impact: {risk_info.get('code_impact_level', 'LOW')} ({risk_info.get('code_impact_score', 0)}/100)
+- Operational Risk: {risk_info.get('operational_risk_level', 'LOW')} ({risk_info.get('operational_risk_score', 0)}/100)
 - Assessment: {risk_info['explanation']}
 
 IDENTIFIED_TESTS:
@@ -850,13 +1550,28 @@ async def analyze_change_set(
         if is_api_mod:
             is_any_public_api_modified = True
 
+        # Evidence-based classification
+        file_obj = file_map_by_path.get(effective_path)
+        content_snippet = file_obj.content[:2000] if file_obj and file_obj.content else None
+        classification = classify_changed_file(
+            file_path=effective_path,
+            diff_file=cf,
+            file_content=content_snippet
+        )
+
         normalized_changed_files.append({
             "path": effective_path,
             "change_type": cf.get("change_type", "modified"),
             "changed_symbols": changed_syms,
             "modified_lines_count": len(cf.get("modified_lines", [])),
             "is_public_api_modified": is_api_mod,
-            "diff_snippet": cf.get("diff_snippet")
+            "diff_snippet": cf.get("diff_snippet"),
+            "category": classification["category"],
+            "category_label": classification["category_label"],
+            "classification_reason": classification["classification_reason"],
+            "evidence_details": classification["evidence_details"],
+            "operational_risks": classification["operational_risks"],
+            "recommended_validations": classification["recommended_validations"]
         })
 
     # 8. Compute Combined Blast Radius Across All Changed Files
@@ -866,6 +1581,11 @@ async def analyze_change_set(
     entry_points_affected_set: Set[str] = set()
 
     changed_paths_set = {f["path"] for f in normalized_changed_files}
+
+    # Detect if changed files themselves are entry points or API routes
+    for cf in normalized_changed_files:
+        if ENTRY_POINT_PATTERN.search(cf["path"]) or cf.get("category") == CATEGORY_API_ROUTE:
+            entry_points_affected_set.add(cf["path"])
 
     # Record inter-changed-file imports (changed files that import one another)
     for cf in normalized_changed_files:
@@ -1035,7 +1755,14 @@ async def analyze_change_set(
         has_unresolved_dependencies=bool(unresolved_dependencies)
     )
 
-    # 11. AI Grounded Explanation
+    # 11. Verification Recommendations Engine
+    verification_recommendations = generate_verification_recommendations(
+        changed_files=normalized_changed_files,
+        risk_info=risk_info,
+        suggested_tests=suggested_tests
+    )
+
+    # 12. AI Grounded Explanation
     ai_explanation = None
     if include_ai_explanation:
         ai_explanation = await generate_change_set_explanation(
@@ -1047,12 +1774,12 @@ async def analyze_change_set(
             all_repo_ast=parsed_analysis
         )
 
-    # 12. Compile Limitations
+    # 13. Compile Limitations
     limitations = [
         "Static analysis is limited to repository-internal files. Third-party package side-effects are not tracked.",
         "Dynamic imports with non-literal string expressions cannot be statically resolved.",
-        "Suggested tests are identified from downstream dependency paths; tests are NOT automatically executed by this analysis.",
-        "Absence of static dependency does not guarantee absolute safety (e.g. reflection, runtime string lookups, or global state)."
+        "Suggested tests and verification checks are recommendations; untrusted scripts/builds are NOT executed automatically.",
+        "Absence of static dependency does not guarantee zero operational impact (e.g. Docker, Compose, and CI configs are assessed separately)."
     ]
     if not settings.GEMINI_API_KEY and include_ai_explanation:
         limitations.append("AI explanation was skipped because GEMINI_API_KEY is not configured.")
@@ -1076,5 +1803,8 @@ async def analyze_change_set(
         "suggested_tests": suggested_tests,
         "unresolved_dependencies": unresolved_dependencies,
         "ai_explanation": ai_explanation,
-        "limitations": limitations
+        "limitations": limitations,
+        "verification_recommendations": verification_recommendations,
+        "executed_checks": [],
+        "checks_execution_policy": "analysis_only_untrusted_execution_blocked"
     }
