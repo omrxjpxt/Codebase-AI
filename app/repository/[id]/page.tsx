@@ -2,7 +2,7 @@
 
 import { useState, use, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { History, Loader2, Sparkles, Flame, GitPullRequest, ShieldCheck } from "lucide-react";
+import { History, Loader2, Sparkles, Flame, GitPullRequest, ShieldCheck, GitCompare } from "lucide-react";
 import RepoSidebar from "@/components/repository/RepoSidebar";
 import ChatMessage from "@/components/repository/ChatMessage";
 import ChatInput from "@/components/repository/ChatInput";
@@ -12,6 +12,7 @@ import ImpactAnalysisModal from "@/components/repository/ImpactAnalysisModal";
 import ChangeSetModal from "@/components/repository/ChangeSetModal";
 import PullRequestsModal from "@/components/repository/PullRequestsModal";
 import ReviewPoliciesModal from "@/components/repository/ReviewPoliciesModal";
+import ArchitectureComparisonModal from "@/components/repository/ArchitectureComparisonModal";
 import { 
   fetchApi, 
   reindexRepository, 
@@ -72,6 +73,7 @@ export default function RepositoryPage({ params }: PageProps) {
   const [isChangeSetOpen, setIsChangeSetOpen] = useState(false);
   const [isPullRequestsOpen, setIsPullRequestsOpen] = useState(false);
   const [isPoliciesOpen, setIsPoliciesOpen] = useState(false);
+  const [isCompareOpen, setIsCompareOpen] = useState(false);
   const [selectedPrAnalysis, setSelectedPrAnalysis] = useState<ChangeSetAnalysisResponse | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -422,6 +424,13 @@ export default function RepositoryPage({ params }: PageProps) {
               Review Policies
             </button>
             <button 
+              onClick={() => setIsCompareOpen(true)}
+              className="px-3 py-1.5 rounded-[8px] border border-blue-500/30 bg-blue-500/10 text-blue-300 text-[12px] font-medium hover:bg-blue-500/20 hover:border-blue-500/50 transition-all flex items-center gap-1.5 mr-2"
+            >
+              <GitCompare size={14} className="text-blue-400" />
+              Compare Architecture
+            </button>
+            <button 
               onClick={() => setIsPullRequestsOpen(true)}
               className="px-3 py-1.5 rounded-[8px] border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 text-[12px] font-medium hover:bg-emerald-500/20 hover:border-emerald-500/50 transition-all flex items-center gap-1.5 mr-2"
             >
@@ -649,6 +658,19 @@ export default function RepositoryPage({ params }: PageProps) {
         onClose={() => setIsPoliciesOpen(false)}
         repositoryId={id}
       />
+
+      {isCompareOpen && repo && (
+        <ArchitectureComparisonModal
+          isOpen={isCompareOpen}
+          onClose={() => setIsCompareOpen(false)}
+          currentRepo={repo}
+          onOpenFile={(path) => {
+            setIsCompareOpen(false);
+            setViewerSource({ path, line: 1 });
+            setIsViewerOpen(true);
+          }}
+        />
+      )}
     </div>
   );
 }

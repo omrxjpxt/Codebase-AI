@@ -41,6 +41,8 @@ from app.services.github_service import (
     evaluate_snapshot_consistency,
     get_repository_commit_sha,
 )
+from app.schemas.comparison import ArchitectureComparisonRequest, ArchitectureComparisonResponse
+from app.services.architecture_comparison_service import compare_repository_architectures
 
 router = APIRouter(prefix="/repositories", tags=["repositories"])
 
@@ -1063,6 +1065,30 @@ async def evaluate_repository_policies_endpoint(
         is_authoritative=False,
         evaluation_mode="simulation"
     )
+
+
+@router.post("/{id}/compare-architecture", response_model=ArchitectureComparisonResponse)
+async def compare_architecture(
+    id: uuid.UUID,
+    request: ArchitectureComparisonRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Evidence-based architecture comparison and drift analysis between baseline repository (id)
+    and candidate repository (request.candidate_repository_id).
+    Enforces user ownership for both repositories.
+    """
+    baseline_repo = await get_repository_model_or_404(id, current_user.id, db)
+    candidate_repo = await get_repository_model_or_404(request.candidate_repository_id, current_user.id, db)
+
+    return await compare_repository_architectures(
+        db=db,
+        baseline_repo=baseline_repo,
+        candidate_repo=candidate_repo,
+        include_ai_explanation=request.include_ai_explanation
+    )
+
 
 
 

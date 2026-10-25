@@ -288,6 +288,11 @@ def resolve_import_specifier(
             if specifier.startswith(alias):
                 rel = specifier[len(alias):].lstrip("/")
                 candidate_paths.append(os.path.normpath(os.path.join(target, rel)))
+    else:
+        # Check if non-relative specifier resolves to an internal module (e.g. top-level Python import)
+        as_path = specifier.replace(".", "/")
+        candidate_paths.append(os.path.normpath(os.path.join(importer_dir, as_path)))
+        candidate_paths.append(os.path.normpath(as_path))
 
     for candidate in candidate_paths:
         for ext in RESOLVABLE_EXTS:

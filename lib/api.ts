@@ -745,5 +745,160 @@ export async function evaluateRepositoryPolicies(
   });
 }
 
+// ---------------------------------------------------------
+// Phase 10: Architecture Comparison & Drift Analysis Types
+// ---------------------------------------------------------
+
+export type ComparisonMode = "snapshot_drift" | "cross_repository";
+export type ChangeType = "added" | "removed" | "modified" | "coverage_only" | "unchanged";
+export type IndicatorSeverity = "info" | "low" | "medium" | "high";
+
+export interface FileChangeItem {
+  path: string;
+  change_type: ChangeType;
+  language: string;
+  category: string;
+  category_label: string;
+  baseline_size?: number | null;
+  candidate_size?: number | null;
+  is_coverage_difference: boolean;
+  details?: string | null;
+}
+
+export interface SymbolChangeItem {
+  file_path: string;
+  symbol_name: string;
+  symbol_kind: string;
+  change_type: ChangeType;
+  is_exported: boolean;
+  details: string;
+}
+
+export interface DependencyEdgeChangeItem {
+  importer_path: string;
+  target_path: string;
+  change_type: ChangeType;
+  imported_symbols: string[];
+  is_type_only: boolean;
+}
+
+export interface ArchitectureDriftIndicator {
+  id: string;
+  indicator_type: string;
+  severity: IndicatorSeverity;
+  title: string;
+  description: string;
+  evidence: string[];
+  affected_components: string[];
+  baseline_metric?: any;
+  candidate_metric?: any;
+}
+
+export interface CoverageAndProvenanceSummary {
+  baseline_provenance_status: string;
+  candidate_provenance_status: string;
+  is_same_canonical_repo: boolean;
+  is_same_commit_sha: boolean;
+  coverage_verdict: "genuine_drift" | "coverage_difference" | "cross_repository" | "identical_snapshots";
+  verdict_explanation: string;
+  baseline_total_files: number;
+  candidate_total_files: number;
+  baseline_code_files: number;
+  candidate_code_files: number;
+  baseline_unindexed_files_count: number;
+  candidate_unindexed_files_count: number;
+}
+
+export interface ComparisonMetrics {
+  baseline_file_count: number;
+  candidate_file_count: number;
+  added_files_count: number;
+  removed_files_count: number;
+  modified_files_count: number;
+  unchanged_files_count: number;
+  added_exports_count: number;
+  removed_exports_count: number;
+  modified_exports_count: number;
+  added_dependency_edges_count: number;
+  removed_dependency_edges_count: number;
+  baseline_api_routes_count: number;
+  candidate_api_routes_count: number;
+  baseline_unresolved_imports_count: number;
+  candidate_unresolved_imports_count: number;
+  cycles_detected_in_candidate: number;
+}
+
+export interface ArchitectureComparisonAiExplanation {
+  overall_summary: string;
+  structural_changes: string[];
+  affected_components: Array<{ component: string; impact: string }>;
+  architectural_implications: string[];
+  engineering_review_recommendations: string[];
+}
+
+export interface ArchitectureComparisonResponse {
+  baseline_repository_id: string;
+  baseline_repository_name: string;
+  baseline_commit_sha?: string | null;
+  baseline_github_url?: string | null;
+  candidate_repository_id: string;
+  candidate_repository_name: string;
+  candidate_commit_sha?: string | null;
+  candidate_github_url?: string | null;
+
+  comparison_mode: ComparisonMode;
+  comparison_mode_label: string;
+  is_same_canonical_repo: boolean;
+  is_same_commit: boolean;
+
+  coverage_summary: CoverageAndProvenanceSummary;
+  metrics: ComparisonMetrics;
+  drift_indicators: ArchitectureDriftIndicator[];
+
+  file_changes: FileChangeItem[];
+  symbol_changes: SymbolChangeItem[];
+  dependency_edge_changes: DependencyEdgeChangeItem[];
+
+  api_route_changes: {
+    added: string[];
+    removed: string[];
+    modified: string[];
+  };
+  infrastructure_changes: Array<{
+    path: string;
+    category: string;
+    category_label: string;
+    change_type: string;
+    is_coverage_difference: boolean;
+    operational_risks: string[];
+    recommended_validations: string[];
+    evidence: string[];
+  }>;
+  unresolved_import_changes: {
+    newly_unresolved: Array<{ source: string; specifier: string; line?: number }>;
+    resolved: Array<{ source: string; specifier: string; line?: number }>;
+    baseline_count: number;
+    candidate_count: number;
+  };
+  dependency_cycles: string[][];
+  ai_explanation?: ArchitectureComparisonAiExplanation | null;
+  limitations: string[];
+}
+
+export async function compareRepositoryArchitectures(
+  baselineRepositoryId: string,
+  candidateRepositoryId: string,
+  includeAiExplanation: boolean = false
+): Promise<ArchitectureComparisonResponse> {
+  return await fetchApi(`/repositories/${baselineRepositoryId}/compare-architecture`, {
+    method: "POST",
+    body: JSON.stringify({
+      candidate_repository_id: candidateRepositoryId,
+      include_ai_explanation: includeAiExplanation,
+    }),
+  });
+}
+
+
 
 

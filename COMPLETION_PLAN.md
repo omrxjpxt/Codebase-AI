@@ -1057,6 +1057,80 @@ Audited and resolved potential integrity issues regarding client-supplied policy
    - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
    - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, and citations.
 
+---
+
+## Phase 10: Multi-Repository Comparison & Architecture Drift Analysis (COMPLETED)
+
+### Status: COMPLETED
+Built a focused, evidence-based architecture comparison and structural drift analysis engine that answers what changed between snapshots, detects genuine Git drift versus source coverage variations, and identifies architectural indicators requiring engineering review:
+
+1. **Two Explicit Comparison Modes (`backend/app/schemas/comparison.py`, `backend/app/services/architecture_comparison_service.py`):**
+   - **Mode A — Snapshot Drift (`snapshot_drift`):**
+     - Compares snapshots sharing the same canonical GitHub repository identity (`owner/repo`) or derived commit history.
+     - Detects whether snapshots originate from the same commit SHA or different commits.
+     - Distinguishes **Genuine Git Drift** (across different commits) from **Source Coverage Differences** (at identical commit SHAs).
+   - **Mode B — Cross-Repository Comparison (`cross_repository`):**
+     - Compares distinct repositories owned by or accessible to the user.
+     - Labeled as **Comparative Differences** (not "architecture drift") to prevent false claims of drift across separate codebases.
+
+2. **Evidence-Based Comparison Engine:**
+   - **File Role & Infrastructure Classification:** Reuses `change_set_service.py`'s 12 file categories (`container_infrastructure`, `ci_workflow`, `configuration_template`, `api_route_or_endpoint`, etc.) to classify all modified, added, removed, and coverage-only files with concrete operational risks and validation steps.
+   - **Syntax-Aware AST Analysis:** Uses syntax-aware AST parsers for TypeScript/JavaScript (`ts_ast_parser.js`) and Python (`ast`). Extracts exported functions, classes, interfaces, types, and variables.
+   - **Dependency Graph Construction:** Reuses `resolve_import_specifier` (enhanced to support non-relative internal Python/module imports) to map importer-to-target dependency edges, in-degree coupling counts, and unresolved relative imports.
+   - **Cycle Detection:** Implements depth-first search cycle detection on the candidate dependency graph to report circular dependency introductions.
+
+3. **Deterministic Architecture Drift Indicators:**
+   - `in_degree_shift`: Highlights modules whose incoming dependent fan-in shifted significantly ($\Delta \ge 2$), indicating increased coupling or decoupling.
+   - `exported_contract_modified`: Flags modified or removed exported functions/types in modules actively consumed by downstream dependents.
+   - `dependency_cycle`: Reports circular import chains introduced in candidate graph.
+   - `api_route_inventory_changed`: Tallies added, removed, or modified HTTP endpoints.
+   - `infrastructure_boundary_changed`: Highlights alterations to Dockerfiles, CI workflows, compose manifests, or deployment configs.
+   - `unresolved_imports_introduced`: Identifies relative imports failing to resolve to existing repository files.
+   - `coverage_incompleteness`: Explains coverage variations when identical commit SHAs differ in stored file counts.
+
+4. **Real Snapshot Verification (`samay-main` vs `samay-exact-a36d01fb`):**
+   - Both repositories share commit `a36d01fb96a58dcb024d86f73674e7ea92e038bc`.
+   - Verified that the engine does NOT report 28 deleted or added files as Git drift.
+   - Accurately classified as `coverage_difference`: 42 files unchanged, 0 added, 0 removed, 0 modified, and 28 extra files in `samay-exact` classified as `coverage_only` with `is_coverage_difference=True` (dotfiles, CI workflows, and documentation excluded during ZIP ingestion).
+
+5. **Frontend UI Integration (`components/repository/ArchitectureComparisonModal.tsx`, `app/repository/[id]/page.tsx`, `lib/api.ts`):**
+   - Added **"Compare Architecture"** entry point to repository header with `GitCompare` icon.
+   - Interactive candidate repository selector, optional Gemini AI Explanation toggle, and auto-detected comparison mode badge.
+   - Contextual status banner (Genuine Drift, Coverage Difference, Identical Snapshots, Cross-Repository).
+   - Side-by-side metric tiles (Stored Files, Exported Contracts, Dependency Edges, API Routes, Cycles & Unresolved).
+   - 6 Interactive Tabs:
+     1. **Overview & Indicators**: High-level verdict, side-by-side cards, and drift indicator cards with severity badges.
+     2. **Files & Exports**: Filterable file change list with language/category chips and symbol diffs (with direct open in SourceViewer).
+     3. **Dependency Shifts**: Added/removed dependency edges, circular cycle warnings, and unresolved imports.
+     4. **Infrastructure & APIs**: Categorized infrastructure files with operational risks and API route inventories.
+     5. **Coverage & Provenance**: Bit-for-bit blob checks, unindexed files breakdown, and coverage explanations.
+     6. **AI Architecture Summary**: Grounded summary with "What Changed", "Affected Components", "Why It Matters", and "Engineering Recommendations".
+
+6. **Automated Test Suite & Verification Results:**
+   - [x] Backend test suite: **189 / 189 tests passing** in 46.10s (`pytest backend/tests`).
+   - [x] Added `backend/tests/test_architecture_comparison.py` with 15 comprehensive tests covering:
+     - Identical snapshots producing zero drift (`test_identical_snapshots_produce_zero_drift`).
+     - Same commit coverage difference not drift (`test_same_commit_coverage_difference_not_drift`).
+     - Genuine drift with added/removed/modified files across different commits (`test_genuine_drift_different_commits_added_removed_files`).
+     - Exported contract modification with downstream consumers (`test_modified_exported_interface_drift`).
+     - Dependency edge additions and removals (`test_dependency_edge_added_and_removed`).
+     - Circular dependency cycle detection (`test_dependency_cycle_detection`).
+     - Module fan-in in-degree shifts (`test_in_degree_shift_indicator`).
+     - Unresolved relative imports indicator (`test_unresolved_imports_indicator`).
+     - Cross-repository comparison mode labeling (`test_cross_repository_comparison_mode_labeling`).
+     - Cross-user authorization isolation (`test_cross_user_isolation_rejection`).
+     - API endpoint invocation (`test_api_endpoint_success`).
+     - Infrastructure & API route categorization (`test_infrastructure_and_api_changes_categorized`).
+     - Binary and unsupported file handling (`test_binary_and_unsupported_files_handled_gracefully`).
+     - Deterministic repeated evaluations (`test_deterministic_repeated_evaluation`).
+     - Real snapshot comparison on `samay-main` vs `samay-exact-a36d01fb` (`test_real_samay_snapshots_comparison`).
+   - [x] TypeScript validation: **0 errors** (`npx tsc --noEmit`).
+   - [x] Frontend lint: **0 errors** (`npm run lint`).
+   - [x] Production build: **11 / 11 routes built successfully** (`npm run build`).
+   - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, policies, and citations.
+   - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
+
+
 
 
 
