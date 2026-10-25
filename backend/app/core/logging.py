@@ -6,15 +6,20 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from contextvars import ContextVar
 
+from app.core.credential_crypto import redact_secrets_from_text
+
 request_id_ctx_var: ContextVar[str] = ContextVar("request_id", default=None)
 
 class JSONFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        raw_message = record.getMessage()
+        sanitized_message = redact_secrets_from_text(raw_message)
+
         log_obj = {
             "timestamp": datetime.utcnow().isoformat() + "Z",
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": sanitized_message,
         }
         
         req_id = request_id_ctx_var.get()
@@ -22,9 +27,11 @@ class JSONFormatter(logging.Formatter):
             log_obj["request_id"] = req_id
             
         if record.exc_info:
-            log_obj["exception"] = self.formatException(record.exc_info)
+            formatted_exc = self.formatException(record.exc_info)
+            log_obj["exception"] = redact_secrets_from_text(formatted_exc)
             
         return json.dumps(log_obj)
+
 
 def setup_logging():
     handler = logging.StreamHandler()

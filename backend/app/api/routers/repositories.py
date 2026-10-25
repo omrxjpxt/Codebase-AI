@@ -60,13 +60,25 @@ async def upload_repository(
         
     repo_name = file.filename.replace('.zip', '')
     
-    # Save uploaded file
+    # Save uploaded file with chunked streaming and strict size limits
     os.makedirs(settings.UPLOAD_DIRECTORY, exist_ok=True)
     temp_path = os.path.join(settings.UPLOAD_DIRECTORY, f"{uuid.uuid4()}_{file.filename}")
+    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    total_bytes = 0
     
     try:
         with open(temp_path, 'wb') as f:
-            shutil.copyfileobj(file.file, f)
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File too large. Maximum size is {settings.MAX_UPLOAD_SIZE_MB} MB."
+                    )
+                f.write(chunk)
             
         # Process and store
         try:

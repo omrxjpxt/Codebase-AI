@@ -21,7 +21,10 @@ CREDENTIAL_PATTERNS = [
     re.compile(r'github_pat_[A-Za-z0-9_]{20,}'),
     re.compile(r'enc:v1:[A-Za-z0-9_\-=]{20,}'),
     re.compile(r'(?i)bearer\s+[A-Za-z0-9_\-\.]{20,}'),
+    re.compile(r'(?:postgres|postgresql)(?:\+[a-z0-9_]+)?://[^:\s]+:[^@\s]+@[^\s]+'),
+    re.compile(r'AIza[0-9A-Za-z-_]{35}'),
 ]
+
 
 
 def derive_fernet_key_from_secret(secret_str: str) -> bytes:

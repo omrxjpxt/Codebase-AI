@@ -1,25 +1,32 @@
 import os
 import shutil
 import logging
+import asyncio
 from contextlib import asynccontextmanager
 
-# Initialize .env before importing config
-env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
-env_example_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env.example")
-if not os.path.exists(env_path) and os.path.exists(env_example_path):
-    shutil.copy(env_example_path, env_path)
-    print("Created .env from .env.example")
+# Initialize .env before importing config ONLY in non-production environments
+env_name = os.environ.get("ENVIRONMENT", "development").lower()
+if env_name not in ("production", "prod"):
+    env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+    env_example_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env.example")
+    if not os.path.exists(env_path) and os.path.exists(env_example_path):
+        shutil.copy(env_example_path, env_path)
+        print("Created .env from .env.example")
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.logging import setup_logging, RequestIDMiddleware
-from app.core.config import settings
+from app.core.config import settings, validate_production_configuration
 
 setup_logging()
 logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Validate general production configuration (secrets, keys, cors, db)
+    validate_production_configuration()
+
     # Validate Credential Encryption Keys in production
     from app.core.credential_crypto import validate_production_keys
     validate_production_keys()
@@ -85,5 +92,25 @@ async def health_check():
 
 @app.get("/ready")
 async def readiness_check():
-    # Can be expanded to check DB connection
-    return {"status": "ready"}
+    """
+    Readiness probe for container orchestrators (Kubernetes / Docker).
+    Tests live database connectivity with a bounded 3-second timeout.
+    Returns HTTP 200 when ready to receive traffic, or HTTP 503 when dependencies fail.
+    """
+    from app.db.database import AsyncSessionLocal
+    from sqlalchemy import text
+    try:
+        async with AsyncSessionLocal() as session:
+            await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=3.0)
+        return {"status": "ready", "database": "connected"}
+    except Exception as e:
+        logger.error(f"Readiness check failed: {e}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "not ready",
+                "database": "unreachable",
+                "error": "Database connection failed"
+            }
+        )
+

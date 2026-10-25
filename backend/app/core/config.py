@@ -39,3 +39,67 @@ class Settings(BaseSettings):
     )
 
 settings = Settings()
+
+INSECURE_JWT_SECRETS = {
+    "your_super_secure_random_string",
+    "supersecretkey",
+    "secret",
+    "changeme",
+    "password",
+    "your-secret-key",
+    "default",
+    "123456",
+}
+
+def validate_production_configuration(s: Optional[Settings] = None) -> None:
+    """
+    Validates that production environment variables are properly configured and safe.
+    Enforces that:
+    1. JWT_SECRET is >= 32 chars and not a known placeholder or weak default.
+    2. CREDENTIAL_ENCRYPTION_KEY is present and distinct from JWT_SECRET.
+    3. CORS_ORIGINS does not include wildcard '*' with credentials.
+    4. DATABASE_URL is not using insecure default local credentials.
+    Raises RuntimeError on any production security violation.
+    """
+    cfg = s or settings
+    env = getattr(cfg, "ENVIRONMENT", "").lower()
+    if env not in ("production", "prod"):
+        return
+
+    errors = []
+
+    # 1. JWT_SECRET checks
+    jwt_secret = getattr(cfg, "JWT_SECRET", None) or ""
+    if not jwt_secret.strip():
+        errors.append("JWT_SECRET must be configured in production.")
+    else:
+        if len(jwt_secret.strip()) < 32:
+            errors.append("JWT_SECRET must be at least 32 characters long in production.")
+        if jwt_secret.strip().lower() in INSECURE_JWT_SECRETS:
+            errors.append("JWT_SECRET is using an insecure default or placeholder string.")
+
+
+    # 2. CREDENTIAL_ENCRYPTION_KEY checks
+    cred_key = getattr(cfg, "CREDENTIAL_ENCRYPTION_KEY", None) or ""
+    if not cred_key.strip():
+        errors.append("CREDENTIAL_ENCRYPTION_KEY must be configured in production.")
+    elif cred_key.strip() == jwt_secret.strip():
+        errors.append("CREDENTIAL_ENCRYPTION_KEY cannot be identical to JWT_SECRET.")
+
+    # 3. CORS_ORIGINS checks
+    cors = getattr(cfg, "CORS_ORIGINS", "") or ""
+    origins = [o.strip() for o in cors.split(",") if o.strip()]
+    if "*" in origins:
+        errors.append("CORS_ORIGINS cannot allow wildcard '*' in production when credentials are enabled.")
+
+    # 4. DATABASE_URL checks
+    db_url = getattr(cfg, "DATABASE_URL", "") or ""
+    if not db_url.strip():
+        errors.append("DATABASE_URL must be configured in production.")
+    elif "postgres:postgres@localhost" in db_url:
+        errors.append("DATABASE_URL is using default postgres:postgres localhost credentials in production.")
+
+    if errors:
+        msg = "PRODUCTION CONFIGURATION ERRORS:\n- " + "\n- ".join(errors)
+        raise RuntimeError(msg)
+
