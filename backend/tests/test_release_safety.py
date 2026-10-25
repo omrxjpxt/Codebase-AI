@@ -16,12 +16,18 @@ from app.core.logging import JSONFormatter
 # 1. Production Configuration & Secret Validation Tests
 # ---------------------------------------------------------------------------
 
+from cryptography.fernet import Fernet
+
+def _get_ephemeral_test_key() -> str:
+    """Generates an ephemeral, dynamic Fernet key at test runtime to avoid static secret signatures."""
+    return Fernet.generate_key().decode("ascii")
+
 def test_production_config_validation_success():
     """Validates that a correctly configured production environment passes validation."""
     valid_settings = Settings(
         DATABASE_URL="postgresql+asyncpg://app_prod_user:StrongPassword987!@db-prod.internal:5432/codebase_prod",
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
-        CREDENTIAL_ENCRYPTION_KEY="MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
+        CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
         CORS_ORIGINS="https://codebase.ai,https://app.codebase.ai",
         ENVIRONMENT="production"
     )
@@ -35,7 +41,7 @@ def test_production_config_rejects_weak_jwt_secret():
     short_settings = Settings(
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET="short_secret",
-        CREDENTIAL_ENCRYPTION_KEY="MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
+        CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
         ENVIRONMENT="production"
     )
     with pytest.raises(RuntimeError, match="JWT_SECRET must be at least 32 characters"):
@@ -45,7 +51,7 @@ def test_production_config_rejects_weak_jwt_secret():
     placeholder_settings = Settings(
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET="your_super_secure_random_string",
-        CREDENTIAL_ENCRYPTION_KEY="MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
+        CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
         ENVIRONMENT="production"
     )
     with pytest.raises(RuntimeError, match="insecure default or placeholder"):
@@ -54,7 +60,7 @@ def test_production_config_rejects_weak_jwt_secret():
 
 def test_production_config_rejects_identical_keys():
     """Validates that CREDENTIAL_ENCRYPTION_KEY cannot be identical to JWT_SECRET."""
-    shared_key = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
+    shared_key = _get_ephemeral_test_key()
     bad_settings = Settings(
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET=shared_key,
@@ -82,7 +88,7 @@ def test_production_config_rejects_wildcard_cors():
     bad_settings = Settings(
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
-        CREDENTIAL_ENCRYPTION_KEY="MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
+        CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
         CORS_ORIGINS="https://app.codebase.ai,*",
         ENVIRONMENT="production"
     )
@@ -95,11 +101,12 @@ def test_production_config_rejects_default_db_url():
     bad_settings = Settings(
         DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost/codebase_ai",
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
-        CREDENTIAL_ENCRYPTION_KEY="MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
+        CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
         ENVIRONMENT="production"
     )
     with pytest.raises(RuntimeError, match="DATABASE_URL is using default postgres:postgres"):
         validate_production_configuration(bad_settings)
+
 
 
 # ---------------------------------------------------------------------------
