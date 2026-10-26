@@ -176,10 +176,22 @@ class GeminiService:
     async def embed_contents_batch(
         self, 
         texts: List[str], 
-        model: str = settings.EMBEDDING_MODEL
+        model: str = settings.EMBEDDING_MODEL,
+        user_id: Optional[Any] = None,
+        repository_id: Optional[Any] = None,
     ) -> List[List[float]]:
         if not texts:
             return []
+
+        from app.services.budget_service import BudgetService
+        reservation = await BudgetService.reserve_budget(
+            model=model,
+            operation_type="embedding",
+            estimated_input_text=texts,
+            user_id=user_id,
+            repository_id=repository_id,
+            estimated_output_tokens=0,
+        )
         try:
             # Construct distinct Content objects for each text item
             content_objects = [
@@ -207,16 +219,27 @@ class GeminiService:
                 values = emb.values
                 self._validate_embedding_dimension(values)
                 result.append(values)
+
+            actual_prompt = None
+            usage_meta = getattr(response, "usage_metadata", None)
+            if usage_meta:
+                p_cnt = getattr(usage_meta, "prompt_token_count", None)
+                if isinstance(p_cnt, int):
+                    actual_prompt = p_cnt
+            await reservation.complete(prompt_tokens=actual_prompt)
             return result
         except Exception as e:
+            await reservation.release(reason="failed")
             self._handle_api_error(e)
 
     async def embed_content(
         self, 
         text: str, 
-        model: str = settings.EMBEDDING_MODEL
+        model: str = settings.EMBEDDING_MODEL,
+        user_id: Optional[Any] = None,
+        repository_id: Optional[Any] = None,
     ) -> List[float]:
-        batch_result = await self.embed_contents_batch([text], model=model)
+        batch_result = await self.embed_contents_batch([text], model=model, user_id=user_id, repository_id=repository_id)
         return batch_result[0]
 
     @retry(
@@ -246,20 +269,55 @@ class GeminiService:
         self, 
         contents: Any, 
         model: str = settings.CHAT_MODEL, 
-        config: Optional[Dict[str, Any]] = None
+        config: Optional[Dict[str, Any]] = None,
+        user_id: Optional[Any] = None,
+        repository_id: Optional[Any] = None,
+        operation_type: str = "text_generation",
     ) -> str:
+        from app.services.budget_service import BudgetService
+        reservation = await BudgetService.reserve_budget(
+            model=model,
+            operation_type=operation_type,
+            estimated_input_text=contents,
+            user_id=user_id,
+            repository_id=repository_id,
+            estimated_output_tokens=800,
+        )
         try:
-            response = await self._generate_content_raw(contents=contents, model=model, config=config)
+            actual_prompt = None
+            actual_candidates = None
+            usage_meta = getattr(response, "usage_metadata", None)
+            if usage_meta:
+                p_cnt = getattr(usage_meta, "prompt_token_count", None)
+                if isinstance(p_cnt, int):
+                    actual_prompt = p_cnt
+                c_cnt = getattr(usage_meta, "candidates_token_count", None)
+                if isinstance(c_cnt, int):
+                    actual_candidates = c_cnt
+            await reservation.complete(prompt_tokens=actual_prompt, completion_tokens=actual_candidates)
             return response.text or ""
         except Exception as e:
+            await reservation.release(reason="failed")
             self._handle_api_error(e)
 
     async def generate_content_stream(
         self, 
         contents: Any, 
         model: str = settings.CHAT_MODEL, 
-        config: Optional[Dict[str, Any]] = None
+        config: Optional[Dict[str, Any]] = None,
+        user_id: Optional[Any] = None,
+        repository_id: Optional[Any] = None,
     ) -> AsyncGenerator[str, None]:
+        from app.services.budget_service import BudgetService
+        from app.core.budget_config import estimate_token_count
+        reservation = await BudgetService.reserve_budget(
+            model=model,
+            operation_type="chat_stream",
+            estimated_input_text=contents,
+            user_id=user_id,
+            repository_id=repository_id,
+            estimated_output_tokens=1000,
+        )
         try:
             client = self._get_client()
             logger.info("Gemini API generate_content_stream initializing")
@@ -268,11 +326,18 @@ class GeminiService:
                 contents=contents,
                 config=config
             )
+            total_output_chars = 0
             async for chunk in response:
                 if chunk.text:
+                    total_output_chars += len(chunk.text)
                     yield chunk.text
+
+            completion_tokens = estimate_token_count("x" * total_output_chars)
+            await reservation.complete(completion_tokens=completion_tokens)
         except Exception as e:
+            await reservation.release(reason="failed")
             self._handle_api_error(e)
+
 
 
 gemini_service = GeminiService()

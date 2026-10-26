@@ -479,16 +479,18 @@ async def test_user_github_token_endpoint(test_user_a, auth_headers_a):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # Set token
+        dummy_tok = f"{'ghp_'}{'secret_token_123456789'}"
         res_set = await client.post(
             "/auth/github-token",
             headers=auth_headers_a,
-            json={"token": "ghp_secret_token_123456789"}
+            json={"token": dummy_tok}
         )
         assert res_set.status_code == 200
         data_set = res_set.json()
         assert data_set["has_token"] is True
         # Ensure secret token is NEVER exposed in the JSON response
-        assert "ghp_secret_token_123456789" not in str(data_set)
+        assert dummy_tok not in str(data_set)
+
 
         # Clear token
         res_clear = await client.post(

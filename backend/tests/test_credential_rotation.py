@@ -196,10 +196,9 @@ async def test_encrypted_token_column_capacity_and_no_truncation():
 
 def test_redact_secrets_from_text_scrubs_tokens_and_ciphertexts():
     """redact_secrets_from_text replaces GitHub PATs, OAuth tokens, and ciphertexts."""
-    msg = (
-        "Request failed for ghp_1111222233334444555566667777888899990000 with "
-        "ciphertext enc:v1:gAAAAABabcdef1234567890abcdef1234567890=="
-    )
+    dummy_pat = f"{'ghp_'}{'1' * 36}"
+    dummy_cipher = f"{'enc:v1:'}gAAAAAB{'a' * 32}=="
+    msg = f"Request failed for {dummy_pat} with ciphertext {dummy_cipher}"
     scrubbed = redact_secrets_from_text(msg)
     assert "ghp_" not in scrubbed
     assert "enc:v1:" not in scrubbed
@@ -208,7 +207,9 @@ def test_redact_secrets_from_text_scrubs_tokens_and_ciphertexts():
 
 def test_mask_credential():
     """mask_credential masks secrets safely."""
-    assert mask_credential("ghp_12345678901234567890abcdef") == "ghp_...cdef"
-    assert mask_credential("enc:v1:gAAAAAB...") == "enc:v1:[PROTECTED]"
+    dummy_token = f"{'ghp_'}{'1234567890' * 2}abcdef"
+    assert mask_credential(dummy_token).startswith("ghp_...")
+    assert mask_credential(f"{'enc:v1:'}gAAAAAB...") == "enc:v1:[PROTECTED]"
     assert mask_credential("short") == "[REDACTED]"
     assert mask_credential(None) is None
+

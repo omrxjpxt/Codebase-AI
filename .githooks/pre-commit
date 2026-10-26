@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# CodeBase AI — Pre-Commit Secret Scanning Hook
+# Blocks commits if staged files contain sensitive credentials, keys, or .env files.
+# Never prints detected secrets in output.
+# ==============================================================================
+
+set -e
+
+echo "🔒 [pre-commit] Scanning staged changes for exposed secrets and credentials..."
+
+PROJECT_ROOT="$(git rev-parse --show-toplevel)"
+cd "$PROJECT_ROOT"
+
+SCANNER_FOUND=0
+
+# Layer 1: Gitleaks if installed
+if command -v gitleaks >/dev/null 2>&1; then
+    SCANNER_FOUND=1
+    if ! gitleaks protect --staged --verbose --no-banner; then
+        echo ""
+        echo "❌ [pre-commit] COMMIT BLOCKED: Gitleaks detected potential secret(s) in staged changes."
+        echo "   Please remove the secret from staged files or use runtime-generated test keys."
+        echo "   Do NOT bypass with --no-verify unless verified by a security lead."
+        exit 1
+    fi
+fi
+
+# Layer 2: Python standalone secret & forbidden-file scanner
+if command -v python3 >/dev/null 2>&1; then
+    SCANNER_FOUND=1
+    if ! python3 "$PROJECT_ROOT/scripts/secret_scan.py" --staged; then
+        echo ""
+        echo "❌ [pre-commit] COMMIT BLOCKED: Secret scanner detected forbidden credential or file."
+        exit 1
+    fi
+elif [ -f "$PROJECT_ROOT/backend/venv/bin/python" ]; then
+    SCANNER_FOUND=1
+    if ! "$PROJECT_ROOT/backend/venv/bin/python" "$PROJECT_ROOT/scripts/secret_scan.py" --staged; then
+        echo ""
+        echo "❌ [pre-commit] COMMIT BLOCKED: Secret scanner detected forbidden credential or file."
+        exit 1
+    fi
+fi
+
+# Fail-closed check: Ensure scanning was not silently skipped
+if [ "$SCANNER_FOUND" -eq 0 ]; then
+    echo "❌ [pre-commit] FATAL: Neither Gitleaks nor Python3 is installed. Secret scanning cannot run."
+    echo "   Failing closed to prevent accidental secret leakage. Please install gitleaks or python3."
+    exit 1
+fi
+
+echo "✅ [pre-commit] Secret scan passed. Staged changes are clean."
+exit 0

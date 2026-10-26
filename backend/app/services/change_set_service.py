@@ -1200,9 +1200,11 @@ def generate_fallback_static_explanation(
     for d in merged_dependents[:8]:
         causes = [f"`{c['changed_file'].split('/')[-1]}`" for c in d.get("caused_by", [])]
         cause_str = ", ".join(causes) or "modified modules"
+        rel = d.get("relationship", "direct")
+        depth = d.get("min_depth", 1)
         component_impacts.append({
             "component": d["path"],
-            "risk": f"{d['relationship'].capitalize()} dependent (depth {d['min_depth']}) consuming {cause_str}."
+            "risk": f"{rel.capitalize()} dependent (depth {depth}) consuming {cause_str}."
         })
 
     for cf in changed_files:
@@ -1255,14 +1257,14 @@ async def generate_change_set_explanation(
     Generates an executive, evidence-backed change set explanation via Gemini-3.8-Flash.
     Validates returned explanation against static evidence and falls back safely on misalignment.
     """
-    if not settings.GEMINI_API_KEY:
+    if not settings.GEMINI_API_KEY or getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
         return generate_fallback_static_explanation(
             change_set_id=change_set_id,
             changed_files=changed_files,
             merged_dependents=merged_dependents,
             risk_info=risk_info,
             suggested_tests=suggested_tests,
-            validation_status="fallback_gemini_unavailable"
+            validation_status="fallback_kill_switch_active" if getattr(settings, "AI_SPENDING_KILL_SWITCH", False) else "fallback_gemini_unavailable"
         )
 
     # Machine-readable evidence passed into prompt

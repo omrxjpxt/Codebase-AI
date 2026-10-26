@@ -41,5 +41,9 @@ __pycache__/
 .env
 .env.local
 .env.*.local
-backend/.env
+# Database dumps & backup files
+*.dump
+*.sql
+*.bak
+scratch/
 

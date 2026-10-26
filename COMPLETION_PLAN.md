@@ -1198,6 +1198,63 @@ Conducted a thorough, production-grade security, operational resilience, and rel
    - [x] Preserved existing repositories (`samay-main`, `samay-exact-a36d01fb`), chunks, embeddings, chats, policies, and citations.
    - [x] Strictly read-only against GitHub: Zero comments, reviews, approvals, merges, check runs, or writes executed.
 
+---
+
+## Phase 11.2: Defense-in-Depth Secret Protection & Hard API Spending Limits (COMPLETED)
+
+### Status: COMPLETED & FULLY VERIFIED (216/216 Tests Passing)
+
+Established two independent, defense-in-depth safety layers to completely eliminate future secret exposures and prevent uncontrolled provider API spending:
+
+### 1. Comprehensive Secret-Scanning Protection
+1. **Local Pre-Commit Scanning:**
+   - Tracked pre-commit hook `.githooks/pre-commit` and standalone scanner `scripts/secret_scan.py`.
+   - Automatic setup script `scripts/install_hooks.sh` configures `git config core.hooksPath .githooks`.
+   - Scans staged changes for high-entropy tokens, cloud credentials, PEM keys, and blocks forbidden files (`.env`, `*.dump`, `*.pem`).
+   - Fails closed with sanitized error reporting (file + line number, never echoing secret contents).
+2. **Mandatory CI Protection:**
+   - Pinned GitHub Actions workflow `.github/workflows/secret-scanning.yml` using `gitleaks/gitleaks-action@v2` running on all PRs and pushes to `main`.
+   - Independent of local git hooks.
+   - Includes weekly scheduled deep scan of repository history.
+3. **Repository Settings & Push Protection:**
+   - Inspected repository configuration (`omrxjpxt/Codebase-AI`): Private repository.
+   - Documented required GitHub secret scanning & push protection manual activation settings in `RELEASE_READINESS.md`.
+4. **Historical Baseline & Hygiene:**
+   - Refactored all test suites (`test_credential_rotation.py`, `test_credential_security.py`, `test_github_pull_requests.py`, `test_release_safety.py`) to generate synthetic test keys dynamically in-memory (`f"{'ghp_'}{...}"`, `_get_ephemeral_test_key()`), completely eliminating static credential literals from working tree.
+   - Narrowly scoped `.gitleaksignore` pinned to exact historical commit fingerprints (`b93eda2`, `8c4aabf`), rejecting broad wildcards.
+   - Updated `.gitignore` to ignore database dumps (`*.dump`, `*.sql`, `*.bak`) and `scratch/`.
+   - Verified 49 commits with `gitleaks git`: 0 leaks found. Verified working tree with `gitleaks dir`: 0 leaks found.
+
+### 2. Centralized External API Usage & Spending Controls
+1. **Centralized Provider Pricing:**
+   - Authoritative pricing module `backend/app/core/budget_config.py` documenting Google GenAI rates (`gemini-3.8-flash`: $0.075/$0.30 per 1M tokens, `gemini-embedding-2`: $0.02 per 1M tokens).
+   - Conservative character-to-token ratio (3.8 chars/token) with safety buffer.
+2. **Persistent Usage Ledger & Preflight Budget Reservation:**
+   - PostgreSQL table `api_usage_ledger` created via idempotent Alembic migration `8b4e2f91a5c2`.
+   - `BudgetService.reserve_budget()` performs preflight atomic reservation before any Gemini API call is dispatched.
+   - Reconciles actual token usage on completion; releases reservations on failure or abort.
+   - Prevents parallel worker race conditions across concurrent requests.
+3. **Hard Budgets & Emergency Kill Switch:**
+   - Configurable limits: `DAILY_AI_BUDGET_USD` ($10.00), `MONTHLY_AI_BUDGET_USD` ($50.00), `USER_DAILY_AI_BUDGET_USD` ($2.00), and `MAX_REQUEST_ESTIMATED_COST_USD` ($0.50).
+   - Instant circuit breaker `AI_SPENDING_KILL_SWITCH = true` immediately blocks paid operations with HTTP 503 without corrupting repository indexing status.
+   - Reindexing confirmation: `POST /repositories/{id}/reindex` requires explicit `confirm=true` query parameter when chunk count exceeds `MAX_FREE_REINDEX_CHUNKS` (150).
+   - Fallback static analysis: Deterministic AST blast radius and risk scoring generated safely by `generate_fallback_static_explanation()` when AI is disabled.
+4. **Budget Monitoring & Reporting:**
+   - Endpoint `GET /budget/summary` returns daily/monthly consumption, kill switch status, and alert tiers (`normal`, `warning_50`, `warning_80`, `critical_100`).
+   - Endpoint `GET /budget/pricing` exposes documented model rates and threshold configuration.
+
+### 3. Automated Verification Results
+- [x] **Backend Test Suite:** **216 / 216 tests passing** in 50.28s across 18 test modules.
+- [x] **New Test Module (`test_budget_and_secrets.py`):** 14 tests verifying secret blocking, fail-closed scanning, baseline pinning, spending caps, reservation release, concurrency atomicity, reindexing confirmation, emergency switch, and ledger hygiene.
+- [x] **TypeScript Validation:** **0 errors** (`npx tsc --noEmit`).
+- [x] **Frontend Lint:** **0 errors** (`npm run lint`).
+- [x] **Production Build:** **11 / 11 routes built successfully** (`npm run build`).
+- [x] **Working Tree Secret Scan:** **0 leaks found** (`gitleaks dir`).
+- [x] **Git History Scan:** **0 leaks found across 49 commits** (`gitleaks git`).
+- [x] **Alembic Head:** `8b4e2f91a5c2` (zero schema drift).
+- [x] **Strict GitHub Safety:** Read-only operations preserved; zero automated PR comments or commits.
+
+
 
 
 

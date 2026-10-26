@@ -1,9 +1,9 @@
 # CodeBase AI — Release Readiness, Security & Operational Safety Audit
 
-**Date of Audit:** October 25, 2026  
-**Audit Scope:** Phase 11 — Production Readiness, Security & Release Safety  
-**Alembic Migration Head:** `7a3d9e84b2c1`  
-**Test Suite Status:** 202/202 backend tests passing (17 test files)  
+**Date of Audit:** October 26, 2026  
+**Audit Scope:** Phase 11 & Phase 11.2 — Defense-in-Depth Secret Protection & Hard API Spending Limits  
+**Alembic Migration Head:** `8b4e2f91a5c2`  
+**Test Suite Status:** 216/216 backend tests passing (18 test files)  
 **Frontend Status:** Next.js 15.3.3 production build clean (11/11 routes), TypeScript 0 errors, ESLint 0 errors  
 
 ---
@@ -18,12 +18,14 @@ Every operational component is evaluated according to the four formal audit stat
 
 | Component / Operational Area | Audit Status | Evidence & Notes |
 | :--- | :---: | :--- |
-| **Backend Environment Startup Validation** | `VERIFIED` | `validate_production_configuration` enforces 32+ char `JWT_SECRET`, non-default placeholders, independent `CREDENTIAL_ENCRYPTION_KEY`, no wildcard CORS, and non-default `DATABASE_URL`. Tested in `test_release_safety.py`. |
+| **Defense-in-Depth Secret Scanning** | `VERIFIED` | Pinned Gitleaks v8.30.1 (`.gitleaks.toml`), executable pre-commit hook (`.githooks/pre-commit`), install script (`scripts/install_hooks.sh`), and GitHub Actions CI workflow (`.github/workflows/secret-scanning.yml`). Historic dummy keys pinned in `.gitleaksignore` without broad wildcards. Tested in `test_budget_and_secrets.py`. |
+| **Hard API Spending Limits & Kill Switch** | `VERIFIED` | Centralized pricing (`budget_config.py`), persistent ledger (`ApiUsageLedger`), preflight atomic reservations, daily ($10)/monthly ($50) hard caps, user daily ($2) limits, and emergency kill switch (`AI_SPENDING_KILL_SWITCH`). Reindexing confirmation (`?confirm=true`). Fallback static analysis. Tested in `test_budget_and_secrets.py`. |
+| **Backend Environment Startup Validation** | `VERIFIED` | `validate_production_configuration` enforces 32+ char `JWT_SECRET`, non-default placeholders, independent `CREDENTIAL_ENCRYPTION_KEY`, no wildcard CORS, non-default `DATABASE_URL`, and explicit budget limits. Tested in `test_release_safety.py`. |
 | **Credential Encryption & Key Rotation** | `VERIFIED` | Fernet with PBKDF2 derivation (100k rounds). Dual-key candidate decryption via `OLD_CREDENTIAL_ENCRYPTION_KEY`. Tested in `test_credential_rotation.py` and `test_credential_security.py`. |
 | **Log Sanitization & Secret Scrubbing** | `VERIFIED` | `JSONFormatter` in `logging.py` scrubs `ghp_`, `gho_`, `github_pat_`, `enc:v1:`, `Bearer`, DB URLs, and Gemini API keys via `redact_secrets_from_text`. Tested in `test_release_safety.py`. |
 | **Multi-Tenant Authorization & IDOR** | `VERIFIED` | Strict ownership checks (`Repository.user_id == current_user.id`) on all files, chunks, chats, policies, change sets, comparisons, and search. Cross-user access rejected with 404/403. Tested in `test_cross_user_isolation_verification`. |
 | **Client Input & Fact Fabrication Protection** | `VERIFIED` | Change set analysis, risk scores, policy outcomes, and provenance status are re-evaluated authoritatively server-side. Fabricated client payloads cannot alter outcomes. Tested in `test_policy_engine.py`. |
-| **Database Migrations (Alembic Head)** | `VERIFIED` | All 8 migrations applied (`7a3d9e84b2c1`). `alembic check` reports zero unmigrated schema drift. All relationships enforce cascade deletion. |
+| **Database Migrations (Alembic Head)** | `VERIFIED` | All 9 migrations applied (`8b4e2f91a5c2` head). `alembic check` reports zero unmigrated schema drift. All relationships enforce cascade deletion. |
 | **Container & Deployment Configuration** | `VERIFIED` | Multi-stage `backend/Dockerfile` with non-privileged `appuser` (UID 10001). `docker-compose.yml` updated with container healthchecks for `db` (`pg_isready`) and `backend` (`/ready`). |
 | **Health & Readiness Probes** | `VERIFIED` | `GET /health` returns 200 OK. `GET /ready` performs active `SELECT 1` query with 3-second timeout, returning 503 if database is disconnected. Tested in `test_release_safety.py`. |
 | **Archive Security & Resource Limits** | `VERIFIED` | Zip-Slip path traversal prevention, symlink rejection, 200MB file limit, 500MB total extraction limit, 500KB diff payload limit, 50-file blast radius limit, chunked upload streaming with 413 rejection. Tested in `test_archive_security.py` and `test_release_safety.py`. |
@@ -56,6 +58,13 @@ The following environment variables must be configured in production runtime env
 | `GITHUB_REDIRECT_URI` | Optional | OAuth callback URL matching GitHub Developer Settings. | `https://api.codebase.ai/auth/github/callback` |
 | `GITHUB_TOKEN` | Optional | Fallback server token for public repository metadata (never used for private repos). | `ghp_...` |
 | `GEMINI_API_KEY` | Yes | Google Gemini API key for embeddings and Q&A inference. | Server-side secret |
+| `AI_SPENDING_KILL_SWITCH` | Optional | Emergency circuit breaker to instantly pause all paid AI calls. Defaults to `false`. | `false` |
+| `DAILY_AI_BUDGET_USD` | Yes (Prod) | Hard project-wide daily spending budget cap in USD. Required in production. Defaults to `10.00`. | `10.00` |
+| `MONTHLY_AI_BUDGET_USD` | Yes (Prod) | Hard project-wide monthly spending budget cap in USD. Required in production. Defaults to `50.00`. | `50.00` |
+| `USER_DAILY_AI_BUDGET_USD` | Yes (Prod) | Hard per-user daily spending quota in USD. Defaults to `2.00`. | `2.00` |
+| `MAX_REQUEST_ESTIMATED_COST_USD` | Yes (Prod) | Maximum allowed estimated cost for a single API request in USD. Defaults to `0.50`. | `0.50` |
+| `MAX_FREE_REINDEX_CHUNKS` | Optional | Chunk threshold above which full reindexing requires explicit confirmation (`?confirm=true`). Defaults to `150`. | `150` |
+| `MAX_INDEXING_CHUNKS_PER_RUN` | Optional | Hard ceiling on total chunks per single indexing job. Defaults to `5000`. | `5000` |
 | `MAX_UPLOAD_SIZE_MB` | Yes | Maximum archive upload size in megabytes. Defaults to `200`. | `200` |
 | `DELETE_UPLOADED_ZIP_AFTER_INDEXING` | Yes | Automatically deletes temporary upload archives after extraction. | `true` |
 | `NEXT_PUBLIC_API_URL` | Yes (Frontend) | Public URL of backend API for frontend client requests. | `https://api.codebase.ai` |

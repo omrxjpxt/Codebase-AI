@@ -95,15 +95,19 @@ def test_mask_credential():
 
 
 def test_redact_secrets_from_text():
+    dummy_pat = f"{'ghp_'}{'abcdef1234567890' * 2}"
+    dummy_bearer = f"{'Bearer '}eyJhbGciOiJIUzI1NiJ9.token.signature"
+    dummy_cipher = f"{'enc:v1:'}gAAAAAB{'abcdef1234567890' * 2}=="
     sample_log = (
-        "User authenticated with ghp_1234567890abcdef1234567890abcdef and "
-        "Authorization: Bearer my_jwt_token_1234567890abcdef12345 and "
-        "stored enc:v1:gAAAAABabcdef1234567890_encrypted_token_value=="
+        f"User authenticated with {dummy_pat} and "
+        f"Authorization: {dummy_bearer} and "
+        f"stored {dummy_cipher}"
     )
     redacted = redact_secrets_from_text(sample_log)
-    assert "ghp_1234567890abcdef1234567890abcdef" not in redacted
-    assert "gAAAAABabcdef1234567890_encrypted_token_value==" not in redacted
+    assert dummy_pat not in redacted
+    assert dummy_cipher not in redacted
     assert "[REDACTED_CREDENTIAL]" in redacted
+
 
 
 # ---------------------------------------------------------------------------

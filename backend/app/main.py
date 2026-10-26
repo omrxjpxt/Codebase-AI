@@ -72,7 +72,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-from app.api.routers import auth, repositories, chat, chat_sessions, search
+from app.api.routers import auth, repositories, chat, chat_sessions, search, budget
 
 # Include routers
 app.add_middleware(RequestIDMiddleware)
@@ -81,6 +81,7 @@ app.include_router(repositories.router)
 app.include_router(chat.router)
 app.include_router(chat_sessions.router)
 app.include_router(search.router)
+app.include_router(budget.router)
 
 @app.get("/")
 async def root():

@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     ENVIRONMENT: str = "development"
 
+    # Centralized AI Spending & Budget Controls
+    AI_SPENDING_KILL_SWITCH: bool = False
+    DAILY_AI_BUDGET_USD: float = 10.00
+    MONTHLY_AI_BUDGET_USD: float = 50.00
+    USER_DAILY_AI_BUDGET_USD: float = 2.00
+    MAX_REQUEST_ESTIMATED_COST_USD: float = 0.50
+    MAX_FREE_REINDEX_CHUNKS: int = 150
+    MAX_INDEXING_CHUNKS_PER_RUN: int = 500
+
     model_config = SettingsConfigDict(
         env_file=(os.path.join(BASE_DIR, ".env"), ".env"),
         env_file_encoding="utf-8",
@@ -39,6 +48,7 @@ class Settings(BaseSettings):
     )
 
 settings = Settings()
+
 
 INSECURE_JWT_SECRETS = {
     "your_super_secure_random_string",
@@ -99,7 +109,16 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
     elif "postgres:postgres@localhost" in db_url:
         errors.append("DATABASE_URL is using default postgres:postgres localhost credentials in production.")
 
+    # 5. AI Budget limits check
+    daily_budget = getattr(cfg, "DAILY_AI_BUDGET_USD", 0.0)
+    monthly_budget = getattr(cfg, "MONTHLY_AI_BUDGET_USD", 0.0)
+    if daily_budget <= 0.0 or monthly_budget <= 0.0:
+        errors.append("DAILY_AI_BUDGET_USD and MONTHLY_AI_BUDGET_USD must be positive amounts in production.")
+    elif daily_budget > monthly_budget:
+        errors.append("DAILY_AI_BUDGET_USD cannot exceed MONTHLY_AI_BUDGET_USD.")
+
     if errors:
         msg = "PRODUCTION CONFIGURATION ERRORS:\n- " + "\n- ".join(errors)
         raise RuntimeError(msg)
+
 

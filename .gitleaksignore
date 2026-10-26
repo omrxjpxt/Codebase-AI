@@ -1,0 +1,14 @@
+# Gitleaks Baseline Ignore File
+# Contains exact fingerprints of narrowly reviewed, nonfunctional historical dummy test fixtures.
+# Do NOT add broad file paths or active credentials to this file.
+
+# Reviewed dummy test encryption key fixture in commit b93eda2 (6 occurrences in test assertions)
+b93eda2ba40ed4d0f8506820d950ac73d4fdf647:backend/tests/test_release_safety.py:generic-api-key:24
+b93eda2ba40ed4d0f8506820d950ac73d4fdf647:backend/tests/test_release_safety.py:generic-api-key:38
+b93eda2ba40ed4d0f8506820d950ac73d4fdf647:backend/tests/test_release_safety.py:generic-api-key:48
+b93eda2ba40ed4d0f8506820d950ac73d4fdf647:backend/tests/test_release_safety.py:generic-api-key:57
+b93eda2ba40ed4d0f8506820d950ac73d4fdf647:backend/tests/test_release_safety.py:generic-api-key:85
+b93eda2ba40ed4d0f8506820d950ac73d4fdf647:backend/tests/test_release_safety.py:generic-api-key:98
+
+# Reviewed dummy redact test pattern fixture in commit 8c4aabf
+8c4aabf4818a609bf8852812a2fb6ac2b5b12aad:backend/tests/test_credential_rotation.py:github-pat:200

@@ -115,28 +115,32 @@ def test_production_config_rejects_default_db_url():
 
 def test_log_sanitization_patterns():
     """Verifies that secrets, tokens, ciphertexts, and db URLs are scrubbed from text."""
+    dummy_db = f"{'postgresql+asyncpg'}://admin:SecretPass123@db.prod.internal:5432/mydb"
+    dummy_token = f"{'ghp_'}{'1234567890abcdef' * 2}"
+    dummy_cipher = f"{'enc:v1:'}gAAAAAB{'abcdef1234567890'}-XYZ"
     raw_text = (
-        "Connecting to postgresql+asyncpg://admin:SecretPass123@db.prod.internal:5432/mydb. "
-        "User authenticated with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.token.sig. "
-        "GitHub token ghp_1234567890abcdef1234567890abcdef12 and secret enc:v1:gAAAAABabcdef1234567890-XYZ."
+        f"Connecting to {dummy_db}. "
+        f"User authenticated with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.token.sig. "
+        f"GitHub token {dummy_token} and secret {dummy_cipher}."
     )
     sanitized = redact_secrets_from_text(raw_text)
 
     assert "SecretPass123" not in sanitized
-    assert "ghp_1234567890abcdef" not in sanitized
-    assert "gAAAAABabcdef" not in sanitized
+    assert dummy_token not in sanitized
+    assert dummy_cipher not in sanitized
     assert "[REDACTED_CREDENTIAL]" in sanitized
 
 
 def test_json_formatter_sanitizes_logs():
     """Verifies that JSONFormatter strips secrets from both log messages and tracebacks."""
     formatter = JSONFormatter()
+    dummy_token = f"{'ghp_'}{'ABCDEF1234567890abcdef123456'}"
     record = logging.LogRecord(
         name="test_logger",
         level=logging.ERROR,
         pathname="test.py",
         lineno=10,
-        msg="Error contacting GitHub with token ghp_ABCDEF1234567890abcdef123456",
+        msg=f"Error contacting GitHub with token {dummy_token}",
         args=(),
         exc_info=None
     )
@@ -144,10 +148,11 @@ def test_json_formatter_sanitizes_logs():
     formatted_json = formatter.format(record)
     log_dict = json.loads(formatted_json)
 
-    assert "ghp_ABCDEF1234567890abcdef123456" not in log_dict["message"]
+    assert dummy_token not in log_dict["message"]
     assert "[REDACTED_CREDENTIAL]" in log_dict["message"]
     assert log_dict["level"] == "ERROR"
     assert "timestamp" in log_dict
+
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,22 @@
+# Gitleaks Configuration for CodeBase AI
+title = "CodeBase AI Secret Scanner Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist build artifacts, package dependencies, temporary test caches, and ignored environment files"
+paths = [
+    '''^\.next/''',
+    '''^node_modules/''',
+    '''^backend/venv/''',
+    '''^backend/\.env$''',
+    '''^\.env\.local$''',
+    '''^\.env$''',
+    '''^backend/uploads/''',
+    '''^\.system_generated/''',
+    '''__pycache__''',
+    '''\.pytest_cache''',
+    '''\.dump$''',
+    '''\.pyc$''',
+]

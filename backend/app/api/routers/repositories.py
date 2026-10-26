@@ -269,15 +269,40 @@ async def delete_repository(
 @router.post("/{id}/reindex", response_model=RepositoryResponse)
 async def reindex_repository(
     id: uuid.UUID,
+    confirm: bool = False,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     repo = await get_repository_model_or_404(id, current_user.id, db)
     
+    if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI operations are temporarily disabled by the emergency spending kill switch."
+        )
+
     if repo.status == "indexing":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Repository is currently being indexed. Please wait until indexing completes."
+        )
+
+    # Check total chunks for workload limits & confirmation requirement
+    total_chunks_stmt = select(func.count()).select_from(Chunk).where(Chunk.repository_id == id)
+    total_chunks = (await db.execute(total_chunks_stmt)).scalar() or 0
+
+    max_indexing_chunks = getattr(settings, "MAX_INDEXING_CHUNKS_PER_RUN", 5000)
+    if total_chunks > max_indexing_chunks:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Repository chunk count ({total_chunks}) exceeds the hard indexing limit of {max_indexing_chunks} chunks."
+        )
+
+    max_free_chunks = getattr(settings, "MAX_FREE_REINDEX_CHUNKS", 150)
+    if total_chunks > max_free_chunks and not confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Repository reindexing of {total_chunks} chunks exceeds safe limit ({max_free_chunks}). Explicit confirmation required via confirm=true."
         )
         
     # Preserve valid active-model embeddings! Only reset chunks with stale or incompatible models
