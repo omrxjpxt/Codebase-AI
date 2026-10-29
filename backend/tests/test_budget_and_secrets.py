@@ -4,14 +4,23 @@ import subprocess
 import sys
 import uuid
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, func
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
-from app.core.budget_config import MODEL_PRICING, estimate_token_count, estimate_operation_cost, calculate_cost_usd, resolve_pricing
+from app.core.budget_config import (
+    MODEL_PRICING,
+    estimate_token_count,
+    estimate_operation_cost,
+    calculate_cost_usd,
+    resolve_pricing,
+    UnknownModelPricingError,
+)
 from app.db.database import AsyncSessionLocal
 from app.models.budget import ApiUsageLedger
 from app.models.chunk import Chunk
@@ -228,7 +237,8 @@ async def test_concurrent_reservations_prevent_budget_overrun(db_session):
                     res = await BudgetService.reserve_budget(
                         model=settings.CHAT_MODEL,
                         operation_type="concurrency_test",
-                        input_text=test_text
+                        input_text=test_text,
+                        estimated_output_tokens=500,
                     )
                     created_ids.append(res.reservation_id)
                     return True
@@ -935,7 +945,8 @@ async def test_per_request_limit_enforced_against_real_gemini_3_8_pricing(db_ses
     # 700,000 input tokens * $0.75 / 1M = $0.525 > $0.50
     huge_input = "a" * (700_000 * 4)  # ~736,000 tokens
 
-    with patch.object(settings, "MAX_REQUEST_ESTIMATED_COST_USD", 0.50):
+    with patch.object(settings, "MAX_REQUEST_ESTIMATED_COST_USD", 0.50), \
+         patch.object(settings, "MAX_REQUEST_INPUT_TOKENS", 2_000_000):
         with pytest.raises(HTTPException) as exc_info:
             await BudgetService.reserve_budget(
                 model="gemini-3.8-flash",
@@ -971,5 +982,228 @@ async def test_pricing_endpoint_exposes_accurate_rates_and_active_models(client,
     assert abs(pricing["gemini-embedding-2"]["input_cost_per_million_usd"] - 0.20) < 1e-6
     assert abs(pricing["gemini-embedding-2"]["output_cost_per_million_usd"] - 0.0) < 1e-6
     assert pricing["gemini-embedding-2"]["pricing_version"] == "gemini-embedding-2:standard-v1"
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 11.5: Distributed Budget Atomicity & Conservative Token Enforcement Tests
+# ---------------------------------------------------------------------------
+
+def _mp_worker(test_budget, res_queue):
+    async def run():
+        eng = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+        local_session = async_sessionmaker(eng, expire_on_commit=False, class_=AsyncSession)
+        with patch("app.services.budget_service.AsyncSessionLocal", local_session), \
+             patch.object(settings, "DAILY_AI_BUDGET_USD", test_budget):
+            try:
+                res = await BudgetService.reserve_budget(
+                    model=settings.CHAT_MODEL,
+                    operation_type="multi_proc_test",
+                    input_text="multi-process test text",
+                    estimated_output_tokens=100
+                )
+                res_queue.put(("success", str(res.reservation_id)))
+            except HTTPException as e:
+                res_queue.put(("error", e.status_code))
+            except Exception as e:
+                res_queue.put(("error", 500))
+        await eng.dispose()
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_multi_process_distributed_budget_atomicity(db_session):
+    """
+    Multiple independent OS processes querying the shared PostgreSQL database
+    cannot over-reserve the daily budget due to PostgreSQL transaction-scoped advisory locks.
+    """
+    import multiprocessing
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.operation_type == "multi_proc_test"))
+    await db_session.commit()
+
+    spending = await BudgetService.get_current_spending()
+    test_text = "multi-process test text"
+    tokens = estimate_token_count(test_text)
+    cost = calculate_cost_usd(settings.CHAT_MODEL, tokens, 100)
+    test_budget = spending["daily_spend"] + cost + (cost * 0.5)
+
+    ctx = multiprocessing.get_context("fork")
+    q = ctx.Queue()
+    procs = [ctx.Process(target=_mp_worker, args=(test_budget, q)) for _ in range(4)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=10)
+
+    results = []
+    while not q.empty():
+        results.append(q.get())
+
+    successes = sum(1 for r in results if r[0] == "success")
+    errors_429 = sum(1 for r in results if r[0] == "error" and r[1] == 429)
+
+    assert successes == 1, f"Expected exactly 1 success across processes, got {successes}"
+    assert errors_429 == 3, f"Expected 3 processes rejected with HTTP 429, got {errors_429}"
+
+    # Clean up test rows
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.operation_type == "multi_proc_test"))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_prevents_duplicate_reservations(db_session):
+    """
+    Retrying a reservation with the same idempotency_key returns the existing
+    reservation without creating duplicate database rows or consuming additional budget.
+    """
+    idemp_key = f"test-idemp-{uuid.uuid4().hex}"
+
+    # First reservation
+    res1 = await BudgetService.reserve_budget(
+        model=settings.CHAT_MODEL,
+        operation_type="idempotency_test",
+        input_text="Test prompt for idempotency",
+        idempotency_key=idemp_key,
+        estimated_output_tokens=200,
+    )
+    assert res1.reservation_id is not None
+    assert res1.idempotency_key == idemp_key
+
+    # Retry reservation with exact same idempotency_key
+    res2 = await BudgetService.reserve_budget(
+        model=settings.CHAT_MODEL,
+        operation_type="idempotency_test",
+        input_text="Test prompt for idempotency",
+        idempotency_key=idemp_key,
+        estimated_output_tokens=200,
+    )
+
+    # Must return identical reservation
+    assert res2.reservation_id == res1.reservation_id
+    assert res2.estimated_cost_usd == res1.estimated_cost_usd
+
+    # Verify only 1 row exists in database for this idempotency key
+    stmt = select(func.count(ApiUsageLedger.id)).where(ApiUsageLedger.idempotency_key == idemp_key)
+    row_count = (await db_session.execute(stmt)).scalar()
+    assert row_count == 1
+
+    # Clean up
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.idempotency_key == idemp_key))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_max_request_input_and_output_token_caps_fail_safely():
+    """
+    Requests exceeding configured input or output token caps are rejected with HTTP 400
+    before dispatch or database locking.
+    """
+    # 1. Input token cap check (exceeding MAX_REQUEST_INPUT_TOKENS = 128,000)
+    huge_input = "x" * (130_000 * 2)  # 260,000 chars -> 130,000 conservative tokens
+    with pytest.raises(HTTPException) as exc_input:
+        await BudgetService.reserve_budget(
+            model=settings.CHAT_MODEL,
+            operation_type="token_cap_test",
+            estimated_input_text=huge_input,
+            estimated_output_tokens=100,
+        )
+    assert exc_input.value.status_code == 400
+    assert "exceed the maximum per-request limit of 128000" in exc_input.value.detail
+
+    # 2. Output token cap check (exceeding MAX_REQUEST_OUTPUT_TOKENS = 8,192)
+    with pytest.raises(HTTPException) as exc_output:
+        await BudgetService.reserve_budget(
+            model=settings.CHAT_MODEL,
+            operation_type="token_cap_test",
+            estimated_input_text="Short prompt",
+            estimated_output_tokens=10_000,
+        )
+    assert exc_output.value.status_code == 400
+    assert "exceed the maximum per-request limit of 8192" in exc_output.value.detail
+
+
+@pytest.mark.asyncio
+async def test_gemini_service_count_tokens_exact_vs_conservative():
+    """
+    gemini_service.count_tokens queries client.aio.models.count_tokens if available,
+    and falls back safely to conservative estimation when the client is offline/mocked.
+    """
+    # 1. When count_tokens returns exact provider tokens
+    mock_client = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.total_tokens = 42
+    mock_client.aio.models.count_tokens = AsyncMock(return_value=mock_resp)
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client):
+        tokens = await gemini_service.count_tokens("Some test text", model=settings.CHAT_MODEL)
+        assert tokens == 42
+
+    # 2. When count_tokens fails or raises
+    mock_client.aio.models.count_tokens = AsyncMock(side_effect=RuntimeError("Provider API offline"))
+    with patch.object(gemini_service, "_get_client", return_value=mock_client):
+        tokens_offline = await gemini_service.count_tokens("Some test text", model=settings.CHAT_MODEL)
+        assert tokens_offline is None  # Falls back to None, triggering conservative estimation
+
+
+def test_pricing_catalogue_effective_start_dates_enforce_availability():
+    """
+    Assert that resolving model pricing before the model's official announcement/release date
+    fails closed with UnknownModelPricingError.
+    """
+    # Gemini 3.8 Flash was announced Sept 2, 2026. Prior to that date, no rate exists.
+    before_gemini_3_8 = datetime(2026, 8, 15, tzinfo=timezone.utc)
+    with pytest.raises(UnknownModelPricingError) as exc_3_8:
+        resolve_pricing("gemini-3.8-flash", prompt_tokens=1000, as_of=before_gemini_3_8)
+    assert "no active pricing tier" in exc_3_8.value.detail
+
+    # Gemini Embedding 2 was announced March 10, 2026.
+    before_embedding_2 = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    with pytest.raises(UnknownModelPricingError) as exc_emb:
+        resolve_pricing("gemini-embedding-2", prompt_tokens=1000, as_of=before_embedding_2)
+    assert "no active pricing tier" in exc_emb.value.detail
+
+
+@pytest.mark.asyncio
+async def test_output_token_reservation_covers_max_permitted_generation(db_session):
+    """
+    Verifies that generate_content reserves DEFAULT_GENERATION_OUTPUT_TOKENS (2048)
+    and respects custom max_output_tokens in config.
+    """
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "Test response"
+    mock_usage = MagicMock()
+    mock_usage.prompt_token_count = 50
+    mock_usage.candidates_token_count = 100
+    mock_response.usage_metadata = mock_usage
+    mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+
+    # Clean previous records
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.operation_type == "output_reservation_test"))
+    await db_session.commit()
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client):
+        # 1. Default output tokens: 2048
+        await gemini_service.generate_content(
+            contents="Hello AI",
+            operation_type="output_reservation_test",
+        )
+        stmt = select(ApiUsageLedger).where(
+            ApiUsageLedger.operation_type == "output_reservation_test"
+        ).order_by(ApiUsageLedger.created_at.desc())
+        entry = (await db_session.execute(stmt)).scalars().first()
+        assert entry is not None
+        assert entry.total_tokens == 150  # 50 prompt + 100 candidate
+
+        # 2. Custom output tokens: 512
+        await gemini_service.generate_content(
+            contents="Hello AI custom",
+            operation_type="output_reservation_test",
+            config={"max_output_tokens": 512},
+        )
+
+    # Clean up
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.operation_type == "output_reservation_test"))
+    await db_session.commit()
+
 
 

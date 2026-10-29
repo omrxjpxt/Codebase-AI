@@ -3,15 +3,24 @@ import logging
 import asyncio
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Tuple
-from sqlalchemy import select, func, and_, case
+from sqlalchemy import select, func, and_, case, text
 from fastapi import HTTPException, status
 
 from app.core.config import settings
-from app.core.budget_config import calculate_cost_usd, estimate_token_count, resolve_pricing, UnknownModelPricingError
+from app.core.budget_config import (
+    calculate_cost_usd,
+    estimate_token_count,
+    estimate_conservative_token_count,
+    resolve_pricing,
+    UnknownModelPricingError,
+)
 from app.models.budget import ApiUsageLedger
 from app.db.database import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
+
+# Deterministic 64-bit integer advisory lock key for PostgreSQL
+GLOBAL_BUDGET_ADVISORY_LOCK_ID = 82491028471928374
 
 
 def is_confirmed_non_billable_error(exc: Exception) -> bool:
@@ -57,6 +66,7 @@ class BudgetReservation:
         estimated_cost_usd: float,
         estimated_tokens: int,
         pricing_version: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ):
         self.reservation_id = reservation_id
         self.model = model
@@ -64,6 +74,7 @@ class BudgetReservation:
         self.estimated_cost_usd = estimated_cost_usd
         self.estimated_tokens = estimated_tokens
         self.pricing_version = pricing_version
+        self.idempotency_key = idempotency_key
         self.is_resolved = False
 
     async def complete(
@@ -169,15 +180,13 @@ class BudgetService:
 
     @classmethod
     async def get_current_spending(
-        cls, user_id: Optional[uuid.UUID] = None
+        cls, db: Optional[Any] = None, user_id: Optional[uuid.UUID] = None
     ) -> Dict[str, float]:
         """Calculates current daily, monthly, and user spending including active reservations."""
         start_of_day, start_of_month = cls._get_time_boundaries()
+        active_statuses = ("completed", "reserved", "uncertain")
 
-        async with AsyncSessionLocal() as db:
-            # Active spending condition: completed, active reserved, and uncertain remote outcomes
-            active_statuses = ("completed", "reserved", "uncertain")
-
+        async def _query_spend(session: Any) -> Dict[str, float]:
             # 1. Daily global spend (actual for completed or uncertain, estimated for reserved)
             daily_stmt = select(
                 func.coalesce(
@@ -194,7 +203,7 @@ class BudgetService:
                 ApiUsageLedger.created_at >= start_of_day,
                 ApiUsageLedger.status.in_(active_statuses),
             )
-            daily_spend = float((await db.execute(daily_stmt)).scalar() or 0.0)
+            daily_spend = float((await session.execute(daily_stmt)).scalar() or 0.0)
 
             # 2. Monthly global spend
             monthly_stmt = select(
@@ -212,7 +221,7 @@ class BudgetService:
                 ApiUsageLedger.created_at >= start_of_month,
                 ApiUsageLedger.status.in_(active_statuses),
             )
-            monthly_spend = float((await db.execute(monthly_stmt)).scalar() or 0.0)
+            monthly_spend = float((await session.execute(monthly_stmt)).scalar() or 0.0)
 
             # 3. User daily spend if user provided
             user_daily_spend = 0.0
@@ -233,7 +242,7 @@ class BudgetService:
                     ApiUsageLedger.created_at >= start_of_day,
                     ApiUsageLedger.status.in_(active_statuses),
                 )
-                user_daily_spend = float((await db.execute(user_stmt)).scalar() or 0.0)
+                user_daily_spend = float((await session.execute(user_stmt)).scalar() or 0.0)
 
             # 4. Uncertain reservations query (held estimated spend)
             uncertain_stmt = select(
@@ -243,7 +252,7 @@ class BudgetService:
                 ApiUsageLedger.created_at >= start_of_day,
                 ApiUsageLedger.status == "uncertain",
             )
-            uncertain_res = (await db.execute(uncertain_stmt)).one_or_none()
+            uncertain_res = (await session.execute(uncertain_stmt)).one_or_none()
             uncertain_spend = float(uncertain_res[0]) if uncertain_res else 0.0
             uncertain_count = int(uncertain_res[1]) if uncertain_res else 0
 
@@ -255,31 +264,41 @@ class BudgetService:
                 "uncertain_count": uncertain_count,
             }
 
+        if db is not None:
+            return await _query_spend(db)
+        async with AsyncSessionLocal() as session:
+            return await _query_spend(session)
+
     @classmethod
     async def reserve_budget(
         cls,
         model: str,
         operation_type: str,
         estimated_input_text: Any = None,
+        exact_input_tokens: Optional[int] = None,
         user_id: Optional[uuid.UUID] = None,
         repository_id: Optional[uuid.UUID] = None,
-        estimated_output_tokens: int = 500,
+        estimated_output_tokens: int = 2048,
+        idempotency_key: Optional[str] = None,
         input_text: Any = None,
     ) -> BudgetReservation:
         """
-        Preflight atomic reservation check.
+        Preflight distributed atomic reservation check.
         Enforces:
         1. Emergency kill switch.
-        2. Per-request maximum estimated cost.
-        3. Global daily spending budget cap.
-        4. Global monthly spending budget cap.
-        5. Per-user daily spending budget cap.
-        Atomically commits the reservation to PostgreSQL to prevent concurrent race conditions.
+        2. Maximum input and output token caps.
+        3. Per-request maximum estimated cost cap.
+        4. PostgreSQL transaction-scoped advisory locking (pg_advisory_xact_lock)
+           ensuring atomicity across multiple worker processes, Uvicorn instances, and nodes.
+        5. Idempotent reservation deduplication via idempotency_key.
+        6. Global daily, global monthly, and per-user daily hard spending caps.
+        7. Fail-closed rejection of unknown models or pricing tiers.
         """
         if estimated_input_text is None and input_text is not None:
             estimated_input_text = input_text
         if estimated_input_text is None:
             estimated_input_text = ""
+
         # 1. Emergency Kill Switch check
         if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
             logger.warning("AI provider call blocked: Global AI Spending Kill Switch is ACTIVE.")
@@ -288,13 +307,34 @@ class BudgetService:
                 detail="AI service operations are temporarily paused by the global emergency kill switch.",
             )
 
-        # 2. Token & Cost Estimation
-        estimated_tokens = estimate_token_count(estimated_input_text)
-        pricing_res = resolve_pricing(model, estimated_tokens, estimated_output_tokens)
+        # 2. Token Estimation & Input/Output Caps
+        if exact_input_tokens is not None and isinstance(exact_input_tokens, int) and exact_input_tokens > 0:
+            input_tokens = exact_input_tokens
+        else:
+            input_tokens = estimate_conservative_token_count(estimated_input_text)
+
+        max_input_tokens = getattr(settings, "MAX_REQUEST_INPUT_TOKENS", 128_000)
+        max_output_tokens = getattr(settings, "MAX_REQUEST_OUTPUT_TOKENS", 8_192)
+
+        if input_tokens > max_input_tokens:
+            logger.warning(f"Blocked AI call: Input tokens ({input_tokens}) exceed maximum limit ({max_input_tokens}).")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Estimated input tokens ({input_tokens}) exceed the maximum per-request limit of {max_input_tokens}.",
+            )
+
+        if estimated_output_tokens > max_output_tokens:
+            logger.warning(f"Blocked AI call: Output tokens ({estimated_output_tokens}) exceed maximum limit ({max_output_tokens}).")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Requested output tokens ({estimated_output_tokens}) exceed the maximum per-request limit of {max_output_tokens}.",
+            )
+
+        # 3. Model Pricing Resolution & Single-Request Cost Check
+        pricing_res = resolve_pricing(model, input_tokens, estimated_output_tokens)
         estimated_cost = pricing_res.cost_usd
         pricing_version = pricing_res.pricing_version
 
-        # 3. Per-Request Limit Check
         max_request_cost = getattr(settings, "MAX_REQUEST_ESTIMATED_COST_USD", 0.50)
         if estimated_cost > max_request_cost:
             logger.warning(
@@ -305,9 +345,44 @@ class BudgetService:
                 detail=f"Estimated request cost (${estimated_cost:.4f}) exceeds the single-request maximum limit of ${max_request_cost:.2f}.",
             )
 
-        # 4 & 5. Concurrency-safe spending check and reservation persistence
-        async with cls._get_lock():
-            spending = await cls.get_current_spending(user_id=user_id)
+        # 4 & 5. Distributed Database-Backed Atomic Check and Reservation
+        async with AsyncSessionLocal() as db:
+            # Acquire PostgreSQL transaction-scoped advisory lock
+            try:
+                if db.bind and db.bind.dialect.name == "postgresql":
+                    await db.execute(text("SET LOCAL lock_timeout = '5s'"))
+                    await db.execute(
+                        text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                        {"lock_id": GLOBAL_BUDGET_ADVISORY_LOCK_ID}
+                    )
+            except Exception as lock_err:
+                logger.error(f"Failed to acquire PostgreSQL budget advisory lock: {lock_err}")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Budget reservation lock timed out or failed. Request rejected to prevent budget overrun."
+                )
+
+            # Idempotency check: if already reserved/completed for this idempotency_key, return it
+            if idempotency_key:
+                stmt = select(ApiUsageLedger).where(ApiUsageLedger.idempotency_key == idempotency_key)
+                existing = (await db.execute(stmt)).scalar_one_or_none()
+                if existing:
+                    logger.info(
+                        f"Idempotent reservation match found for key '{idempotency_key}': "
+                        f"returning existing reservation {existing.id} (status={existing.status})"
+                    )
+                    return BudgetReservation(
+                        reservation_id=existing.id,
+                        model=existing.model,
+                        operation_type=existing.operation_type,
+                        estimated_cost_usd=existing.estimated_cost_usd,
+                        estimated_tokens=existing.prompt_tokens,
+                        pricing_version=existing.pricing_version,
+                        idempotency_key=existing.idempotency_key,
+                    )
+
+            # Authoritative spend check under lock
+            spending = await cls.get_current_spending(db=db, user_id=user_id)
             daily_limit = getattr(settings, "DAILY_AI_BUDGET_USD", 10.00)
             monthly_limit = getattr(settings, "MONTHLY_AI_BUDGET_USD", 50.00)
             user_daily_limit = getattr(settings, "USER_DAILY_AI_BUDGET_USD", 2.00)
@@ -339,34 +414,35 @@ class BudgetService:
                     detail=f"Your daily AI budget has been reached (${spending['user_daily_spend']:.2f} / ${user_daily_limit:.2f}).",
                 )
 
-            # Atomically persist reservation to prevent race conditions across parallel workers
+            # Persist reservation row into PostgreSQL
             reservation_id = uuid.uuid4()
-            async with AsyncSessionLocal() as db:
-                ledger_entry = ApiUsageLedger(
-                    id=reservation_id,
-                    user_id=user_id,
-                    repository_id=repository_id,
-                    provider="gemini",
-                    model=model,
-                    operation_type=operation_type,
-                    status="reserved",
-                    prompt_tokens=estimated_tokens,
-                    completion_tokens=estimated_output_tokens,
-                    total_tokens=estimated_tokens + estimated_output_tokens,
-                    estimated_cost_usd=estimated_cost,
-                    actual_cost_usd=0.0,
-                    pricing_version=pricing_version,
-                )
-                db.add(ledger_entry)
-                await db.commit()
+            ledger_entry = ApiUsageLedger(
+                id=reservation_id,
+                user_id=user_id,
+                repository_id=repository_id,
+                provider="gemini",
+                model=model,
+                operation_type=operation_type,
+                status="reserved",
+                prompt_tokens=input_tokens,
+                completion_tokens=estimated_output_tokens,
+                total_tokens=input_tokens + estimated_output_tokens,
+                estimated_cost_usd=estimated_cost,
+                actual_cost_usd=0.0,
+                pricing_version=pricing_version,
+                idempotency_key=idempotency_key,
+            )
+            db.add(ledger_entry)
+            await db.commit()
 
         return BudgetReservation(
             reservation_id=reservation_id,
             model=model,
             operation_type=operation_type,
             estimated_cost_usd=estimated_cost,
-            estimated_tokens=estimated_tokens,
+            estimated_tokens=input_tokens,
             pricing_version=pricing_version,
+            idempotency_key=idempotency_key,
         )
 
     @classmethod

@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     MONTHLY_AI_BUDGET_USD: float = 50.00
     USER_DAILY_AI_BUDGET_USD: float = 2.00
     MAX_REQUEST_ESTIMATED_COST_USD: float = 0.50
+    MAX_REQUEST_INPUT_TOKENS: int = 128_000
+    MAX_REQUEST_OUTPUT_TOKENS: int = 8_192
+    DEFAULT_GENERATION_OUTPUT_TOKENS: int = 2_048
+    DEFAULT_STREAMING_OUTPUT_TOKENS: int = 4_096
     MAX_FREE_REINDEX_CHUNKS: int = 150
     MAX_INDEXING_CHUNKS_PER_RUN: int = 500
 
@@ -116,6 +120,12 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
         errors.append("DAILY_AI_BUDGET_USD and MONTHLY_AI_BUDGET_USD must be positive amounts in production.")
     elif daily_budget > monthly_budget:
         errors.append("DAILY_AI_BUDGET_USD cannot exceed MONTHLY_AI_BUDGET_USD.")
+
+    # 6. Token limits check
+    if getattr(cfg, "MAX_REQUEST_INPUT_TOKENS", 0) <= 0:
+        errors.append("MAX_REQUEST_INPUT_TOKENS must be a positive integer in production.")
+    if getattr(cfg, "MAX_REQUEST_OUTPUT_TOKENS", 0) <= 0:
+        errors.append("MAX_REQUEST_OUTPUT_TOKENS must be a positive integer in production.")
 
     if errors:
         msg = "PRODUCTION CONFIGURATION ERRORS:\n- " + "\n- ".join(errors)

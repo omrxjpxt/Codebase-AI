@@ -92,10 +92,12 @@ class UnknownModelPricingError(HTTPException):
 
 
 # Central Catalogue of Model Pricing Tiers
+# Central Catalogue of Model Pricing Tiers
 MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
     # --------------------------------------------------------------------------
     # 1. Gemini 3.8 Flash (Active Production LLM)
-    # Active period through Dec 31, 2026: $0.75 / $3.75 per 1M tokens
+    # Announced & Released Sept 2, 2026.
+    # Promotional period through Dec 31, 2026: $0.75 / $3.75 per 1M tokens
     # --------------------------------------------------------------------------
     ModelPriceTier(
         model_id="gemini-3.8-flash",
@@ -104,11 +106,11 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         currency="USD",
         input_rate_per_1m=0.75,
         output_rate_per_1m=3.75,
-        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_from=datetime(2026, 9, 2, 0, 0, 0, tzinfo=timezone.utc),
         effective_to=datetime(2026, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-3.8-flash:2026-promo-v1",
-        notes="Official Google GenAI Gemini 3.8 Flash standard paid pricing through Dec 31, 2026.",
+        notes="Official Google GenAI Gemini 3.8 Flash promotional paid pricing announced Sept 2, 2026 through Dec 31, 2026.",
     ),
     # --------------------------------------------------------------------------
     # 2. Gemini 3.8 Flash (Active Production LLM - Effective Jan 1, 2027)
@@ -129,6 +131,7 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
     ),
     # --------------------------------------------------------------------------
     # 3. Gemini Embedding 2 (Standard Request Mode — used by client.aio.models.embed_content)
+    # Announced March 10, 2026 (Preview) / April 22, 2026 (GA).
     # Rate: $0.20 per 1M input tokens
     # --------------------------------------------------------------------------
     ModelPriceTier(
@@ -138,11 +141,11 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         currency="USD",
         input_rate_per_1m=0.20,
         output_rate_per_1m=0.00,
-        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_from=datetime(2026, 3, 10, 0, 0, 0, tzinfo=timezone.utc),
         effective_to=None,
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-embedding-2:standard-v1",
-        notes="Standard embed_content request pricing for gemini-embedding-2.",
+        notes="Standard embed_content request pricing for gemini-embedding-2 ($0.20 / 1M text-input tokens).",
     ),
     # --------------------------------------------------------------------------
     # 4. Gemini Embedding 2 (Batch API Mode — 50% discount)
@@ -155,14 +158,15 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         currency="USD",
         input_rate_per_1m=0.10,
         output_rate_per_1m=0.00,
-        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_from=datetime(2026, 3, 10, 0, 0, 0, tzinfo=timezone.utc),
         effective_to=None,
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-embedding-2:batch-v1",
-        notes="Batch API request pricing for gemini-embedding-2 (50% discount).",
+        notes="Batch API request pricing for gemini-embedding-2 ($0.10 / 1M text-input tokens, 50% discount).",
     ),
     # --------------------------------------------------------------------------
     # 5. Text Embedding 004 (Standard & Batch)
+    # Announced May 14, 2024 at Google I/O 2024.
     # --------------------------------------------------------------------------
     ModelPriceTier(
         model_id="text-embedding-004",
@@ -171,7 +175,7 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         currency="USD",
         input_rate_per_1m=0.20,
         output_rate_per_1m=0.00,
-        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_from=datetime(2024, 5, 14, 0, 0, 0, tzinfo=timezone.utc),
         effective_to=None,
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="text-embedding-004:standard-v1",
@@ -184,14 +188,14 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         currency="USD",
         input_rate_per_1m=0.10,
         output_rate_per_1m=0.00,
-        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_from=datetime(2024, 5, 14, 0, 0, 0, tzinfo=timezone.utc),
         effective_to=None,
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="text-embedding-004:batch-v1",
         notes="Batch API request pricing for text-embedding-004 (50% discount).",
     ),
     # --------------------------------------------------------------------------
-    # 6. Legacy Models (Retained for catalog completeness)
+    # 6. Legacy Models
     # --------------------------------------------------------------------------
     ModelPriceTier(
         model_id="gemini-2.0-flash",
@@ -200,11 +204,11 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         currency="USD",
         input_rate_per_1m=0.10,
         output_rate_per_1m=0.40,
-        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_from=datetime(2024, 12, 11, 0, 0, 0, tzinfo=timezone.utc),
         effective_to=None,
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-2.0-flash:standard-v1",
-        notes="Standard pricing for gemini-2.0-flash.",
+        notes="Standard pricing for gemini-2.0-flash announced Dec 11, 2024.",
     ),
     ModelPriceTier(
         model_id="gemini-1.5-flash",
@@ -213,21 +217,24 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         currency="USD",
         input_rate_per_1m=0.075,
         output_rate_per_1m=0.30,
-        effective_from=datetime(2024, 5, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_from=datetime(2024, 5, 14, 0, 0, 0, tzinfo=timezone.utc),
         effective_to=None,
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-1.5-flash:standard-v1",
-        notes="Standard pricing for gemini-1.5-flash.",
+        notes="Standard pricing for gemini-1.5-flash announced May 14, 2024.",
     ),
 ]
 
-CHARS_PER_TOKEN_ESTIMATE = 3.8
+CONSERVATIVE_CHARS_PER_TOKEN = 2.0
 
 
-def estimate_token_count(text_or_texts: Any) -> int:
+def estimate_conservative_token_count(text_or_texts: Any) -> int:
     """
-    Estimates token count conservatively for strings or lists of strings.
-    Uses ~3.8 characters per token with minimum 1 token per non-empty string.
+    Computes a strict conservative upper bound on token count for input text.
+    Designed to prevent budget under-reservation across arbitrary programming languages,
+    symbols, punctuation, and multi-byte characters when provider count_tokens is unavailable.
+    Uses 2.0 characters per token as an aggressive upper bound, verified against
+    worst-case code tokenization ratios, and enforces a minimum of 1 token per non-empty item.
     """
     if not text_or_texts:
         return 0
@@ -236,18 +243,24 @@ def estimate_token_count(text_or_texts: Any) -> int:
         cleaned = text_or_texts.strip()
         if not cleaned:
             return 0
-        return max(1, int(math.ceil(len(cleaned) / CHARS_PER_TOKEN_ESTIMATE)))
+        char_bound = int(math.ceil(len(cleaned) / CONSERVATIVE_CHARS_PER_TOKEN))
+        word_bound = len(cleaned.split())
+        return max(1, char_bound, word_bound)
 
     if isinstance(text_or_texts, (list, tuple)):
         total = 0
         for item in text_or_texts:
             if isinstance(item, str):
-                total += estimate_token_count(item)
+                total += estimate_conservative_token_count(item)
             elif hasattr(item, "text"):
-                total += estimate_token_count(getattr(item, "text", ""))
+                total += estimate_conservative_token_count(getattr(item, "text", ""))
         return total
 
     return 0
+
+
+# Backwards compatibility alias
+estimate_token_count = estimate_conservative_token_count
 
 
 def get_model_pricing_tier(

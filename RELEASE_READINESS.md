@@ -1,9 +1,9 @@
 # CodeBase AI — Release Readiness, Security & Operational Safety Audit
 
 **Date of Audit:** October 29, 2026  
-**Audit Scope:** Phase 11.4 — Correct Model Pricing & Verify Hard Budget Enforcement  
-**Alembic Migration Head:** `c91a3e84bf01`  
-**Test Suite Status:** 231/231 backend tests passing (18 test files)  
+**Audit Scope:** Phase 11.5 — Distributed Budget Atomicity & Conservative Token-Cost Enforcement  
+**Alembic Migration Head:** `d1e2f3a4b5c6`  
+**Test Suite Status:** 237/237 backend tests passing (18 test files)  
 **Frontend Status:** Next.js 15.3.3 production build clean (11/11 routes), TypeScript 0 errors, ESLint 0 errors  
 
 ---
@@ -19,13 +19,13 @@ Every operational component is evaluated according to the four formal audit stat
 | Component / Operational Area | Audit Status | Evidence & Notes |
 | :--- | :---: | :--- |
 | **Defense-in-Depth Secret Scanning** | `VERIFIED` | Full commit-pinned Actions in CI (`actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683`, `actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38`), verified against upstream official tags. Gitleaks v8.30.1 binary checksum verification via SHA256 (`551f6fc8...`). Dual-engine range & repo checks via `scripts/secret_scan.py`. Local pre-commit hook (`.githooks/pre-commit`). Narrow baseline in `.gitleaksignore`. Tested in `test_budget_and_secrets.py`. |
-| **Hard API Spending Limits & Accurate Model Pricing** | `VERIFIED` | Correct Google Gemini pricing catalogue: `gemini-3.8-flash` ($0.75/$3.75 per 1M through 2026-12-31, $1.50/$7.50 starting 2027-01-01), `gemini-embedding-2` ($0.20 per 1M standard, $0.10 batch). Unknown models fail closed (HTTP 400). Concurrency locking via `asyncio.Lock` ensures zero race-condition overruns. Non-destructive migration `c91a3e84bf01` adds `pricing_version` to `ApiUsageLedger`. Budget reservation distinguishes non-billable (400, 401, 403, 429) vs ambiguous outcomes (timeouts/5xx held as `"uncertain"` against caps). Admin reconciliation `POST /budget/reconcile/{id}`. Emergency kill switch (`AI_SPENDING_KILL_SWITCH`). Reindexing confirmation (`?confirm=true`). Tested in `test_budget_and_secrets.py` (29/29 tests). |
-| **Backend Environment Startup Validation** | `VERIFIED` | `validate_production_configuration` enforces 32+ char `JWT_SECRET`, non-default placeholders, independent `CREDENTIAL_ENCRYPTION_KEY`, no wildcard CORS, non-default `DATABASE_URL`, and explicit budget limits. Tested in `test_release_safety.py`. |
+| **Distributed Budget Atomicity & Token Enforcement** | `VERIFIED` | Distributed PostgreSQL transaction-scoped advisory locking (`pg_advisory_xact_lock`) eliminates process-local lock boundaries and serializes reservations across multiple Uvicorn workers and multi-process containers (proven with 4-process concurrency test). Idempotent reservations via `idempotency_key` prevent duplicate budget deduction on retry. Conservative token estimation (2.0 chars/token upper bound) and provider `count_tokens` integration. Explicit token caps (`MAX_REQUEST_INPUT_TOKENS=128k`, `MAX_REQUEST_OUTPUT_TOKENS=8.1k`) and conservative output allowances (2048/4096). Accurate pricing effective dates matching official Google release announcements. Tested in `test_budget_and_secrets.py` (35/35 tests). |
+| **Backend Environment Startup Validation** | `VERIFIED` | `validate_production_configuration` enforces 32+ char `JWT_SECRET`, non-default placeholders, independent `CREDENTIAL_ENCRYPTION_KEY`, no wildcard CORS, non-default `DATABASE_URL`, explicit budget limits, and positive token caps. Tested in `test_release_safety.py`. |
 | **Credential Encryption & Key Rotation** | `VERIFIED` | Fernet with PBKDF2 derivation (100k rounds). Dual-key candidate decryption via `OLD_CREDENTIAL_ENCRYPTION_KEY`. Tested in `test_credential_rotation.py` and `test_credential_security.py`. |
 | **Log Sanitization & Secret Scrubbing** | `VERIFIED` | `JSONFormatter` in `logging.py` scrubs `ghp_`, `gho_`, `github_pat_`, `enc:v1:`, `Bearer`, DB URLs, and Gemini API keys via `redact_secrets_from_text`. Tested in `test_release_safety.py`. |
 | **Multi-Tenant Authorization & IDOR** | `VERIFIED` | Strict ownership checks (`Repository.user_id == current_user.id`) on all files, chunks, chats, policies, change sets, comparisons, and search. Cross-user access rejected with 404/403. Tested in `test_cross_user_isolation_verification`. |
 | **Client Input & Fact Fabrication Protection** | `VERIFIED` | Change set analysis, risk scores, policy outcomes, and provenance status are re-evaluated authoritatively server-side. Fabricated client payloads cannot alter outcomes. Tested in `test_policy_engine.py`. |
-| **Database Migrations (Alembic Head)** | `VERIFIED` | All 10 migrations applied (`c91a3e84bf01` head). `alembic check` reports zero unmigrated schema drift. All relationships enforce cascade deletion. |
+| **Database Migrations (Alembic Head)** | `VERIFIED` | All 11 migrations applied (`d1e2f3a4b5c6` head). `alembic check` reports zero unmigrated schema drift. All relationships enforce cascade deletion. |
 | **Container & Deployment Configuration** | `VERIFIED` | Multi-stage `backend/Dockerfile` with non-privileged `appuser` (UID 10001). `docker-compose.yml` updated with container healthchecks for `db` (`pg_isready`) and `backend` (`/ready`). |
 | **Health & Readiness Probes** | `VERIFIED` | `GET /health` returns 200 OK. `GET /ready` performs active `SELECT 1` query with 3-second timeout, returning 503 if database is disconnected. Tested in `test_release_safety.py`. |
 | **Archive Security & Resource Limits** | `VERIFIED` | Zip-Slip path traversal prevention, symlink rejection, 200MB file limit, 500MB total extraction limit, 500KB diff payload limit, 50-file blast radius limit, chunked upload streaming with 413 rejection. Tested in `test_archive_security.py` and `test_release_safety.py`. |
@@ -86,7 +86,7 @@ cd backend
 # 3. Verify current revision
 cd backend
 ./venv/bin/alembic current
-# Output must show: c91a3e84bf01 (head)
+# Output must show: d1e2f3a4b5c6 (head)
 
 # 4. Verify no pending schema drift
 ./venv/bin/alembic check
@@ -222,12 +222,14 @@ A CI run or pull request check should fail if:
 
 ## 8. Verification Audit Summary
 
-- **Backend Pytest Suite**: 231 passed in 29.22s across 18 test modules (zero failures, zero warnings, 29 in `test_budget_and_secrets.py`).
-- **Alembic Migration Verification**: Migration head `c91a3e84bf01`, zero schema drift.
+- **Backend Pytest Suite**: 237 passed in 28.95s across 18 test modules (zero failures, zero warnings, 35 in `test_budget_and_secrets.py`).
+- **Alembic Migration Verification**: Migration head `d1e2f3a4b5c6`, zero schema drift.
 - **Frontend Compilation**: TypeScript validation clean (`tsc --noEmit`).
 - **Frontend Code Quality**: ESLint zero errors (`next lint`).
 - **Production Build**: Next.js production build succeeded for all 11 static and dynamic routes (`npm run build`).
 - **CI Workflow Security**: Immutable full commit SHAs for third-party Actions with SHA256 binary integrity verification.
-- **Accurate Model Pricing**: Centralized model pricing catalogue for `gemini-3.8-flash` ($0.75/$3.75 standard paid promo through Dec 31, 2026, $1.50/$7.50 starting Jan 1, 2027) and `gemini-embedding-2` ($0.20 standard, $0.10 batch). Unknown models fail closed (HTTP 400).
-- **Concurrency & Cost Accounting**: Atomic `asyncio.Lock` serialization prevents concurrent budget overrun; distinction between confirmed non-billable errors (released at $0.00) vs ambiguous outcomes (held as `"uncertain"` against daily/monthly caps); emergency kill switch halts active retries immediately.
+- **Distributed Budget Atomicity**: Database-level PostgreSQL advisory locking (`pg_advisory_xact_lock`) serializes reservations across multiple OS processes and Uvicorn workers; proven with 4-process concurrency test.
+- **Idempotency & Token Caps**: Idempotency key deduplication prevents double-counting on retry; strict conservative token estimation (2.0 chars/token upper bound) and explicit token limits (`MAX_REQUEST_INPUT_TOKENS=128k`, `MAX_REQUEST_OUTPUT_TOKENS=8.1k`).
+- **Accurate Model Pricing**: Centralized model pricing catalogue with verified effective-start dates matching official Google release announcements. Unknown models fail closed (HTTP 400).
+- **Cost Accounting & Ambiguous Outcomes**: Distinction between confirmed non-billable errors (released at $0.00) vs ambiguous outcomes (held as `"uncertain"` against daily/monthly caps); emergency kill switch halts active retries immediately.
 - **Secret Protection**: Zero server credentials leaked to frontend or git tracked trees (`gitleaks dir` clean, `gitleaks git` clean across 50 commits).

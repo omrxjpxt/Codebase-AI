@@ -182,24 +182,46 @@ class GeminiService:
         logger.info(f"Gemini API embed_content generated {num_items} embedding(s) using {model} (dim={settings.EMBEDDING_DIMENSIONS}) in {duration:.2f}s")
         return response
 
+    async def count_tokens(self, contents: Any, model: str) -> Optional[int]:
+        """
+        Queries the provider's official count_tokens endpoint.
+        Returns exact total_tokens if available, or None in offline/mock mode or on network/API failure.
+        """
+        try:
+            client = self._get_client()
+            if not client:
+                return None
+            res = await client.aio.models.count_tokens(model=model, contents=contents)
+            if res and hasattr(res, "total_tokens") and isinstance(res.total_tokens, int):
+                return res.total_tokens
+            return None
+        except Exception as e:
+            logger.debug(f"Provider count_tokens unavailable, using conservative estimation: {e}")
+            return None
+
     async def embed_contents_batch(
         self, 
         texts: List[str], 
         model: str = settings.EMBEDDING_MODEL,
         user_id: Optional[Any] = None,
         repository_id: Optional[Any] = None,
+        idempotency_key: Optional[str] = None,
     ) -> List[List[float]]:
         if not texts:
             return []
 
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
+
+        exact_tokens = await self.count_tokens(contents=texts, model=model)
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type="embedding",
             estimated_input_text=texts,
+            exact_input_tokens=exact_tokens,
             user_id=user_id,
             repository_id=repository_id,
             estimated_output_tokens=0,
+            idempotency_key=idempotency_key,
         )
         try:
             # Construct distinct Content objects for each text item
@@ -250,8 +272,11 @@ class GeminiService:
         model: str = settings.EMBEDDING_MODEL,
         user_id: Optional[Any] = None,
         repository_id: Optional[Any] = None,
+        idempotency_key: Optional[str] = None,
     ) -> List[float]:
-        batch_result = await self.embed_contents_batch([text], model=model, user_id=user_id, repository_id=repository_id)
+        batch_result = await self.embed_contents_batch(
+            [text], model=model, user_id=user_id, repository_id=repository_id, idempotency_key=idempotency_key
+        )
         return batch_result[0]
 
     @retry(
@@ -292,15 +317,28 @@ class GeminiService:
         user_id: Optional[Any] = None,
         repository_id: Optional[Any] = None,
         operation_type: str = "text_generation",
+        idempotency_key: Optional[str] = None,
     ) -> str:
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
+
+        # Determine output token reservation: config override or default
+        max_output = getattr(settings, "DEFAULT_GENERATION_OUTPUT_TOKENS", 2048)
+        if config and isinstance(config, dict) and "max_output_tokens" in config:
+            if isinstance(config["max_output_tokens"], int) and config["max_output_tokens"] > 0:
+                max_output = config["max_output_tokens"]
+
+        # Attempt exact token counting from provider if available
+        exact_tokens = await self.count_tokens(contents=contents, model=model)
+
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type=operation_type,
             estimated_input_text=contents,
+            exact_input_tokens=exact_tokens,
             user_id=user_id,
             repository_id=repository_id,
-            estimated_output_tokens=800,
+            estimated_output_tokens=max_output,
+            idempotency_key=idempotency_key,
         )
         try:
             response = await self._generate_content_raw(contents=contents, model=model, config=config)
@@ -330,16 +368,27 @@ class GeminiService:
         config: Optional[Dict[str, Any]] = None,
         user_id: Optional[Any] = None,
         repository_id: Optional[Any] = None,
+        idempotency_key: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
-        from app.core.budget_config import estimate_token_count
+        from app.core.budget_config import estimate_conservative_token_count
+
+        max_output = getattr(settings, "DEFAULT_STREAMING_OUTPUT_TOKENS", 4096)
+        if config and isinstance(config, dict) and "max_output_tokens" in config:
+            if isinstance(config["max_output_tokens"], int) and config["max_output_tokens"] > 0:
+                max_output = config["max_output_tokens"]
+
+        exact_tokens = await self.count_tokens(contents=contents, model=model)
+
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type="chat_stream",
             estimated_input_text=contents,
+            exact_input_tokens=exact_tokens,
             user_id=user_id,
             repository_id=repository_id,
-            estimated_output_tokens=1000,
+            estimated_output_tokens=max_output,
+            idempotency_key=idempotency_key,
         )
         total_output_chars = 0
         try:
@@ -355,18 +404,17 @@ class GeminiService:
                     total_output_chars += len(chunk.text)
                     yield chunk.text
 
-            completion_tokens = estimate_token_count("x" * total_output_chars)
+            completion_tokens = estimate_conservative_token_count("x" * total_output_chars)
             await reservation.complete(completion_tokens=completion_tokens)
         except Exception as e:
             if total_output_chars > 0:
-                completion_tokens = max(1, estimate_token_count("x" * total_output_chars))
+                completion_tokens = max(1, estimate_conservative_token_count("x" * total_output_chars))
                 await reservation.complete(completion_tokens=completion_tokens)
             elif is_confirmed_non_billable_error(e):
                 await reservation.release(reason=f"confirmed_non_billable: {type(e).__name__}")
             else:
                 await reservation.mark_uncertain(reason=f"ambiguous_provider_outcome: {type(e).__name__} - {str(e)[:100]}")
             self._handle_api_error(e)
-
 
 
 gemini_service = GeminiService()

@@ -1357,6 +1357,62 @@ Corrected Google Gemini provider pricing configuration, resolved model rate mism
 - [x] **Production Build:** All 11 Next.js routes built cleanly (`npm run build`).
 - [x] **Security Constraints:** Paid provider calls remained completely disabled during testing (mocks only, `AI_SPENDING_KILL_SWITCH = False` confirmed in local config). Zero credentials exposed, zero commits or pushes made.
 
+---
+
+## Phase 11.5: Distributed Budget Atomicity & Conservative Token-Cost Enforcement (COMPLETED)
+
+### Status: COMPLETED & FULLY VERIFIED (237/237 Tests Passing, Alembic Head `d1e2f3a4b5c6`)
+
+Resolved process-local locking limitations by implementing PostgreSQL transaction-scoped advisory locks, introduced database-level reservation idempotency, established conservative token bounding and provider token-counting fallback, enforced input/output token caps, and reconciled pricing metadata effective dates with official Google announcements:
+
+### 1. Distributed PostgreSQL Advisory Locking (`pg_advisory_xact_lock`)
+1. **Elimination of Process-Local Boundary:**
+   - Replaced process-local `asyncio.Lock()` with PostgreSQL transaction-scoped advisory locking (`pg_advisory_xact_lock(82491028471928374)`).
+   - Acquired with `SET LOCAL lock_timeout = '5s'` to prevent unbounded waiting.
+   - Transaction-scoped locks automatically release on `COMMIT` or `ROLLBACK` even if a worker crashes, preventing orphaned locks.
+2. **True Multi-Process Concurrency Verification:**
+   - Implemented `test_multi_process_distributed_budget_atomicity` using 4 independent OS processes via `multiprocessing.get_context("fork")`.
+   - Each process opens its own independent engine and connection to PostgreSQL.
+   - Proved that under near-exhausted budget conditions, exactly 1 process succeeded and all 3 concurrent processes were rejected with HTTP 429.
+
+### 2. Idempotent Reservation Deduplication
+1. **Non-Destructive Schema Migration:**
+   - Added `idempotency_key: Mapped[str | None]` with unique index to `ApiUsageLedger` in `backend/app/models/budget.py`.
+   - Created and applied Alembic migration `d1e2f3a4b5c6_add_idempotency_key_to_api_usage_ledger.py` (`c91a3e84bf01 -> d1e2f3a4b5c6`).
+2. **Duplicate Prevention on Retries:**
+   - Client and network retries passing an `idempotency_key` return the existing reservation directly without allocating additional budget or creating duplicate ledger rows.
+   - Verified in `test_idempotency_key_prevents_duplicate_reservations`.
+
+### 3. Conservative Token Estimation & Output Reservation
+1. **Provider Token Counting with Conservative Offline Fallback:**
+   - Implemented `gemini_service.count_tokens(...)` querying `client.aio.models.count_tokens`.
+   - When provider token counting is unavailable (offline mode, network error, unit tests), falls back to `estimate_conservative_token_count(...)` using a strict upper-bound ratio of 2.0 chars/token (tested against dense code, symbols, and punctuation).
+2. **Explicit Input & Output Token Caps:**
+   - Added `MAX_REQUEST_INPUT_TOKENS: int = 128_000` and `MAX_REQUEST_OUTPUT_TOKENS: int = 8_192` to `Settings`.
+   - Evaluated in `reserve_budget` before database transactions or provider dispatch. Requests exceeding limits fail safely with HTTP 400.
+3. **Conservative Output Allowance:**
+   - `generate_content` reserves `DEFAULT_GENERATION_OUTPUT_TOKENS = 2048` (or explicit `config["max_output_tokens"]`).
+   - `generate_content_stream` reserves `DEFAULT_STREAMING_OUTPUT_TOKENS = 4096` (or explicit `config["max_output_tokens"]`).
+   - Reconciles with actual tokens upon completion (`prompt_tokens`, `completion_tokens`).
+
+### 4. Pricing Metadata Effective Dates Reconciliation
+- Reconciled effective start dates in `MODEL_PRICING_CATALOGUE` with official Google announcements:
+  - `gemini-3.8-flash`: Announced Sept 2, 2026. Promotional tier effective 2026-09-02 through 2026-12-31; standard tier effective 2027-01-01 onwards. Queries before 2026-09-02 fail closed with `UnknownModelPricingError`.
+  - `gemini-embedding-2`: Announced March 10, 2026 (Preview) / April 22, 2026 (GA). Effective 2026-03-10 onwards. Queries before March 10, 2026 fail closed.
+  - `text-embedding-004`: Announced May 14, 2024. Effective 2024-05-14 onwards.
+  - `gemini-2.0-flash`: Announced Dec 11, 2024. Effective 2024-12-11 onwards.
+  - `gemini-1.5-flash`: Announced May 14, 2024. Effective 2024-05-14 onwards.
+
+### 5. Verification Results
+- [x] **Backend Pytest Suite:** **237 / 237 tests passing** in 28.95s across 18 test modules (35 tests in `test_budget_and_secrets.py`, including 6 new Phase 11.5 tests).
+- [x] **Multi-Process Atomicity Test:** 4 concurrent OS processes strictly coordinated by PostgreSQL advisory lock (1 success, 3 HTTP 429).
+- [x] **Alembic Drift Check:** Zero unmigrated operations (`d1e2f3a4b5c6 (head)`).
+- [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+- [x] **Frontend Lint:** 0 errors (`npm run lint`).
+- [x] **Production Build:** All 11 Next.js routes built cleanly (`npm run build`).
+- [x] **Security Constraints:** Paid provider calls remained completely disabled during testing (mocks only, `AI_SPENDING_KILL_SWITCH = False`). Zero credentials exposed, zero commits or pushes made.
+
+
 
 
 
