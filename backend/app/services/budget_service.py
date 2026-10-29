@@ -12,6 +12,7 @@ from app.core.budget_config import (
     estimate_token_count,
     estimate_conservative_token_count,
     resolve_pricing,
+    extract_authoritative_gemini_usage,
     UnknownModelPricingError,
 )
 from app.models.budget import ApiUsageLedger
@@ -65,6 +66,7 @@ class BudgetReservation:
         operation_type: str,
         estimated_cost_usd: float,
         estimated_tokens: int,
+        estimated_output_tokens: int = 2048,
         pricing_version: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ):
@@ -73,6 +75,7 @@ class BudgetReservation:
         self.operation_type = operation_type
         self.estimated_cost_usd = estimated_cost_usd
         self.estimated_tokens = estimated_tokens
+        self.estimated_output_tokens = estimated_output_tokens
         self.pricing_version = pricing_version
         self.idempotency_key = idempotency_key
         self.is_resolved = False
@@ -81,40 +84,76 @@ class BudgetReservation:
         self,
         prompt_tokens: Optional[int] = None,
         completion_tokens: Optional[int] = None,
+        usage_metadata: Optional[Any] = None,
     ) -> float:
-        """Reconciles reservation with actual tokens reported by the provider."""
+        """
+        Reconciles reservation with authoritative provider usage metadata or tokens.
+        If usage metadata is provided, extracts all billable input, tool-use, candidate,
+        and thinking tokens.
+        If reliable usage metadata is NOT provided, preserves the conservative reservation
+        (estimated input tokens and estimated output tokens) to prevent budget under-recovery.
+        Database-level idempotency ensures multiple invocations cannot corrupt finalized records.
+        """
         if self.is_resolved:
             return 0.0
         self.is_resolved = True
 
-        try:
-            p_tokens = int(prompt_tokens) if prompt_tokens is not None else int(self.estimated_tokens)
-        except (TypeError, ValueError):
-            p_tokens = int(self.estimated_tokens)
+        p_tokens = None
+        c_tokens = None
+        cached_tokens = 0
 
-        try:
-            c_tokens = int(completion_tokens) if completion_tokens is not None else 0
-        except (TypeError, ValueError):
-            c_tokens = 0
+        if usage_metadata is not None:
+            usage = extract_authoritative_gemini_usage(usage_metadata)
+            if usage["is_authoritative"]:
+                p_tokens = usage["input_tokens"]
+                c_tokens = usage["output_tokens"]
+                cached_tokens = usage.get("cached_tokens", 0)
 
-        pricing_res = resolve_pricing(self.model, p_tokens, c_tokens)
+        if p_tokens is None:
+            try:
+                p_tokens = int(prompt_tokens) if prompt_tokens is not None else int(self.estimated_tokens)
+            except (TypeError, ValueError):
+                p_tokens = int(self.estimated_tokens)
+
+        if c_tokens is None:
+            try:
+                c_tokens = int(completion_tokens) if completion_tokens is not None else int(self.estimated_output_tokens)
+            except (TypeError, ValueError):
+                c_tokens = int(self.estimated_output_tokens)
+
+        p_tokens = max(0, p_tokens)
+        c_tokens = max(0, c_tokens)
+
+        pricing_res = resolve_pricing(self.model, p_tokens, c_tokens, cached_tokens=cached_tokens)
         actual_cost = pricing_res.cost_usd
 
         async with AsyncSessionLocal() as db:
             stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
             entry = (await db.execute(stmt)).scalar_one_or_none()
-            if entry:
-                entry.status = "completed"
-                entry.prompt_tokens = p_tokens
-                entry.completion_tokens = c_tokens
-                entry.total_tokens = p_tokens + c_tokens
-                entry.actual_cost_usd = actual_cost
-                entry.pricing_version = pricing_res.pricing_version
-                await db.commit()
-                logger.info(
-                    f"Budget reservation {self.reservation_id} completed: "
-                    f"{p_tokens}+{c_tokens} tokens = ${actual_cost:.6f} USD ({pricing_res.pricing_version})"
-                )
+            if not entry:
+                logger.warning(f"Budget reservation {self.reservation_id} not found in database.")
+                return actual_cost
+
+            # Database-level idempotency protection
+            if entry.status in ("completed", "reconciled"):
+                logger.info(f"Budget reservation {self.reservation_id} already finalized (status={entry.status}).")
+                return entry.actual_cost_usd
+            if entry.status == "released":
+                logger.warning(f"Attempted to complete already released reservation {self.reservation_id}. Ignored.")
+                return 0.0
+
+            entry.status = "completed"
+            entry.prompt_tokens = p_tokens
+            entry.completion_tokens = c_tokens
+            entry.total_tokens = p_tokens + c_tokens
+            entry.actual_cost_usd = actual_cost
+            entry.pricing_version = pricing_res.pricing_version
+            entry.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+            logger.info(
+                f"Budget reservation {self.reservation_id} completed: "
+                f"{p_tokens}+{c_tokens} tokens = ${actual_cost:.6f} USD ({pricing_res.pricing_version})"
+            )
         return actual_cost
 
     async def mark_uncertain(self, reason: str = "ambiguous_failure") -> float:
@@ -122,6 +161,7 @@ class BudgetReservation:
         Marks reservation as uncertain when a remote call times out or encounters
         an ambiguous network/server error where provider execution cannot be ruled out.
         Retains estimated_cost_usd to prevent budget overrun.
+        Database-level idempotency prevents overwriting finalized records.
         """
         if self.is_resolved:
             return 0.0
@@ -130,16 +170,27 @@ class BudgetReservation:
         async with AsyncSessionLocal() as db:
             stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
             entry = (await db.execute(stmt)).scalar_one_or_none()
-            if entry:
-                entry.status = "uncertain"
-                entry.actual_cost_usd = self.estimated_cost_usd
-                if self.pricing_version:
-                    entry.pricing_version = self.pricing_version
-                await db.commit()
-                logger.warning(
-                    f"Budget reservation {self.reservation_id} marked UNCERTAIN ({reason}): "
-                    f"Retaining estimated cost ${self.estimated_cost_usd:.6f} USD against budget."
-                )
+            if not entry:
+                return self.estimated_cost_usd
+            if entry.status in ("completed", "reconciled"):
+                logger.info(f"Reservation {self.reservation_id} already finalized as '{entry.status}'. Not marking uncertain.")
+                return entry.actual_cost_usd
+            if entry.status == "released":
+                logger.warning(f"Reservation {self.reservation_id} was already released. Not marking uncertain.")
+                return 0.0
+            if entry.status == "uncertain":
+                return entry.actual_cost_usd
+
+            entry.status = "uncertain"
+            entry.actual_cost_usd = self.estimated_cost_usd
+            if self.pricing_version:
+                entry.pricing_version = self.pricing_version
+            entry.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+            logger.warning(
+                f"Budget reservation {self.reservation_id} marked UNCERTAIN ({reason}): "
+                f"Retaining estimated cost ${self.estimated_cost_usd:.6f} USD against budget."
+            )
         return self.estimated_cost_usd
 
     async def release(self, reason: str = "confirmed_non_billable") -> None:
@@ -147,6 +198,7 @@ class BudgetReservation:
         Releases the reserved budget back to the pool ONLY for confirmed non-billable
         errors (e.g. failure before dispatch, HTTP 400/401/403/429 rejections).
         Zeroes out actual_cost_usd and marks status as 'released'.
+        Database-level idempotency prevents releasing completed or reconciled records.
         """
         if self.is_resolved:
             return
@@ -155,11 +207,19 @@ class BudgetReservation:
         async with AsyncSessionLocal() as db:
             stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
             entry = (await db.execute(stmt)).scalar_one_or_none()
-            if entry:
-                entry.status = "released"
-                entry.actual_cost_usd = 0.0
-                await db.commit()
-                logger.info(f"Budget reservation {self.reservation_id} released ({reason}): cost set to 0.0.")
+            if not entry:
+                return
+            if entry.status in ("completed", "reconciled"):
+                logger.warning(f"Cannot release reservation {self.reservation_id} because it is already finalized as '{entry.status}'.")
+                return
+            if entry.status == "released":
+                return
+
+            entry.status = "released"
+            entry.actual_cost_usd = 0.0
+            entry.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+            logger.info(f"Budget reservation {self.reservation_id} released ({reason}): cost set to 0.0.")
 
 
 class BudgetService:
@@ -182,18 +242,19 @@ class BudgetService:
     async def get_current_spending(
         cls, db: Optional[Any] = None, user_id: Optional[uuid.UUID] = None
     ) -> Dict[str, float]:
-        """Calculates current daily, monthly, and user spending including active reservations."""
+        """Calculates current daily, monthly, and user spending including active reservations and reconciled costs."""
         start_of_day, start_of_month = cls._get_time_boundaries()
-        active_statuses = ("completed", "reserved", "uncertain")
+        active_statuses = ("completed", "reserved", "uncertain", "reconciled")
 
         async def _query_spend(session: Any) -> Dict[str, float]:
-            # 1. Daily global spend (actual for completed or uncertain, estimated for reserved)
+            # 1. Daily global spend (actual for completed, uncertain, or reconciled; estimated for reserved)
             daily_stmt = select(
                 func.coalesce(
                     func.sum(
                         case(
                             (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
                             (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
+                            (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
                             else_=ApiUsageLedger.estimated_cost_usd,
                         )
                     ),
@@ -212,6 +273,7 @@ class BudgetService:
                         case(
                             (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
                             (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
+                            (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
                             else_=ApiUsageLedger.estimated_cost_usd,
                         )
                     ),
@@ -232,6 +294,7 @@ class BudgetService:
                             case(
                                 (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
                                 (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
                                 else_=ApiUsageLedger.estimated_cost_usd,
                             )
                         ),
@@ -367,19 +430,51 @@ class BudgetService:
                 stmt = select(ApiUsageLedger).where(ApiUsageLedger.idempotency_key == idempotency_key)
                 existing = (await db.execute(stmt)).scalar_one_or_none()
                 if existing:
+                    existing_user = str(existing.user_id) if existing.user_id else None
+                    incoming_user = str(user_id) if user_id else None
+                    if (
+                        existing_user != incoming_user
+                        or existing.model != model
+                        or existing.operation_type != operation_type
+                    ):
+                        logger.error(
+                            f"Idempotency conflict: key '{idempotency_key}' reused with mismatched parameters: "
+                            f"existing (user={existing_user}, model={existing.model}, op={existing.operation_type}) vs "
+                            f"incoming (user={incoming_user}, model={model}, op={operation_type})"
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Idempotency key '{idempotency_key}' already used with different request parameters.",
+                        )
+
+                    # Reusing an uncertain/released/reconciled reservation cannot be used to make new unbudgeted calls
+                    if existing.status in ("uncertain", "released", "reconciled"):
+                        logger.warning(
+                            f"Idempotency key '{idempotency_key}' is already finalized as '{existing.status}'. "
+                            "A new idempotency key is required for retries."
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Idempotency key '{idempotency_key}' has status '{existing.status}'. Please use a new idempotency key for retries.",
+                        )
+
                     logger.info(
                         f"Idempotent reservation match found for key '{idempotency_key}': "
                         f"returning existing reservation {existing.id} (status={existing.status})"
                     )
-                    return BudgetReservation(
+                    res = BudgetReservation(
                         reservation_id=existing.id,
                         model=existing.model,
                         operation_type=existing.operation_type,
                         estimated_cost_usd=existing.estimated_cost_usd,
                         estimated_tokens=existing.prompt_tokens,
+                        estimated_output_tokens=existing.completion_tokens,
                         pricing_version=existing.pricing_version,
                         idempotency_key=existing.idempotency_key,
                     )
+                    if existing.status == "completed":
+                        res.is_resolved = True
+                    return res
 
             # Authoritative spend check under lock
             spending = await cls.get_current_spending(db=db, user_id=user_id)
@@ -441,6 +536,7 @@ class BudgetService:
             operation_type=operation_type,
             estimated_cost_usd=estimated_cost,
             estimated_tokens=input_tokens,
+            estimated_output_tokens=estimated_output_tokens,
             pricing_version=pricing_version,
             idempotency_key=idempotency_key,
         )

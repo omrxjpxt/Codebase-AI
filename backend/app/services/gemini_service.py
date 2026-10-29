@@ -182,16 +182,101 @@ class GeminiService:
         logger.info(f"Gemini API embed_content generated {num_items} embedding(s) using {model} (dim={settings.EMBEDDING_DIMENSIONS}) in {duration:.2f}s")
         return response
 
-    async def count_tokens(self, contents: Any, model: str) -> Optional[int]:
+    def _extract_request_input_components(self, contents: Any, config: Optional[Any] = None) -> List[str]:
+        """Extracts text components from contents, system instructions, and tools for token bounding."""
+        texts: List[str] = []
+
+        def _extract(obj: Any):
+            if not obj:
+                return
+            if isinstance(obj, str):
+                if obj.strip():
+                    texts.append(obj)
+            elif isinstance(obj, (list, tuple)):
+                for item in obj:
+                    _extract(item)
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    _extract(v)
+            elif hasattr(obj, "text") and getattr(obj, "text"):
+                texts.append(str(getattr(obj, "text")))
+            elif hasattr(obj, "parts") and getattr(obj, "parts"):
+                for p in getattr(obj, "parts"):
+                    _extract(p)
+            elif hasattr(obj, "contents") and getattr(obj, "contents"):
+                _extract(getattr(obj, "contents"))
+
+        _extract(contents)
+
+        if config is not None:
+            sys_inst = None
+            if isinstance(config, dict):
+                sys_inst = config.get("system_instruction")
+            elif hasattr(config, "system_instruction"):
+                sys_inst = getattr(config, "system_instruction", None)
+            if sys_inst:
+                _extract(sys_inst)
+
+            tools = None
+            if isinstance(config, dict):
+                tools = config.get("tools")
+            elif hasattr(config, "tools"):
+                tools = getattr(config, "tools", None)
+            if tools:
+                _extract(str(tools))
+
+        return texts
+
+    def _ensure_generation_config(
+        self,
+        config: Optional[Union[Dict[str, Any], types.GenerateContentConfig]],
+        max_output: int
+    ) -> Union[Dict[str, Any], types.GenerateContentConfig]:
+        """Guarantees max_output_tokens is explicitly set to the reserved bound on every provider dispatch."""
+        if config is None:
+            return types.GenerateContentConfig(max_output_tokens=max_output)
+        if isinstance(config, dict):
+            new_cfg = dict(config)
+            new_cfg["max_output_tokens"] = max_output
+            return new_cfg
+        if isinstance(config, types.GenerateContentConfig):
+            try:
+                return config.model_copy(update={"max_output_tokens": max_output})
+            except Exception:
+                config.max_output_tokens = max_output
+                return config
+        try:
+            setattr(config, "max_output_tokens", max_output)
+            return config
+        except Exception:
+            return {"max_output_tokens": max_output}
+
+    async def count_tokens(self, contents: Any, model: str, config: Optional[Any] = None) -> Optional[int]:
         """
         Queries the provider's official count_tokens endpoint.
+        Passes system_instruction and tools via CountTokensConfig if provided.
         Returns exact total_tokens if available, or None in offline/mock mode or on network/API failure.
         """
         try:
             client = self._get_client()
             if not client:
                 return None
-            res = await client.aio.models.count_tokens(model=model, contents=contents)
+            count_config = None
+            if config is not None:
+                sys_inst = None
+                tools = None
+                if isinstance(config, dict):
+                    sys_inst = config.get("system_instruction")
+                    tools = config.get("tools")
+                elif hasattr(config, "system_instruction"):
+                    sys_inst = getattr(config, "system_instruction", None)
+                    tools = getattr(config, "tools", None)
+                if sys_inst is not None or tools is not None:
+                    count_config = types.CountTokensConfig(
+                        system_instruction=sys_inst,
+                        tools=tools,
+                    )
+            res = await client.aio.models.count_tokens(model=model, contents=contents, config=count_config)
             if res and hasattr(res, "total_tokens") and isinstance(res.total_tokens, int):
                 return res.total_tokens
             return None
@@ -254,10 +339,9 @@ class GeminiService:
             actual_prompt = None
             usage_meta = getattr(response, "usage_metadata", None)
             if usage_meta:
-                p_cnt = getattr(usage_meta, "prompt_token_count", None)
-                if isinstance(p_cnt, int):
-                    actual_prompt = p_cnt
-            await reservation.complete(prompt_tokens=actual_prompt)
+                await reservation.complete(usage_metadata=usage_meta)
+            else:
+                await reservation.complete(prompt_tokens=actual_prompt)
             return result
         except Exception as e:
             if is_confirmed_non_billable_error(e):
@@ -289,7 +373,7 @@ class GeminiService:
         self, 
         contents: Any, 
         model: str, 
-        config: Optional[Dict[str, Any]] = None
+        config: Optional[Any] = None
     ) -> types.GenerateContentResponse:
         if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
             logger.warning("AI provider call blocked: Global AI Spending Kill Switch is ACTIVE.")
@@ -313,7 +397,7 @@ class GeminiService:
         self, 
         contents: Any, 
         model: str = settings.CHAT_MODEL, 
-        config: Optional[Dict[str, Any]] = None,
+        config: Optional[Union[Dict[str, Any], types.GenerateContentConfig]] = None,
         user_id: Optional[Any] = None,
         repository_id: Optional[Any] = None,
         operation_type: str = "text_generation",
@@ -321,38 +405,80 @@ class GeminiService:
     ) -> str:
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
 
-        # Determine output token reservation: config override or default
+        # 1. Output token bounds & parity
         max_output = getattr(settings, "DEFAULT_GENERATION_OUTPUT_TOKENS", 2048)
-        if config and isinstance(config, dict) and "max_output_tokens" in config:
-            if isinstance(config["max_output_tokens"], int) and config["max_output_tokens"] > 0:
-                max_output = config["max_output_tokens"]
+        max_app_output = getattr(settings, "MAX_REQUEST_OUTPUT_TOKENS", 8192)
 
-        # Attempt exact token counting from provider if available
-        exact_tokens = await self.count_tokens(contents=contents, model=model)
+        if config is not None:
+            req_max = None
+            if isinstance(config, dict) and "max_output_tokens" in config:
+                req_max = config["max_output_tokens"]
+            elif hasattr(config, "max_output_tokens") and getattr(config, "max_output_tokens") is not None:
+                req_max = getattr(config, "max_output_tokens")
+            if req_max is not None:
+                if not isinstance(req_max, int) or req_max <= 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid max_output_tokens: must be a positive integer."
+                    )
+                if req_max > max_app_output:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Requested max_output_tokens ({req_max}) exceeds the application maximum limit of {max_app_output}."
+                    )
+                max_output = req_max
+
+            # Validate thinking config if present
+            thinking_budget = None
+            if isinstance(config, dict) and "thinking_config" in config:
+                t_cfg = config["thinking_config"]
+                if isinstance(t_cfg, dict):
+                    thinking_budget = t_cfg.get("thinking_budget")
+                elif hasattr(t_cfg, "thinking_budget"):
+                    thinking_budget = getattr(t_cfg, "thinking_budget")
+            elif hasattr(config, "thinking_config") and getattr(config, "thinking_config") is not None:
+                thinking_budget = getattr(config.thinking_config, "thinking_budget", None)
+
+            if thinking_budget is not None and isinstance(thinking_budget, int) and thinking_budget > 0:
+                if thinking_budget > max_app_output:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Requested thinking_budget ({thinking_budget}) exceeds the maximum limit of {max_app_output}."
+                    )
+                if thinking_budget > max_output:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"thinking_budget ({thinking_budget}) cannot exceed max_output_tokens ({max_output})."
+                    )
+
+        # 2. Input token calculation including system instruction and tools
+        input_texts = self._extract_request_input_components(contents, config)
+        exact_tokens = await self.count_tokens(contents=contents, model=model, config=config)
 
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type=operation_type,
-            estimated_input_text=contents,
+            estimated_input_text=input_texts,
             exact_input_tokens=exact_tokens,
             user_id=user_id,
             repository_id=repository_id,
             estimated_output_tokens=max_output,
             idempotency_key=idempotency_key,
         )
+
+        call_config = self._ensure_generation_config(config, max_output)
+
         try:
-            response = await self._generate_content_raw(contents=contents, model=model, config=config)
-            actual_prompt = None
-            actual_candidates = None
+            response = await self._generate_content_raw(contents=contents, model=model, config=call_config)
             usage_meta = getattr(response, "usage_metadata", None)
             if usage_meta:
-                p_cnt = getattr(usage_meta, "prompt_token_count", None)
-                if isinstance(p_cnt, int):
-                    actual_prompt = p_cnt
-                c_cnt = getattr(usage_meta, "candidates_token_count", None)
-                if isinstance(c_cnt, int):
-                    actual_candidates = c_cnt
-            await reservation.complete(prompt_tokens=actual_prompt, completion_tokens=actual_candidates)
+                await reservation.complete(usage_metadata=usage_meta)
+            else:
+                logger.warning(
+                    f"generate_content for reservation {reservation.reservation_id} "
+                    f"returned without usage metadata. Preserving conservative reservation ({max_output} tokens)."
+                )
+                await reservation.complete(completion_tokens=max_output)
             return response.text or ""
         except Exception as e:
             if is_confirmed_non_billable_error(e):
@@ -365,31 +491,54 @@ class GeminiService:
         self, 
         contents: Any, 
         model: str = settings.CHAT_MODEL, 
-        config: Optional[Dict[str, Any]] = None,
+        config: Optional[Union[Dict[str, Any], types.GenerateContentConfig]] = None,
         user_id: Optional[Any] = None,
         repository_id: Optional[Any] = None,
         idempotency_key: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
-        from app.core.budget_config import estimate_conservative_token_count
 
+        # 1. Output token bounds & parity
         max_output = getattr(settings, "DEFAULT_STREAMING_OUTPUT_TOKENS", 4096)
-        if config and isinstance(config, dict) and "max_output_tokens" in config:
-            if isinstance(config["max_output_tokens"], int) and config["max_output_tokens"] > 0:
-                max_output = config["max_output_tokens"]
+        max_app_output = getattr(settings, "MAX_REQUEST_OUTPUT_TOKENS", 8192)
 
-        exact_tokens = await self.count_tokens(contents=contents, model=model)
+        if config is not None:
+            req_max = None
+            if isinstance(config, dict) and "max_output_tokens" in config:
+                req_max = config["max_output_tokens"]
+            elif hasattr(config, "max_output_tokens") and getattr(config, "max_output_tokens") is not None:
+                req_max = getattr(config, "max_output_tokens")
+            if req_max is not None:
+                if not isinstance(req_max, int) or req_max <= 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid max_output_tokens: must be a positive integer."
+                    )
+                if req_max > max_app_output:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Requested max_output_tokens ({req_max}) exceeds the application maximum limit of {max_app_output}."
+                    )
+                max_output = req_max
+
+        # 2. Input token calculation including system instruction and tools
+        input_texts = self._extract_request_input_components(contents, config)
+        exact_tokens = await self.count_tokens(contents=contents, model=model, config=config)
 
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type="chat_stream",
-            estimated_input_text=contents,
+            estimated_input_text=input_texts,
             exact_input_tokens=exact_tokens,
             user_id=user_id,
             repository_id=repository_id,
             estimated_output_tokens=max_output,
             idempotency_key=idempotency_key,
         )
+
+        call_config = self._ensure_generation_config(config, max_output)
+
+        final_usage_metadata = None
         total_output_chars = 0
         try:
             client = self._get_client()
@@ -397,23 +546,32 @@ class GeminiService:
             response = await client.aio.models.generate_content_stream(
                 model=model,
                 contents=contents,
-                config=config
+                config=call_config
             )
             async for chunk in response:
+                chunk_usage = getattr(chunk, "usage_metadata", None)
+                if chunk_usage:
+                    final_usage_metadata = chunk_usage
                 if chunk.text:
                     total_output_chars += len(chunk.text)
                     yield chunk.text
 
-            completion_tokens = estimate_conservative_token_count("x" * total_output_chars)
-            await reservation.complete(completion_tokens=completion_tokens)
-        except Exception as e:
-            if total_output_chars > 0:
-                completion_tokens = max(1, estimate_conservative_token_count("x" * total_output_chars))
-                await reservation.complete(completion_tokens=completion_tokens)
-            elif is_confirmed_non_billable_error(e):
-                await reservation.release(reason=f"confirmed_non_billable: {type(e).__name__}")
+            # Final authoritative reconciliation
+            if final_usage_metadata:
+                await reservation.complete(usage_metadata=final_usage_metadata)
             else:
-                await reservation.mark_uncertain(reason=f"ambiguous_provider_outcome: {type(e).__name__} - {str(e)[:100]}")
+                logger.warning(
+                    f"generate_content_stream for reservation {reservation.reservation_id} "
+                    f"finished without final usage metadata. Preserving conservative reservation ({max_output} tokens)."
+                )
+                await reservation.complete(completion_tokens=max_output)
+        except Exception as e:
+            if is_confirmed_non_billable_error(e) and total_output_chars == 0:
+                await reservation.release(reason=f"confirmed_non_billable_stream_error: {type(e).__name__}")
+            else:
+                await reservation.mark_uncertain(
+                    reason=f"ambiguous_stream_outcome: {type(e).__name__} after {total_output_chars} chars - {str(e)[:100]}"
+                )
             self._handle_api_error(e)
 
 

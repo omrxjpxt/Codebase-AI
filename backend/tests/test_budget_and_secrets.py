@@ -19,13 +19,14 @@ from app.core.budget_config import (
     estimate_operation_cost,
     calculate_cost_usd,
     resolve_pricing,
+    extract_authoritative_gemini_usage,
     UnknownModelPricingError,
 )
 from app.db.database import AsyncSessionLocal
 from app.models.budget import ApiUsageLedger
 from app.models.chunk import Chunk
 from app.models.repository import Repository
-from app.services.budget_service import BudgetService
+from app.services.budget_service import BudgetService, BudgetReservation
 from app.services.gemini_service import gemini_service
 from app.services.change_set_service import (
     generate_fallback_static_explanation,
@@ -668,7 +669,9 @@ async def test_partial_streaming_failure_records_actual_tokens_generated(db_sess
         assert len(chunks_received) == 2
         assert exc_info.value.status_code in {500, 502, 504}
 
-    # Verify ledger has recorded completed status with actual tokens for yielded text
+    # Under Phase 11.6 conservative budget controls, ambiguous mid-stream network drops
+    # without authoritative final usage metadata MUST mark the reservation uncertain
+    # and retain the estimated cost to prevent budget under-recovery.
     stmt = (
         select(ApiUsageLedger)
         .where(ApiUsageLedger.operation_type == "chat_stream")
@@ -677,9 +680,9 @@ async def test_partial_streaming_failure_records_actual_tokens_generated(db_sess
     res = await db_session.execute(stmt)
     entry = res.scalars().first()
     assert entry is not None
-    assert entry.status == "completed"
-    assert entry.completion_tokens > 0
+    assert entry.status == "uncertain"
     assert entry.actual_cost_usd > 0.0
+    assert entry.actual_cost_usd == entry.estimated_cost_usd
 
 
 def test_kill_switch_active_stops_retries_immediately():
@@ -1204,6 +1207,401 @@ async def test_output_token_reservation_covers_max_permitted_generation(db_sessi
     # Clean up
     await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.operation_type == "output_reservation_test"))
     await db_session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Phase 11.6: Billing Reconciliation & Reservation Integrity Audit Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_thinking_tokens_increase_billable_output_usage(db_session):
+    """
+    Authoritative usage metadata accounting for thinking tokens (thoughts_token_count):
+    Thinking tokens are billed at the candidate/output rate and increase billable output tokens.
+    """
+    raw_usage = {
+        "prompt_token_count": 120,
+        "candidates_token_count": 60,
+        "thoughts_token_count": 90,
+        "total_token_count": 270,
+    }
+    usage = extract_authoritative_gemini_usage(raw_usage)
+    assert usage["is_authoritative"] is True
+    assert usage["input_tokens"] == 120
+    assert usage["candidates_tokens"] == 60
+    assert usage["thoughts_tokens"] == 90
+    assert usage["output_tokens"] == 150  # 60 + 90
+    assert usage["total_tokens"] == 270
+
+    # Pricing calculation check
+    pricing = resolve_pricing("gemini-3.8-flash", prompt_tokens=usage["input_tokens"], completion_tokens=usage["output_tokens"])
+    expected_output_cost = (150 / 1_000_000.0) * 3.75
+    assert abs(pricing.output_cost_usd - expected_output_cost) < 1e-5
+
+
+@pytest.mark.asyncio
+async def test_tool_use_prompt_tokens_and_cached_usage_accounting():
+    """
+    Tool-use prompt tokens are billed at input rate, and cached tokens are accounted
+    for separately under discounted pricing.
+    """
+    raw_usage = {
+        "prompt_token_count": 500,
+        "cached_content_token_count": 200,
+        "tool_use_prompt_token_count": 50,
+        "candidates_token_count": 80,
+        "total_token_count": 630,
+    }
+    usage = extract_authoritative_gemini_usage(raw_usage)
+    assert usage["is_authoritative"] is True
+    assert usage["prompt_tokens"] == 500
+    assert usage["cached_tokens"] == 200
+    assert usage["tool_use_tokens"] == 50
+    assert usage["input_tokens"] == 550  # 500 prompt + 50 tool_use
+    assert usage["output_tokens"] == 80
+    assert usage["total_tokens"] == 630
+
+    # Pricing with cached tokens discount
+    pricing = resolve_pricing(
+        "gemini-3.8-flash",
+        prompt_tokens=usage["input_tokens"],
+        completion_tokens=usage["output_tokens"],
+        cached_tokens=usage["cached_tokens"],
+    )
+    expected_cached = (200 / 1_000_000.0) * 0.1875
+    expected_std_in = (350 / 1_000_000.0) * 0.75
+    expected_out = (80 / 1_000_000.0) * 3.75
+    assert abs(pricing.cached_cost_usd - expected_cached) < 1e-6
+    assert abs(pricing.input_cost_usd - (expected_cached + expected_std_in)) < 1e-5
+    assert abs(pricing.cost_usd - (expected_cached + expected_std_in + expected_out)) < 1e-5
+
+
+@pytest.mark.asyncio
+async def test_streaming_with_missing_or_incomplete_usage_metadata_preserves_reservation(db_session):
+    """
+    When streaming finishes without authoritative usage metadata on any chunk,
+    the service preserves the conservative reservation (DEFAULT_STREAMING_OUTPUT_TOKENS = 4096)
+    and does NOT release budget based solely on visible characters.
+    """
+    class MockChunk:
+        def __init__(self, text):
+            self.text = text
+            self.usage_metadata = None
+
+    async def mock_stream_gen():
+        yield MockChunk("Short response.")
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content_stream = AsyncMock(return_value=mock_stream_gen())
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client):
+        chunks = []
+        async for chunk in gemini_service.generate_content_stream(
+            contents="test prompt",
+            model=settings.CHAT_MODEL,
+        ):
+            chunks.append(chunk)
+
+    stmt = select(ApiUsageLedger).where(ApiUsageLedger.operation_type == "chat_stream").order_by(ApiUsageLedger.created_at.desc())
+    entry = (await db_session.execute(stmt)).scalars().first()
+    assert entry is not None
+    # Conservative output tokens preserved: 4096, NOT the visible word count!
+    assert entry.completion_tokens == getattr(settings, "DEFAULT_STREAMING_OUTPUT_TOKENS", 4096)
+    assert entry.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_streaming_with_authoritative_metadata_reconciles_accurately(db_session):
+    """
+    When streaming yields authoritative usage metadata on the final chunk,
+    the reservation completes using the exact provider-reported tokens (including thinking).
+    """
+    from google.genai import types
+
+    class MockChunk:
+        def __init__(self, text, usage=None):
+            self.text = text
+            self.usage_metadata = usage
+
+    async def mock_stream_gen():
+        yield MockChunk("Streaming chunk 1. ")
+        yield MockChunk("Streaming chunk 2. ", usage=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=80,
+            candidates_token_count=120,
+            thoughts_token_count=60,
+            total_token_count=260,
+        ))
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content_stream = AsyncMock(return_value=mock_stream_gen())
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client):
+        async for _ in gemini_service.generate_content_stream(
+            contents="streaming prompt with meta",
+            model=settings.CHAT_MODEL,
+        ):
+            pass
+
+    stmt = select(ApiUsageLedger).where(ApiUsageLedger.operation_type == "chat_stream").order_by(ApiUsageLedger.created_at.desc())
+    entry = (await db_session.execute(stmt)).scalars().first()
+    assert entry is not None
+    assert entry.prompt_tokens == 80
+    assert entry.completion_tokens == 180  # 120 candidates + 60 thoughts
+    assert entry.total_tokens == 260
+    assert entry.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_missing_or_malformed_usage_metadata_handles_safely():
+    """
+    Missing, empty, or malformed usage metadata fails safe and indicates is_authoritative is False.
+    """
+    res1 = extract_authoritative_gemini_usage(None)
+    assert res1["is_authoritative"] is False
+    assert res1["input_tokens"] == 0
+    assert res1["output_tokens"] == 0
+
+    res2 = extract_authoritative_gemini_usage({})
+    assert res2["is_authoritative"] is False
+
+    res3 = extract_authoritative_gemini_usage("corrupted_string_response")
+    assert res3["is_authoritative"] is False
+
+
+@pytest.mark.asyncio
+async def test_generation_parity_enforces_max_output_tokens_in_provider_config():
+    """
+    Verifies that BudgetService reserved output tokens match max_output_tokens sent to Gemini.
+    Attempts to exceed MAX_REQUEST_OUTPUT_TOKENS (8192) or thinking_budget mismatches fail closed.
+    """
+    mock_client = MagicMock()
+    captured_configs = []
+
+    async def mock_generate(*args, **kwargs):
+        captured_configs.append(kwargs.get("config"))
+        mock_resp = MagicMock()
+        mock_resp.text = "parity response"
+        mock_resp.usage_metadata = MagicMock(prompt_token_count=20, candidates_token_count=50, thoughts_token_count=0, total_token_count=70)
+        return mock_resp
+
+    mock_client.aio.models.generate_content = mock_generate
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client):
+        # 1. Without config: provider config has max_output_tokens = 2048
+        await gemini_service.generate_content(contents="hello parity")
+        assert len(captured_configs) == 1
+        cfg1 = captured_configs[0]
+        assert getattr(cfg1, "max_output_tokens", None) == 2048 or cfg1.get("max_output_tokens") == 2048
+
+        # 2. With valid custom config: provider config has max_output_tokens = 750
+        await gemini_service.generate_content(contents="hello parity custom", config={"max_output_tokens": 750})
+        cfg2 = captured_configs[1]
+        assert cfg2.get("max_output_tokens") == 750
+
+        # 3. Exceeding 8192 fails closed before dispatch
+        with pytest.raises(HTTPException) as exc1:
+            await gemini_service.generate_content(contents="hello over limit", config={"max_output_tokens": 10000})
+        assert exc1.value.status_code == 400
+        assert "exceeds the application maximum limit" in exc1.value.detail
+
+        # 4. thinking_budget exceeding max_output_tokens fails closed
+        with pytest.raises(HTTPException) as exc2:
+            await gemini_service.generate_content(
+                contents="hello thinking mismatch",
+                config={"max_output_tokens": 2000, "thinking_config": {"thinking_budget": 3000}}
+            )
+        assert exc2.value.status_code == 400
+        assert "cannot exceed max_output_tokens" in exc2.value.detail
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_rejects_cross_user_cross_operation_reuse(db_session, test_user_a, test_user_b):
+    """
+    Reusing an idempotency key with a mismatched user_id, operation_type, or model
+    is rejected with HTTP 409 Conflict.
+    """
+    idemp_key = f"scoped-idemp-{uuid.uuid4().hex}"
+    user_a = test_user_a.id
+    user_b = test_user_b.id
+
+    # Initial reservation for User A, text_generation, gemini-3.8-flash
+    res = await BudgetService.reserve_budget(
+        model=settings.CHAT_MODEL,
+        operation_type="text_generation",
+        user_id=user_a,
+        idempotency_key=idemp_key,
+        estimated_output_tokens=200,
+    )
+    assert res.reservation_id is not None
+
+    # 1. Cross-user reuse attempt
+    with pytest.raises(HTTPException) as exc1:
+        await BudgetService.reserve_budget(
+            model=settings.CHAT_MODEL,
+            operation_type="text_generation",
+            user_id=user_b,
+            idempotency_key=idemp_key,
+            estimated_output_tokens=200,
+        )
+    assert exc1.value.status_code == 409
+    assert "already used with different request parameters" in exc1.value.detail
+
+    # 2. Cross-operation reuse attempt
+    with pytest.raises(HTTPException) as exc2:
+        await BudgetService.reserve_budget(
+            model=settings.CHAT_MODEL,
+            operation_type="embedding",
+            user_id=user_a,
+            idempotency_key=idemp_key,
+            estimated_output_tokens=200,
+        )
+    assert exc2.value.status_code == 409
+
+    # 3. Cross-model reuse attempt
+    with pytest.raises(HTTPException) as exc3:
+        await BudgetService.reserve_budget(
+            model="gemini-2.0-flash",
+            operation_type="text_generation",
+            user_id=user_a,
+            idempotency_key=idemp_key,
+            estimated_output_tokens=200,
+        )
+    assert exc3.value.status_code == 409
+
+    # 4. Same user, op, and model succeeds idempotently
+    res_retry = await BudgetService.reserve_budget(
+        model=settings.CHAT_MODEL,
+        operation_type="text_generation",
+        user_id=user_a,
+        idempotency_key=idemp_key,
+        estimated_output_tokens=200,
+    )
+    assert res_retry.reservation_id == res.reservation_id
+
+    # Clean up
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.idempotency_key == idemp_key))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_finalized_or_uncertain_cannot_be_reused_to_bypass_budget(db_session):
+    """
+    When a reservation is marked uncertain (e.g. after a network timeout), reusing
+    the same idempotency key for another call is rejected with 409 Conflict,
+    requiring a fresh idempotency key to prevent unbudgeted duplicate remote calls.
+    """
+    idemp_key = f"uncertain-idemp-{uuid.uuid4().hex}"
+    res = await BudgetService.reserve_budget(
+        model=settings.CHAT_MODEL,
+        operation_type="text_generation",
+        idempotency_key=idemp_key,
+        estimated_output_tokens=300,
+    )
+    await res.mark_uncertain(reason="network_timeout_after_dispatch")
+
+    # Attempt to reuse the uncertain idempotency key
+    with pytest.raises(HTTPException) as exc:
+        await BudgetService.reserve_budget(
+            model=settings.CHAT_MODEL,
+            operation_type="text_generation",
+            idempotency_key=idemp_key,
+            estimated_output_tokens=300,
+        )
+    assert exc.value.status_code == 409
+    assert "has status 'uncertain'" in exc.value.detail
+
+    # Clean up
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.idempotency_key == idemp_key))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_reservation_reconciliation_is_idempotent_at_database_level(db_session):
+    """
+    Database-level reconciliation idempotency:
+    Once completed, release() or mark_uncertain() cannot overwrite actual_cost_usd or zero it out.
+    """
+    res = await BudgetService.reserve_budget(
+        model=settings.CHAT_MODEL,
+        operation_type="reconciliation_idempotency_test",
+        estimated_output_tokens=500,
+    )
+    actual_cost = await res.complete(prompt_tokens=100, completion_tokens=200)
+    assert actual_cost > 0.0
+
+    # Create another BudgetReservation referencing the same DB reservation_id
+    second_handle = BudgetReservation(
+        reservation_id=res.reservation_id,
+        model=res.model,
+        operation_type=res.operation_type,
+        estimated_cost_usd=res.estimated_cost_usd,
+        estimated_tokens=res.estimated_tokens,
+    )
+
+    # Calling release on the second handle must NOT zero out the completed ledger record
+    await second_handle.release(reason="late_error_signal")
+
+    stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == res.reservation_id)
+    entry = (await db_session.execute(stmt)).scalar_one()
+    assert entry.status == "completed"
+    assert entry.actual_cost_usd == actual_cost
+    assert entry.actual_cost_usd > 0.0
+
+    # Calling mark_uncertain on the second handle must NOT change completed status
+    await second_handle.mark_uncertain(reason="late_timeout")
+    entry2 = (await db_session.execute(stmt)).scalar_one()
+    assert entry2.status == "completed"
+
+    # Clean up
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.id == res.reservation_id))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_reconciled_reservations_counted_in_active_spending_caps(db_session):
+    """
+    Administratively reconciled reservations (status='reconciled') are included
+    in get_current_spending daily and monthly totals.
+    """
+    res = await BudgetService.reserve_budget(
+        model=settings.CHAT_MODEL,
+        operation_type="reconciled_spending_test",
+        estimated_output_tokens=500,
+    )
+    await res.mark_uncertain(reason="pending_provider_invoice")
+
+    # Administratively reconcile with confirmed cost of $1.25
+    reconciled = await BudgetService.reconcile_uncertain_reservation(
+        reservation_id=res.reservation_id,
+        confirmed_actual_cost_usd=1.25,
+        note="Verified from Google Cloud billing export",
+    )
+    assert reconciled["status"] == "reconciled"
+    assert reconciled["confirmed_actual_cost_usd"] == 1.25
+
+    # Query spending
+    spending = await BudgetService.get_current_spending(db=db_session)
+    assert spending["daily_spend"] >= 1.25
+    assert spending["monthly_spend"] >= 1.25
+
+    # Clean up
+    await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.id == res.reservation_id))
+    await db_session.commit()
+
+
+def test_context_caching_unused_and_storage_caps_documented():
+    """
+    Verifies that context caching is not used by CodeBase AI, and verifies
+    pricing tiers include documented cached token rates distinct from storage costs.
+    """
+    # Verify no context caching endpoints are active in the service
+    assert not hasattr(gemini_service, "create_cache")
+    assert not hasattr(gemini_service, "get_cache")
+
+    # Verify Gemini 3.8 Flash pricing tier documents separate cached input rates
+    tier = resolve_pricing("gemini-3.8-flash", prompt_tokens=1000).tier
+    assert tier.cached_input_rate_per_1m == 0.1875
+
 
 
 

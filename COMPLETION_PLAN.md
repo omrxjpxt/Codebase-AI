@@ -1412,6 +1412,67 @@ Resolved process-local locking limitations by implementing PostgreSQL transactio
 - [x] **Production Build:** All 11 Next.js routes built cleanly (`npm run build`).
 - [x] **Security Constraints:** Paid provider calls remained completely disabled during testing (mocks only, `AI_SPENDING_KILL_SWITCH = False`). Zero credentials exposed, zero commits or pushes made.
 
+---
+
+## Phase 11.6: Billing Reconciliation & Reservation Integrity Audit (COMPLETED)
+
+### Status: COMPLETED & FULLY VERIFIED (248/248 Tests Passing, Alembic Head `d1e2f3a4b5c6`)
+
+Audited all provider call funnels, eliminated under-accounting of thinking tokens and tool-use prompt tokens, enforced strict parity between reserved output bounds and provider generation configs, protected streaming from visible-character undercharging, validated idempotency key scoping against cross-user/operation reuse, implemented database-level reconciliation idempotency, and integrated reconciled spending into active budget caps:
+
+### 1. Authoritative Gemini Usage Reconciliation
+1. **Comprehensive Metadata Parsing (`extract_authoritative_gemini_usage`):**
+   - Authoritatively parses `prompt_token_count`, `cached_content_token_count`, `tool_use_prompt_token_count`, `candidates_token_count` / `response_token_count`, `thoughts_token_count`, and `total_token_count`.
+   - Billed according to Google GenAI semantics:
+     * Billable Input Tokens = `prompt_token_count + tool_use_prompt_token_count`
+     * Billable Output Tokens = `candidates_token_count + thoughts_token_count` (thinking tokens billed at output rate)
+     * Discrepancies where `total_token_count > input + output` are conservatively attributed to output tokens.
+2. **Conservative Streaming Protection:**
+   - In `gemini_service.generate_content_stream`, collects `chunk.usage_metadata` across stream iterations.
+   - When final provider usage metadata is received, reconciles with exact provider counts.
+   - When stream finishes without authoritative metadata, PRESERVES the conservative reservation (`DEFAULT_STREAMING_OUTPUT_TOKENS` = 4096) and never releases budget based solely on visible streamed characters.
+   - On mid-stream network drops / timeouts, marks the reservation as `uncertain` and retains the estimated cost.
+
+### 2. Reservation & Generation Parity Enforcement
+1. **Explicit `max_output_tokens` Dispatch:**
+   - In both `generate_content` and `generate_content_stream`, `_ensure_generation_config` explicitly sets `max_output_tokens` on every configuration passed to Gemini to match the exact reserved output bound (2048 default for unary, 4096 for streaming, or custom config override).
+   - Guarantees the provider cannot generate billable tokens exceeding the reserved bound.
+2. **Preflight Cap & Thinking Budget Validation:**
+   - Requests specifying `max_output_tokens > 8192` (`MAX_REQUEST_OUTPUT_TOKENS`) fail closed before dispatch (HTTP 400).
+   - Requests specifying `thinking_budget > max_output_tokens` or `thinking_budget > 8192` fail closed before dispatch (HTTP 400).
+3. **Comprehensive Request Payload Token Counting:**
+   - `_extract_request_input_components` gathers `contents`, `config.system_instruction`, and `config.tools`.
+   - `count_tokens` queries `client.aio.models.count_tokens` with `types.CountTokensConfig(system_instruction=..., tools=...)`, falling back to conservative 2.0 chars/token upper bound across all input components.
+
+### 3. Context-Caching Accounting & Policy
+1. **Confirmed Unused Status:**
+   - Verified that CodeBase AI does not use explicit or implicit context caching (`client.aio.caches` is not called).
+2. **Storage vs Output Limit Decoupling:**
+   - Documented in `budget_config.py` that output-token limits (`MAX_REQUEST_OUTPUT_TOKENS`) bound generation and thinking tokens, and do NOT bound context-caching storage costs.
+3. **Discounted Caching Accounting:**
+   - Added `cached_input_rate_per_1m` to `ModelPriceTier` ($0.1875 for Gemini 3.8 Flash promo, $0.375 for standard).
+   - Updated `resolve_pricing` to calculate separate discounted costs for `cached_tokens`.
+
+### 4. Idempotency Key Scoping & Reconciliation Idempotency
+1. **Scope Validation in `reserve_budget`:**
+   - Reusing an `idempotency_key` with a different `user_id`, `model`, or `operation_type` is rejected with HTTP 409 Conflict.
+   - Reusing an `idempotency_key` with status `"uncertain"`, `"released"`, or `"reconciled"` is rejected with HTTP 409 Conflict, requiring a fresh key for retries.
+2. **Database-Level Reconciliation Idempotency:**
+   - `BudgetReservation.complete`, `release`, and `mark_uncertain` verify `entry.status` in PostgreSQL.
+   - Once marked `"completed"` or `"reconciled"`, late `release()` or `mark_uncertain()` calls cannot zero out or alter actual costs.
+3. **Reconciled Spend Accounting:**
+   - Added `"reconciled"` to `active_statuses` in `BudgetService.get_current_spending`.
+   - All daily, monthly, and per-user spending queries include reconciled actual costs.
+
+### 5. Verification Results
+- [x] **Backend Pytest Suite:** **248 / 248 tests passing** in 29.66s across 18 test modules (46 tests in `test_budget_and_secrets.py`, including 11 new Phase 11.6 tests).
+- [x] **Alembic Drift Check:** Zero unmigrated operations (`d1e2f3a4b5c6 (head)`).
+- [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+- [x] **Frontend Lint:** 0 errors (`npm run lint`).
+- [x] **Production Build:** All 11 Next.js routes built cleanly (`npm run build`).
+- [x] **Secret Scanning:** Dual-engine check clean (`scripts/secret_scan.py`, `gitleaks dir` 0 leaks).
+- [x] **Security Constraints:** Paid provider calls remained completely disabled during testing (mocks only, `AI_SPENDING_KILL_SWITCH = False`). Zero credentials exposed, zero commits or pushes made.
+
 
 
 

@@ -39,7 +39,14 @@ from fastapi import HTTPException, status
 #      across diverse codebases, languages, and identifiers.
 #    - Minimum 1 token is reserved for any non-empty string.
 #
-# 5. Asynchronous Billing Disclaimer:
+# 5. Context Caching Policy:
+#    - CodeBase AI does NOT use explicit or implicit context caching.
+#    - Output-token limits (MAX_REQUEST_OUTPUT_TOKENS) strictly bound generation and thinking tokens,
+#      and do NOT bound context-caching storage costs.
+#    - If context caching is enabled in the future, cached input tokens and time-based cache storage
+#      must be accounted for separately under Google GenAI caching rates.
+#
+# 6. Asynchronous Billing Disclaimer:
 #    - Application-side spending caps and kill switches provide defensive, preemptive
 #      cost control. They do NOT guarantee that provider-side invoices will never exceed
 #      a threshold, because upstream billing APIs and metrics can experience asynchronous
@@ -60,6 +67,7 @@ class ModelPriceTier:
     source: str
     pricing_version: str
     notes: str = ""
+    cached_input_rate_per_1m: Optional[float] = None
 
     def is_active_at(self, dt: datetime) -> bool:
         """Checks if this pricing tier is active at the given UTC datetime."""
@@ -77,6 +85,7 @@ class CostCalculationResult:
     input_cost_usd: float
     output_cost_usd: float
     tier: ModelPriceTier
+    cached_cost_usd: float = 0.0
 
 
 class UnknownModelPricingError(HTTPException):
@@ -92,12 +101,12 @@ class UnknownModelPricingError(HTTPException):
 
 
 # Central Catalogue of Model Pricing Tiers
-# Central Catalogue of Model Pricing Tiers
 MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
     # --------------------------------------------------------------------------
     # 1. Gemini 3.8 Flash (Active Production LLM)
     # Announced & Released Sept 2, 2026.
     # Promotional period through Dec 31, 2026: $0.75 / $3.75 per 1M tokens
+    # Cached input tokens: $0.1875 per 1M tokens
     # --------------------------------------------------------------------------
     ModelPriceTier(
         model_id="gemini-3.8-flash",
@@ -111,10 +120,12 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-3.8-flash:2026-promo-v1",
         notes="Official Google GenAI Gemini 3.8 Flash promotional paid pricing announced Sept 2, 2026 through Dec 31, 2026.",
+        cached_input_rate_per_1m=0.1875,
     ),
     # --------------------------------------------------------------------------
     # 2. Gemini 3.8 Flash (Active Production LLM - Effective Jan 1, 2027)
     # Rate starting Jan 1, 2027: $1.50 / $7.50 per 1M tokens
+    # Cached input tokens: $0.375 per 1M tokens
     # --------------------------------------------------------------------------
     ModelPriceTier(
         model_id="gemini-3.8-flash",
@@ -128,6 +139,7 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-3.8-flash:2027-standard-v1",
         notes="Official Google GenAI Gemini 3.8 Flash standard paid pricing starting Jan 1, 2027.",
+        cached_input_rate_per_1m=0.375,
     ),
     # --------------------------------------------------------------------------
     # 3. Gemini Embedding 2 (Standard Request Mode — used by client.aio.models.embed_content)
@@ -300,22 +312,123 @@ def get_model_pricing_tier(
     )
 
 
+def extract_authoritative_gemini_usage(usage_meta: Any) -> Dict[str, Any]:
+    """
+    Authoritatively extracts billable token counts from Gemini provider usage metadata.
+    Handles Pydantic types (GenerateContentResponseUsageMetadata), dict representations,
+    and raw SDK response objects.
+
+    Fields extracted:
+    - prompt_token_count (total input tokens in prompt, including any cached tokens)
+    - cached_content_token_count (subset of prompt served from cache)
+    - tool_use_prompt_token_count (input tokens from tool call executions fed back to model)
+    - candidates_token_count / response_token_count (output tokens generated in response)
+    - thoughts_token_count (reasoning/thinking tokens, billed at output token rate)
+    - total_token_count (authoritative total reported by provider: prompt + candidates + tool_use + thoughts)
+
+    Billing Semantics (Google GenAI):
+    - Billable Input Tokens = prompt_token_count + tool_use_prompt_token_count
+    - Billable Output Tokens = candidates_token_count + thoughts_token_count
+    - If total_token_count exceeds (billable_input + billable_output), any discrepancy
+      is conservatively attributed to billable output tokens.
+    """
+    if usage_meta is None:
+        return {
+            "is_authoritative": False,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "candidates_tokens": 0,
+            "thoughts_tokens": 0,
+            "tool_use_tokens": 0,
+        }
+
+    def _get_val(attr_names: List[str]) -> Optional[int]:
+        for name in attr_names:
+            val = None
+            if isinstance(usage_meta, dict):
+                val = usage_meta.get(name)
+            elif hasattr(usage_meta, name):
+                val = getattr(usage_meta, name)
+            if val is not None and isinstance(val, (int, float)):
+                try:
+                    return max(0, int(val))
+                except (ValueError, TypeError):
+                    pass
+        return None
+
+    raw_prompt = _get_val(["prompt_token_count", "promptTokenCount"])
+    raw_cached = _get_val(["cached_content_token_count", "cachedContentTokenCount"])
+    raw_tool_use = _get_val(["tool_use_prompt_token_count", "toolUsePromptTokenCount"])
+    raw_candidates = _get_val(
+        ["candidates_token_count", "candidatesTokenCount", "response_token_count", "responseTokenCount"]
+    )
+    raw_thoughts = _get_val(["thoughts_token_count", "thoughtsTokenCount"])
+    raw_total = _get_val(["total_token_count", "totalTokenCount"])
+
+    is_authoritative = any(v is not None for v in (raw_prompt, raw_candidates, raw_total, raw_thoughts))
+
+    prompt_tokens = raw_prompt or 0
+    cached_tokens = raw_cached or 0
+    tool_use_tokens = raw_tool_use or 0
+    candidates_tokens = raw_candidates or 0
+    thoughts_tokens = raw_thoughts or 0
+    total_tokens = raw_total or 0
+
+    billable_input = prompt_tokens + tool_use_tokens
+    billable_output = candidates_tokens + thoughts_tokens
+
+    # Discrepancy reconciliation with authoritative total_token_count
+    if raw_total is not None and total_tokens > (billable_input + billable_output):
+        discrepancy = total_tokens - (billable_input + billable_output)
+        billable_output += discrepancy
+    elif raw_candidates is None and raw_thoughts is None and raw_total is not None and total_tokens >= billable_input:
+        billable_output = total_tokens - billable_input
+
+    computed_total = max(total_tokens, billable_input + billable_output)
+
+    return {
+        "is_authoritative": is_authoritative,
+        "input_tokens": billable_input,
+        "output_tokens": billable_output,
+        "total_tokens": computed_total,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "candidates_tokens": candidates_tokens,
+        "thoughts_tokens": thoughts_tokens,
+        "tool_use_tokens": tool_use_tokens,
+    }
+
+
 def resolve_pricing(
     model_name: str,
     prompt_tokens: int,
     completion_tokens: int = 0,
     as_of: Optional[datetime] = None,
-    api_mode: str = "standard"
+    api_mode: str = "standard",
+    cached_tokens: int = 0,
 ) -> CostCalculationResult:
     """
     Calculates cost and returns full pricing metadata including active tier and pricing version.
+    Accounts for cached prompt tokens at discounted rate when applicable.
     Fails closed with UnknownModelPricingError if the model is uncatalogued.
     """
     tier = get_model_pricing_tier(model_name, as_of=as_of, api_mode=api_mode)
     p_tokens = max(0, int(prompt_tokens))
     c_tokens = max(0, int(completion_tokens))
+    cache_count = min(p_tokens, max(0, int(cached_tokens)))
 
-    input_cost = (p_tokens / 1_000_000.0) * tier.input_rate_per_1m
+    if cache_count > 0 and tier.cached_input_rate_per_1m is not None:
+        cached_cost = (cache_count / 1_000_000.0) * tier.cached_input_rate_per_1m
+        standard_input_tokens = p_tokens - cache_count
+        standard_input_cost = (standard_input_tokens / 1_000_000.0) * tier.input_rate_per_1m
+        input_cost = cached_cost + standard_input_cost
+    else:
+        cached_cost = 0.0
+        input_cost = (p_tokens / 1_000_000.0) * tier.input_rate_per_1m
+
     output_cost = (c_tokens / 1_000_000.0) * tier.output_rate_per_1m
     total_cost = round(input_cost + output_cost, 6)
 
@@ -324,7 +437,8 @@ def resolve_pricing(
         pricing_version=tier.pricing_version,
         input_cost_usd=round(input_cost, 6),
         output_cost_usd=round(output_cost, 6),
-        tier=tier
+        tier=tier,
+        cached_cost_usd=round(cached_cost, 6),
     )
 
 
