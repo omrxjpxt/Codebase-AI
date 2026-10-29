@@ -13,6 +13,40 @@ from app.db.database import AsyncSessionLocal
 logger = logging.getLogger(__name__)
 
 
+def is_confirmed_non_billable_error(exc: Exception) -> bool:
+    """
+    Distinguishes confirmed non-billable provider errors from ambiguous outcomes
+    where a request might have completed remotely or incurred provider cost.
+
+    Confirmed non-billable (safe to release to $0.00):
+    - Client-side validation errors / missing keys (ValueError, TypeError before dispatch)
+    - Local HTTPExceptions (kill switch 503, local budget cap 429, payload limits)
+    - Upstream APIError with codes 400, 401, 403, 429 (rejected at gateway before generation)
+
+    Ambiguous / Uncertain (MUST retain estimated cost to prevent budget overrun):
+    - Network timeouts (httpx.TimeoutException, asyncio.TimeoutError)
+    - Transport drops / broken pipes (httpx.NetworkError)
+    - Server-side 500, 502, 503, 504 errors where partial completion or billing may have occurred
+    - Any unhandled exception during or after request dispatch
+    """
+    import httpx
+    import asyncio
+    if isinstance(exc, (ValueError, TypeError)):
+        return True
+    if isinstance(exc, HTTPException):
+        return True
+    # Provider-level gateway rejections before token generation
+    if hasattr(exc, "code") and isinstance(getattr(exc, "code"), int):
+        code = getattr(exc, "code")
+        if code in {400, 401, 403, 429}:
+            return True
+        return False
+    # Timeouts and network errors after dispatch have unknown remote completion state
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, asyncio.TimeoutError)):
+        return False
+    return False
+
+
 class BudgetReservation:
     def __init__(
         self,
@@ -67,8 +101,35 @@ class BudgetReservation:
                 )
         return actual_cost
 
-    async def release(self, reason: str = "failed") -> None:
-        """Releases the reserved budget back to the pool if an operation fails or is aborted."""
+    async def mark_uncertain(self, reason: str = "ambiguous_failure") -> float:
+        """
+        Marks reservation as uncertain when a remote call times out or encounters
+        an ambiguous network/server error where provider execution cannot be ruled out.
+        Retains estimated_cost_usd to prevent budget overrun.
+        """
+        if self.is_resolved:
+            return 0.0
+        self.is_resolved = True
+
+        async with AsyncSessionLocal() as db:
+            stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
+            entry = (await db.execute(stmt)).scalar_one_or_none()
+            if entry:
+                entry.status = "uncertain"
+                entry.actual_cost_usd = self.estimated_cost_usd
+                await db.commit()
+                logger.warning(
+                    f"Budget reservation {self.reservation_id} marked UNCERTAIN ({reason}): "
+                    f"Retaining estimated cost ${self.estimated_cost_usd:.6f} USD against budget."
+                )
+        return self.estimated_cost_usd
+
+    async def release(self, reason: str = "confirmed_non_billable") -> None:
+        """
+        Releases the reserved budget back to the pool ONLY for confirmed non-billable
+        errors (e.g. failure before dispatch, HTTP 400/401/403/429 rejections).
+        Zeroes out actual_cost_usd and marks status as 'released'.
+        """
         if self.is_resolved:
             return
         self.is_resolved = True
@@ -77,10 +138,10 @@ class BudgetReservation:
             stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
             entry = (await db.execute(stmt)).scalar_one_or_none()
             if entry:
-                entry.status = "released" if reason == "aborted" else "failed"
+                entry.status = "released"
                 entry.actual_cost_usd = 0.0
                 await db.commit()
-                logger.info(f"Budget reservation {self.reservation_id} released ({reason}).")
+                logger.info(f"Budget reservation {self.reservation_id} released ({reason}): cost set to 0.0.")
 
 
 class BudgetService:
@@ -99,15 +160,16 @@ class BudgetService:
         start_of_day, start_of_month = cls._get_time_boundaries()
 
         async with AsyncSessionLocal() as db:
-            # Active or completed spending condition
-            active_statuses = ("completed", "reserved")
+            # Active spending condition: completed, active reserved, and uncertain remote outcomes
+            active_statuses = ("completed", "reserved", "uncertain")
 
-            # 1. Daily global spend (actual for completed, estimated for reserved)
+            # 1. Daily global spend (actual for completed or uncertain, estimated for reserved)
             daily_stmt = select(
                 func.coalesce(
                     func.sum(
                         case(
                             (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
+                            (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
                             else_=ApiUsageLedger.estimated_cost_usd,
                         )
                     ),
@@ -125,6 +187,7 @@ class BudgetService:
                     func.sum(
                         case(
                             (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
+                            (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
                             else_=ApiUsageLedger.estimated_cost_usd,
                         )
                     ),
@@ -144,6 +207,7 @@ class BudgetService:
                         func.sum(
                             case(
                                 (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
                                 else_=ApiUsageLedger.estimated_cost_usd,
                             )
                         ),
@@ -156,10 +220,24 @@ class BudgetService:
                 )
                 user_daily_spend = float((await db.execute(user_stmt)).scalar() or 0.0)
 
+            # 4. Uncertain reservations query (held estimated spend)
+            uncertain_stmt = select(
+                func.coalesce(func.sum(ApiUsageLedger.actual_cost_usd), 0.0),
+                func.count(ApiUsageLedger.id),
+            ).where(
+                ApiUsageLedger.created_at >= start_of_day,
+                ApiUsageLedger.status == "uncertain",
+            )
+            uncertain_res = (await db.execute(uncertain_stmt)).one_or_none()
+            uncertain_spend = float(uncertain_res[0]) if uncertain_res else 0.0
+            uncertain_count = int(uncertain_res[1]) if uncertain_res else 0
+
             return {
                 "daily_spend": daily_spend,
                 "monthly_spend": monthly_spend,
                 "user_daily_spend": user_daily_spend,
+                "uncertain_spend": uncertain_spend,
+                "uncertain_count": uncertain_count,
             }
 
     @classmethod
@@ -306,11 +384,19 @@ class BudgetService:
                 "remaining_usd": max(0.0, round(monthly_limit - spending["monthly_spend"], 4)),
                 "usage_percent": round(monthly_pct, 1),
             },
+            "uncertain_reservations": {
+                "count": spending.get("uncertain_count", 0),
+                "retained_cost_usd": round(spending.get("uncertain_spend", 0.0), 4),
+                "policy": (
+                    "Uncertain outcomes retain estimated cost against caps until administratively reconciled "
+                    "against provider billing data."
+                ),
+            },
             "kill_switch_active": kill_switch,
             "alert_tier": alert_tier,
             "disclaimer": (
                 "Spending metrics are application-enforced estimates based on documented Google GenAI rates. "
-                "Provider dashboards may reflect asynchronous adjustments."
+                "Provider dashboards may reflect asynchronous adjustments or billing delays."
             ),
         }
 
@@ -324,4 +410,45 @@ class BudgetService:
             }
 
         return summary
+
+    @classmethod
+    async def reconcile_uncertain_reservation(
+        cls,
+        reservation_id: uuid.UUID,
+        confirmed_actual_cost_usd: float = 0.0,
+        release_if_unbilled: bool = False,
+        note: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Administratively reconciles an uncertain or hung reservation with verified provider billing.
+        Updates ledger entry status to 'reconciled' (or 'released' if release_if_unbilled)
+        and sets actual_cost_usd to confirmed_actual_cost_usd.
+        """
+        async with AsyncSessionLocal() as db:
+            entry = await db.get(ApiUsageLedger, reservation_id)
+            if not entry:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Ledger reservation {reservation_id} not found."
+                )
+
+            new_status = "released" if (release_if_unbilled and confirmed_actual_cost_usd == 0.0) else "reconciled"
+            old_status = entry.status
+            entry.status = new_status
+            entry.actual_cost_usd = max(0.0, confirmed_actual_cost_usd)
+            entry.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+
+            logger.info(
+                f"Ledger reservation {reservation_id} reconciled: {old_status} -> {new_status}, "
+                f"cost=${entry.actual_cost_usd:.6f}, note={note}"
+            )
+            return {
+                "reservation_id": str(reservation_id),
+                "previous_status": old_status,
+                "status": new_status,
+                "confirmed_actual_cost_usd": entry.actual_cost_usd,
+                "note": note,
+            }
+
 

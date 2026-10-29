@@ -247,8 +247,8 @@ async def test_concurrent_reservations_prevent_budget_overrun(db_session):
 @pytest.mark.asyncio
 async def test_failed_provider_call_releases_reservation(db_session):
     """
-    When a provider call fails, its reservation status is marked 'failed'
-    and actual_cost_usd is set to 0.0 to release unused budget.
+    Under Phase 11.3 reconciliation, an ambiguous provider failure (like 503 internal error)
+    does not release to zero cost; it is marked 'uncertain' and holds estimated cost.
     """
     from unittest.mock import AsyncMock
     mock_client = MagicMock()
@@ -259,7 +259,7 @@ async def test_failed_provider_call_releases_reservation(db_session):
             await gemini_service.generate_content("test failure handling")
         assert exc_info.value.status_code == 500
 
-    # Verify that the last reservation for 'chat' was marked 'failed'
+    # Verify that the reservation was marked 'uncertain' and retained estimated cost
     async with AsyncSessionLocal() as session:
         stmt = (
             select(ApiUsageLedger)
@@ -269,8 +269,9 @@ async def test_failed_provider_call_releases_reservation(db_session):
         )
         ledger_entry = (await session.execute(stmt)).scalar_one_or_none()
         assert ledger_entry is not None
-        assert ledger_entry.status == "failed"
-        assert ledger_entry.actual_cost_usd == 0.0
+        assert ledger_entry.status == "uncertain"
+        assert ledger_entry.actual_cost_usd == ledger_entry.estimated_cost_usd
+        assert ledger_entry.actual_cost_usd > 0.0
 
         # Clean up
         await session.delete(ledger_entry)
@@ -448,3 +449,332 @@ async def test_budget_summary_and_pricing_endpoints(client, auth_headers_a):
     assert pricing_data["provider"] == "google_genai"
     assert "pricing" in pricing_data
     assert "limits" in pricing_data
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase 11.3: Cost Reconciliation & Ambiguous Provider Outcome Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_failure_before_dispatch_releases_reservation_at_zero_cost(db_session):
+    """
+    Client-side validation error or pre-dispatch exception must release
+    the reservation at zero cost.
+    """
+    pre_spend = (await BudgetService.get_current_spending())["daily_spend"]
+
+    with patch.object(
+        gemini_service,
+        "_generate_content_raw",
+        side_effect=ValueError("Invalid input structure before dispatch")
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await gemini_service.generate_content(
+                contents="test query",
+                model=settings.CHAT_MODEL,
+                operation_type="unit_test_pre_dispatch",
+            )
+        assert exc_info.value.status_code == 500
+
+    # Verify latest ledger entry was released with zero cost
+    stmt = (
+        select(ApiUsageLedger)
+        .where(ApiUsageLedger.operation_type == "unit_test_pre_dispatch")
+        .order_by(ApiUsageLedger.created_at.desc())
+    )
+    res = await db_session.execute(stmt)
+    entry = res.scalars().first()
+    assert entry is not None
+    assert entry.status == "released"
+    assert entry.actual_cost_usd == 0.0
+
+    post_spend = (await BudgetService.get_current_spending())["daily_spend"]
+    assert abs(post_spend - pre_spend) < 1e-6
+
+
+@pytest.mark.asyncio
+async def test_confirmed_non_billable_provider_error_releases_reservation(db_session):
+    """
+    Confirmed provider rejections (400, 401, 403, 429) do not generate billed
+    completion tokens and must release reservations at zero cost.
+    """
+    import httpx
+    from google.genai.errors import APIError
+
+    pre_spend = (await BudgetService.get_current_spending())["daily_spend"]
+
+    with patch.object(
+        gemini_service,
+        "_generate_content_raw",
+        side_effect=APIError(400, "INVALID_ARGUMENT: Bad token sequence")
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await gemini_service.generate_content(
+                contents="test invalid query",
+                model=settings.CHAT_MODEL,
+                operation_type="unit_test_400_rejection",
+            )
+        assert exc_info.value.status_code == 502
+        assert "400" in exc_info.value.detail
+
+    stmt = (
+        select(ApiUsageLedger)
+        .where(ApiUsageLedger.operation_type == "unit_test_400_rejection")
+        .order_by(ApiUsageLedger.created_at.desc())
+    )
+    res = await db_session.execute(stmt)
+    entry = res.scalars().first()
+    assert entry is not None
+    assert entry.status == "released"
+    assert entry.actual_cost_usd == 0.0
+
+    post_spend = (await BudgetService.get_current_spending())["daily_spend"]
+    assert abs(post_spend - pre_spend) < 1e-6
+
+
+@pytest.mark.asyncio
+async def test_timeout_with_unknown_provider_outcome_retains_estimated_cost(db_session):
+    """
+    When an HTTP timeout occurs post-dispatch, the provider may have completed
+    execution and recorded billable tokens remotely. The reservation MUST NOT
+    be released to zero; it must be marked 'uncertain' and hold estimated cost.
+    """
+    import httpx
+
+    with patch.object(
+        gemini_service,
+        "_generate_content_raw",
+        side_effect=httpx.ReadTimeout("Remote connection timed out after 30s")
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await gemini_service.generate_content(
+                contents="large query triggering timeout",
+                model=settings.CHAT_MODEL,
+                operation_type="unit_test_timeout_uncertain",
+            )
+        assert exc_info.value.status_code == 504
+
+    stmt = (
+        select(ApiUsageLedger)
+        .where(ApiUsageLedger.operation_type == "unit_test_timeout_uncertain")
+        .order_by(ApiUsageLedger.created_at.desc())
+    )
+    res = await db_session.execute(stmt)
+    entry = res.scalars().first()
+    assert entry is not None
+    assert entry.status == "uncertain"
+    # Cost must be retained as the estimated cost rather than 0.0
+    assert entry.actual_cost_usd == entry.estimated_cost_usd
+    assert entry.actual_cost_usd > 0.0
+
+    # Ensure get_current_spending reflects the uncertain spend
+    spending = await BudgetService.get_current_spending()
+    assert spending["uncertain_count"] >= 1
+    assert spending["uncertain_spend"] >= entry.actual_cost_usd
+
+
+@pytest.mark.asyncio
+async def test_uncertain_reservation_blocks_subsequent_request_when_budget_cap_reached(db_session):
+    """
+    Uncertain reservations must count against the daily budget cap, preventing
+    a loophole where timed-out requests bypass financial controls.
+    """
+    # Create an artificial uncertain reservation reaching the daily budget ($10.00)
+    fake_id = uuid.uuid4()
+    huge_uncertain_entry = ApiUsageLedger(
+        id=fake_id,
+        user_id=None,
+        repository_id=None,
+        provider="gemini",
+        model=settings.CHAT_MODEL,
+        operation_type="unit_test_simulated_uncertain_overage",
+        status="uncertain",
+        prompt_tokens=50000,
+        completion_tokens=20000,
+        total_tokens=70000,
+        estimated_cost_usd=10.00,
+        actual_cost_usd=10.00,
+        created_at=datetime.now(timezone.utc),
+    )
+    db_session.add(huge_uncertain_entry)
+    await db_session.commit()
+
+    try:
+        # A new request costing ~$0.0004 should fail because $10.00 + cost > $10.00
+        with pytest.raises(HTTPException) as exc_info:
+            await BudgetService.reserve_budget(
+                model=settings.CHAT_MODEL,
+                operation_type="test_blocked_by_uncertain",
+                estimated_input_text="A" * 5000,
+                estimated_output_tokens=1000,
+            )
+        assert exc_info.value.status_code == 429
+        assert "Daily AI budget exhausted" in exc_info.value.detail
+    finally:
+        await db_session.delete(huge_uncertain_entry)
+        await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_partial_streaming_failure_records_actual_tokens_generated(db_session):
+    """
+    When streaming fails mid-generation after yielding chunks, the service
+    records actual tokens generated up to that point rather than releasing to $0.
+    """
+    import httpx
+
+    class MockChunk:
+        def __init__(self, text):
+            self.text = text
+
+    async def mock_stream_generator():
+        yield MockChunk("Chunk 1: Initializing response. ")
+        yield MockChunk("Chunk 2: Detailed architecture insight. ")
+        raise httpx.RemoteProtocolError("Connection broken by peer mid-stream")
+
+    async def mock_generate_stream(*args, **kwargs):
+        return mock_stream_generator()
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content_stream = mock_generate_stream
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client):
+        chunks_received = []
+        with pytest.raises(HTTPException) as exc_info:
+            async for chunk in gemini_service.generate_content_stream(
+                contents="streaming prompt",
+                model=settings.CHAT_MODEL,
+            ):
+                chunks_received.append(chunk)
+
+        assert len(chunks_received) == 2
+        assert exc_info.value.status_code in {500, 502, 504}
+
+    # Verify ledger has recorded completed status with actual tokens for yielded text
+    stmt = (
+        select(ApiUsageLedger)
+        .where(ApiUsageLedger.operation_type == "chat_stream")
+        .order_by(ApiUsageLedger.created_at.desc())
+    )
+    res = await db_session.execute(stmt)
+    entry = res.scalars().first()
+    assert entry is not None
+    assert entry.status == "completed"
+    assert entry.completion_tokens > 0
+    assert entry.actual_cost_usd > 0.0
+
+
+def test_kill_switch_active_stops_retries_immediately():
+    """
+    When the kill switch is active, is_retryable_gemini_error returns False
+    and _generate_content_raw raises 503 immediately without making provider calls.
+    """
+    from google.genai.errors import APIError
+    from app.services.gemini_service import is_retryable_gemini_error
+
+    # Normal state: 503 is retryable
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False):
+        assert is_retryable_gemini_error(APIError(503, "Service unavailable")) is True
+
+    # Kill switch state: retry is forbidden
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", True):
+        assert is_retryable_gemini_error(APIError(503, "Service unavailable")) is False
+
+        # Attempting raw generate call raises 503
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                gemini_service._generate_content_raw(
+                    contents="test",
+                    model=settings.CHAT_MODEL
+                )
+            )
+        assert exc_info.value.status_code == 503
+        assert "emergency kill switch" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_admin_reconcile_uncertain_reservation_endpoint(client, auth_headers_a, db_session):
+    """
+    Administrative endpoint POST /budget/reconcile/{reservation_id} allows
+    reconciling uncertain entries with verified provider invoices.
+    """
+    entry_id = uuid.uuid4()
+    uncertain_entry = ApiUsageLedger(
+        id=entry_id,
+        user_id=None,
+        repository_id=None,
+        provider="gemini",
+        model=settings.CHAT_MODEL,
+        operation_type="unit_test_admin_reconcile",
+        status="uncertain",
+        prompt_tokens=1000,
+        completion_tokens=500,
+        total_tokens=1500,
+        estimated_cost_usd=0.05,
+        actual_cost_usd=0.05,
+        created_at=datetime.now(timezone.utc),
+    )
+    db_session.add(uncertain_entry)
+    await db_session.commit()
+
+    try:
+        # 1. Reconcile with verified actual cost
+        resp = await client.post(
+            f"/budget/reconcile/{entry_id}",
+            json={
+                "confirmed_actual_cost_usd": 0.035,
+                "release_if_unbilled": False,
+                "note": "Reconciled against Google Cloud invoice #12345",
+            },
+            headers=auth_headers_a,
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "reconciled"
+        assert abs(data["confirmed_actual_cost_usd"] - 0.035) < 1e-6
+
+        # 2. Reconcile with release_if_unbilled
+        resp2 = await client.post(
+            f"/budget/reconcile/{entry_id}",
+            json={
+                "confirmed_actual_cost_usd": 0.0,
+                "release_if_unbilled": True,
+                "note": "Provider confirmed request dropped before execution",
+            },
+            headers=auth_headers_a,
+        )
+        assert resp2.status_code == 200
+        data2 = resp2.json()
+        assert data2["status"] == "released"
+        assert data2["confirmed_actual_cost_usd"] == 0.0
+    finally:
+        await db_session.delete(uncertain_entry)
+        await db_session.commit()
+
+
+def test_secret_scan_cli_modes_execute_cleanly():
+    """
+    Verify scripts/secret_scan.py --check-repo and --range modes run properly.
+    """
+    scan_script = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "secret_scan.py")
+    )
+
+    # 1. Check repo structure
+    repo_res = subprocess.run(
+        [sys.executable, scan_script, "--check-repo"],
+        cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
+        capture_output=True,
+        text=True,
+    )
+    assert repo_res.returncode == 0, f"--check-repo failed: {repo_res.stderr}\n{repo_res.stdout}"
+
+    # 2. Check git range
+    range_res = subprocess.run(
+        [sys.executable, scan_script, "--range", "HEAD~1...HEAD"],
+        cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
+        capture_output=True,
+        text=True,
+    )
+    assert range_res.returncode == 0, f"--range failed: {range_res.stderr}\n{range_res.stdout}"
+

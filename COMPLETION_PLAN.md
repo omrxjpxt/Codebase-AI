@@ -1254,6 +1254,59 @@ Established two independent, defense-in-depth safety layers to completely elimin
 - [x] **Alembic Head:** `8b4e2f91a5c2` (zero schema drift).
 - [x] **Strict GitHub Safety:** Read-only operations preserved; zero automated PR comments or commits.
 
+---
+
+## Phase 11.3: Close Remaining Security and Cost-Control Gaps (COMPLETED)
+
+### Status: COMPLETED & FULLY VERIFIED (224/224 Tests Passing)
+
+Resolved all remaining security, CI integrity, provider cost reconciliation, and spending configuration gaps identified during operational testing:
+
+### 1. Secret-Scanning CI Hardening
+1. **Immutable Full Commit SHAs:**
+   - Updated `.github/workflows/secret-scanning.yml` to replace mutable third-party Action tags with verified, official full-length commit SHAs:
+     - `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (# v4.2.2)
+     - `actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38` (# v5.4.0)
+   - Verified upstream tag commits directly via `git ls-remote https://github.com/actions/checkout` and `actions/setup-python`.
+2. **Binary Integrity Verification:**
+   - Hardened Gitleaks v8.30.1 binary installation in CI with official SHA-256 checksum verification (`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`).
+3. **Dual-Engine Repository & Range Scans:**
+   - Extended `scripts/secret_scan.py` with `--range` (scans diff ranges on pull requests) and `--check-repo` (verifies no `.env`, `.pem`, or `.dump` files are tracked).
+   - Validated that CI fails closed on any scanning failure without printing secret values or tokens.
+
+### 2. API Cost Reconciliation & Ambiguous Provider Outcome Accounting
+1. **Distinction Between Non-Billable & Ambiguous Failures:**
+   - Added `is_confirmed_non_billable_error(exc)` in `backend/app/services/budget_service.py`:
+     - Confirmed non-billable provider errors (400 Invalid Argument, 401 Unauthenticated, 403 Forbidden, 429 Resource Exhausted) and pre-dispatch exceptions release reservations at `$0.00` (`status = "released"`).
+     - Ambiguous outcomes (timeouts `httpx.TimeoutException`, network drops, server 500/502/503/504) where provider execution may have completed remotely are marked as `status = "uncertain"` and retain `actual_cost_usd = estimated_cost_usd`.
+2. **Hard Spending Limit Protection Against Ambiguous Leaks:**
+   - `BudgetService.get_current_spending()` counts `"uncertain"` reservations towards daily ($10.00) and monthly ($50.00) hard spending caps, ensuring timed-out requests cannot be retried in a loop to bypass budgets.
+   - Added `uncertain_reservations` metrics to `GET /budget/summary`.
+3. **Safe Administrative Reconciliation:**
+   - Implemented `BudgetService.reconcile_uncertain_reservation()` and exposed administrative endpoint `POST /budget/reconcile/{reservation_id}` to resolve uncertain entries against verified provider billing data or release them if unbilled.
+4. **Retry Circuit Breaker & Concurrency Protection:**
+   - Tenacity retry handler in `backend/app/services/gemini_service.py` checks `AI_SPENDING_KILL_SWITCH` before every attempt and aborts immediately if enabled.
+   - Partial streaming failures record actual tokens generated from yielded chunks rather than releasing to `$0.00`.
+
+### 3. Spending & Pricing Configuration Verification
+1. **Verified Provider Pricing:**
+   - Updated `backend/app/core/budget_config.py` with verified Google GenAI rates (`gemini-2.0-flash`/`gemini-1.5-flash`: $0.075/$0.30 per 1M tokens, embeddings: $0.02 per 1M tokens).
+2. **Documented Estimation Assumptions & Edge Cases:**
+   - Documented 3.8 chars/token ratio with safety margin, minimum 1 token per non-empty string.
+   - Explicitly documented un-reconcilable edge cases (client stream aborts mid-flight, upstream timeouts).
+   - Added explicit disclaimer that application-side limits provide defensive preemptive bounds but provider-side invoices remain subject to asynchronous reporting delays.
+
+### 4. Verification Results
+- [x] **Backend Test Suite:** **224 / 224 tests passing** in 28.78s across 18 test modules (including 8 new Phase 11.3 regression tests in `test_budget_and_secrets.py`).
+- [x] **TypeScript Validation:** **0 errors** (`npx tsc --noEmit`).
+- [x] **Frontend Lint:** **0 errors** (`npm run lint`).
+- [x] **Production Build:** **11 / 11 routes built successfully** (`npm run build`).
+- [x] **Working Tree Secret Scan:** **0 leaks found** (`gitleaks dir`).
+- [x] **Git History Scan:** **0 leaks found across 50 commits** (`gitleaks git`).
+- [x] **CLI Script Modes:** `scripts/secret_scan.py --check-repo` and `--range` verified clean.
+- [x] **Safe Constraints Preserved:** Zero credentials exposed, zero commits or pushes made, read-only external GitHub interaction maintained.
+
+
 
 
 

@@ -111,27 +111,31 @@ def scan_diff_lines(diff_text: str) -> List[Tuple[str, int, str]]:
 
     return findings
 
+def check_forbidden_files(files: List[str], context: str = "staged changes") -> int:
+    forbidden_files = []
+    for f in files:
+        basename = os.path.basename(f)
+        if basename in (".env", ".env.local", "backend.env") or f.endswith(".dump") or f.endswith(".pem"):
+            if not f.endswith(".example"):
+                forbidden_files.append(f)
+
+    if forbidden_files:
+        print(f"\n[!] SECURITY VIOLATION: The following sensitive files must not be committed to Git ({context}):")
+        for f in forbidden_files:
+            print(f"    - {f}")
+        print("Please unstage or remove them and ensure they are added to .gitignore.\n")
+        return 1
+    return 0
+
 def scan_staged() -> int:
     """Scans currently staged git changes."""
-    # Check if any sensitive env or dump files are being staged directly
     cmd_files = ["git", "diff", "--cached", "--name-only"]
     res_files = subprocess.run(cmd_files, capture_output=True, text=True)
     if res_files.returncode != 0:
         print("[!] ERROR: Failed to query staged files from git.", file=sys.stderr)
         return 1
 
-    staged_files = res_files.stdout.splitlines()
-    forbidden_files = []
-    for f in staged_files:
-        basename = os.path.basename(f)
-        if basename in (".env", ".env.local", "backend.env") or f.endswith(".dump") or f.endswith(".pem"):
-            forbidden_files.append(f)
-
-    if forbidden_files:
-        print("\n[!] SECURITY VIOLATION: The following sensitive files must not be committed to Git:")
-        for f in forbidden_files:
-            print(f"    - {f}")
-        print("Please unstage them with 'git rm --cached <file>' and ensure they are added to .gitignore.\n")
+    if check_forbidden_files(res_files.stdout.splitlines(), context="staged changes") != 0:
         return 1
 
     cmd_diff = ["git", "diff", "--cached", "-U0"]
@@ -150,9 +154,52 @@ def scan_staged() -> int:
 
     return 0
 
+def scan_range(rev_range: str) -> int:
+    """Scans a git revision range (e.g. origin/main...HEAD)."""
+    cmd_files = ["git", "diff", "--name-only", rev_range]
+    res_files = subprocess.run(cmd_files, capture_output=True, text=True)
+    if res_files.returncode != 0:
+        print(f"[!] ERROR: Failed to query changed files for range {rev_range}.", file=sys.stderr)
+        return 1
+
+    if check_forbidden_files(res_files.stdout.splitlines(), context=f"range {rev_range}") != 0:
+        return 1
+
+    cmd_diff = ["git", "diff", "-U0", rev_range]
+    res_diff = subprocess.run(cmd_diff, capture_output=True, text=True)
+    if res_diff.returncode != 0:
+        print(f"[!] ERROR: Failed to get diff for range {rev_range}.", file=sys.stderr)
+        return 1
+
+    findings = scan_diff_lines(res_diff.stdout)
+    if findings:
+        print(f"\n[!] SECURITY VIOLATION: Potential secret(s) detected in range {rev_range}:")
+        for file_path, line_no, rule in findings:
+            print(f"    - {file_path}:{line_no} [{rule}]")
+        print("\nValidation failed. Please remove the secret from commits.\n")
+        return 1
+
+    return 0
+
+def check_repo() -> int:
+    """Checks tracked files in the entire repo for forbidden patterns."""
+    cmd = ["git", "ls-files"]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print("[!] ERROR: Failed to list tracked files.", file=sys.stderr)
+        return 1
+    return check_forbidden_files(res.stdout.splitlines(), context="tracked repository files")
+
 def main():
-    if "--staged" in sys.argv:
-        sys.exit(scan_staged())
+    if "--range" in sys.argv:
+        idx = sys.argv.index("--range")
+        if idx + 1 < len(sys.argv):
+            sys.exit(scan_range(sys.argv[idx + 1]))
+        else:
+            print("[!] ERROR: Missing revision range argument after --range", file=sys.stderr)
+            sys.exit(1)
+    elif "--check-repo" in sys.argv:
+        sys.exit(check_repo())
     else:
         # Default staged scan
         sys.exit(scan_staged())

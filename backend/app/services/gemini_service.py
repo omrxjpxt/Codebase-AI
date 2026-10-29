@@ -34,7 +34,9 @@ def format_query_for_embedding(question: str) -> str:
 
 
 def is_retryable_gemini_error(exc: BaseException) -> bool:
-    """Return True only for transient errors that can succeed on retry."""
+    """Return True only for transient errors that can succeed on retry, provided kill switch is inactive."""
+    if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+        return False
     if isinstance(exc, APIError):
         # 429: rate limit, 500/502/503/504: server overloaded or temporary outage
         return exc.code in {429, 500, 502, 503, 504}
@@ -137,6 +139,13 @@ class GeminiService:
         contents: Union[str, List[str], types.Content, List[types.Content]], 
         model: str
     ) -> types.EmbedContentResponse:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            logger.warning("AI provider call blocked: Global AI Spending Kill Switch is ACTIVE.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="AI service operations are temporarily paused by the global emergency kill switch.",
+            )
+
         client = self._get_client()
         start_time = time.time()
         config = types.EmbedContentConfig(
@@ -183,7 +192,7 @@ class GeminiService:
         if not texts:
             return []
 
-        from app.services.budget_service import BudgetService
+        from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type="embedding",
@@ -229,7 +238,10 @@ class GeminiService:
             await reservation.complete(prompt_tokens=actual_prompt)
             return result
         except Exception as e:
-            await reservation.release(reason="failed")
+            if is_confirmed_non_billable_error(e):
+                await reservation.release(reason=f"confirmed_non_billable: {type(e).__name__}")
+            else:
+                await reservation.mark_uncertain(reason=f"ambiguous_provider_outcome: {type(e).__name__} - {str(e)[:100]}")
             self._handle_api_error(e)
 
     async def embed_content(
@@ -254,6 +266,13 @@ class GeminiService:
         model: str, 
         config: Optional[Dict[str, Any]] = None
     ) -> types.GenerateContentResponse:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            logger.warning("AI provider call blocked: Global AI Spending Kill Switch is ACTIVE.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="AI service operations are temporarily paused by the global emergency kill switch.",
+            )
+
         client = self._get_client()
         start_time = time.time()
         response = await client.aio.models.generate_content(
@@ -274,7 +293,7 @@ class GeminiService:
         repository_id: Optional[Any] = None,
         operation_type: str = "text_generation",
     ) -> str:
-        from app.services.budget_service import BudgetService
+        from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type=operation_type,
@@ -284,6 +303,7 @@ class GeminiService:
             estimated_output_tokens=800,
         )
         try:
+            response = await self._generate_content_raw(contents=contents, model=model, config=config)
             actual_prompt = None
             actual_candidates = None
             usage_meta = getattr(response, "usage_metadata", None)
@@ -297,7 +317,10 @@ class GeminiService:
             await reservation.complete(prompt_tokens=actual_prompt, completion_tokens=actual_candidates)
             return response.text or ""
         except Exception as e:
-            await reservation.release(reason="failed")
+            if is_confirmed_non_billable_error(e):
+                await reservation.release(reason=f"confirmed_non_billable: {type(e).__name__}")
+            else:
+                await reservation.mark_uncertain(reason=f"ambiguous_provider_outcome: {type(e).__name__} - {str(e)[:100]}")
             self._handle_api_error(e)
 
     async def generate_content_stream(
@@ -308,7 +331,7 @@ class GeminiService:
         user_id: Optional[Any] = None,
         repository_id: Optional[Any] = None,
     ) -> AsyncGenerator[str, None]:
-        from app.services.budget_service import BudgetService
+        from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
         from app.core.budget_config import estimate_token_count
         reservation = await BudgetService.reserve_budget(
             model=model,
@@ -318,6 +341,7 @@ class GeminiService:
             repository_id=repository_id,
             estimated_output_tokens=1000,
         )
+        total_output_chars = 0
         try:
             client = self._get_client()
             logger.info("Gemini API generate_content_stream initializing")
@@ -326,7 +350,6 @@ class GeminiService:
                 contents=contents,
                 config=config
             )
-            total_output_chars = 0
             async for chunk in response:
                 if chunk.text:
                     total_output_chars += len(chunk.text)
@@ -335,7 +358,13 @@ class GeminiService:
             completion_tokens = estimate_token_count("x" * total_output_chars)
             await reservation.complete(completion_tokens=completion_tokens)
         except Exception as e:
-            await reservation.release(reason="failed")
+            if total_output_chars > 0:
+                completion_tokens = max(1, estimate_token_count("x" * total_output_chars))
+                await reservation.complete(completion_tokens=completion_tokens)
+            elif is_confirmed_non_billable_error(e):
+                await reservation.release(reason=f"confirmed_non_billable: {type(e).__name__}")
+            else:
+                await reservation.mark_uncertain(reason=f"ambiguous_provider_outcome: {type(e).__name__} - {str(e)[:100]}")
             self._handle_api_error(e)
 
 

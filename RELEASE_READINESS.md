@@ -1,9 +1,9 @@
 # CodeBase AI — Release Readiness, Security & Operational Safety Audit
 
-**Date of Audit:** October 26, 2026  
-**Audit Scope:** Phase 11 & Phase 11.2 — Defense-in-Depth Secret Protection & Hard API Spending Limits  
+**Date of Audit:** October 29, 2026  
+**Audit Scope:** Phase 11.3 — Close Remaining Security & Cost-Control Gaps (Immutable Actions, Budget Reconciliation & Ambiguous Provider Accounting)  
 **Alembic Migration Head:** `8b4e2f91a5c2`  
-**Test Suite Status:** 216/216 backend tests passing (18 test files)  
+**Test Suite Status:** 224/224 backend tests passing (18 test files)  
 **Frontend Status:** Next.js 15.3.3 production build clean (11/11 routes), TypeScript 0 errors, ESLint 0 errors  
 
 ---
@@ -18,8 +18,8 @@ Every operational component is evaluated according to the four formal audit stat
 
 | Component / Operational Area | Audit Status | Evidence & Notes |
 | :--- | :---: | :--- |
-| **Defense-in-Depth Secret Scanning** | `VERIFIED` | Pinned Gitleaks v8.30.1 (`.gitleaks.toml`), executable pre-commit hook (`.githooks/pre-commit`), install script (`scripts/install_hooks.sh`), and GitHub Actions CI workflow (`.github/workflows/secret-scanning.yml`). Historic dummy keys pinned in `.gitleaksignore` without broad wildcards. Tested in `test_budget_and_secrets.py`. |
-| **Hard API Spending Limits & Kill Switch** | `VERIFIED` | Centralized pricing (`budget_config.py`), persistent ledger (`ApiUsageLedger`), preflight atomic reservations, daily ($10)/monthly ($50) hard caps, user daily ($2) limits, and emergency kill switch (`AI_SPENDING_KILL_SWITCH`). Reindexing confirmation (`?confirm=true`). Fallback static analysis. Tested in `test_budget_and_secrets.py`. |
+| **Defense-in-Depth Secret Scanning** | `VERIFIED` | Full commit-pinned Actions in CI (`actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683`, `actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38`), verified against upstream official tags. Gitleaks v8.30.1 binary checksum verification via SHA256 (`551f6fc8...`). Dual-engine range & repo checks via `scripts/secret_scan.py`. Local pre-commit hook (`.githooks/pre-commit`). Narrow baseline in `.gitleaksignore`. Tested in `test_budget_and_secrets.py`. |
+| **Hard API Spending Limits & Cost Reconciliation** | `VERIFIED` | Budget reservation with distinction between confirmed non-billable provider errors (400, 401, 403, 429) vs ambiguous outcomes (timeouts, network drops, server 5xx). Ambiguous outcomes hold estimated cost with status `"uncertain"` against daily ($10)/monthly ($50) caps. Admin reconciliation endpoint `POST /budget/reconcile/{reservation_id}`. Emergency kill switch (`AI_SPENDING_KILL_SWITCH`) halts active retries immediately. Reindexing confirmation (`?confirm=true`). Fallback static analysis. Tested in `test_budget_and_secrets.py`. |
 | **Backend Environment Startup Validation** | `VERIFIED` | `validate_production_configuration` enforces 32+ char `JWT_SECRET`, non-default placeholders, independent `CREDENTIAL_ENCRYPTION_KEY`, no wildcard CORS, non-default `DATABASE_URL`, and explicit budget limits. Tested in `test_release_safety.py`. |
 | **Credential Encryption & Key Rotation** | `VERIFIED` | Fernet with PBKDF2 derivation (100k rounds). Dual-key candidate decryption via `OLD_CREDENTIAL_ENCRYPTION_KEY`. Tested in `test_credential_rotation.py` and `test_credential_security.py`. |
 | **Log Sanitization & Secret Scrubbing** | `VERIFIED` | `JSONFormatter` in `logging.py` scrubs `ghp_`, `gho_`, `github_pat_`, `enc:v1:`, `Bearer`, DB URLs, and Gemini API keys via `redact_secrets_from_text`. Tested in `test_release_safety.py`. |
@@ -221,10 +221,11 @@ A CI run or pull request check should fail if:
 
 ## 8. Verification Audit Summary
 
-- **Backend Pytest Suite**: 202 passed in 47.77s across 17 test modules.
-- **Alembic Migration Verification**: Migration head `7a3d9e84b2c1`, zero schema drift.
+- **Backend Pytest Suite**: 224 passed in 28.78s across 18 test modules (zero failures, zero warnings).
+- **Alembic Migration Verification**: Migration head `8b4e2f91a5c2`, zero schema drift.
 - **Frontend Compilation**: TypeScript validation clean (`tsc --noEmit`).
 - **Frontend Code Quality**: ESLint zero errors (`next lint`).
-- **Production Build**: Next.js production build succeeded for all 11 static and dynamic routes.
-- **Container Readiness**: Docker multi-stage build configured with non-root security.
-- **Secret Protection**: Zero server credentials leaked to frontend or git tracked trees.
+- **Production Build**: Next.js production build succeeded for all 11 static and dynamic routes (`npm run build`).
+- **CI Workflow Security**: Immutable full commit SHAs for third-party Actions with SHA256 binary integrity verification.
+- **Cost-Control Accounting**: Distinction between confirmed non-billable provider errors and ambiguous outcomes with retained estimates; emergency kill switch halts active retries immediately.
+- **Secret Protection**: Zero server credentials leaked to frontend or git tracked trees (`gitleaks dir` clean, `gitleaks git` clean across 50 commits).

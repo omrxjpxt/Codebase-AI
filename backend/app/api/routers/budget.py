@@ -1,5 +1,7 @@
 import logging
-from typing import Dict, Any
+import uuid
+from typing import Dict, Any, Optional
+from pydantic import BaseModel
 from fastapi import APIRouter, Depends
 from app.core.budget_config import MODEL_PRICING
 from app.core.config import settings
@@ -52,3 +54,27 @@ async def get_pricing_schedule(
             "max_indexing_chunks_per_run": getattr(settings, "MAX_INDEXING_CHUNKS_PER_RUN", 5000),
         },
     }
+
+
+class ReconcileReservationRequest(BaseModel):
+    confirmed_actual_cost_usd: float = 0.0
+    release_if_unbilled: bool = False
+    note: Optional[str] = None
+
+
+@router.post("/reconcile/{reservation_id}", response_model=Dict[str, Any])
+async def reconcile_reservation_endpoint(
+    reservation_id: uuid.UUID,
+    payload: ReconcileReservationRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Administratively reconciles an uncertain or hung reservation with verified provider billing.
+    """
+    return await BudgetService.reconcile_uncertain_reservation(
+        reservation_id=reservation_id,
+        confirmed_actual_cost_usd=payload.confirmed_actual_cost_usd,
+        release_if_unbilled=payload.release_if_unbilled,
+        note=payload.note,
+    )
+

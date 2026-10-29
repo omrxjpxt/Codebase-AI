@@ -147,12 +147,23 @@ def parse_js_ts_fallback(path: str, content: str) -> dict:
         r'''(?:import\s+(?:(\*\s+as\s+[\w$]+|[\w$]+|\{[^}]*\})\s+from\s+)?['"]([^'"]+)['"])|(?:require\s*\(\s*['"]([^'"]+)['"]\s*\))''',
         re.MULTILINE
     )
+    export_re = re.compile(
+        r'''export\s+(?:default\s+)?(?:async\s+)?(?:const|let|var|function|class|interface|type|enum)\s+([\w$]+)''',
+    )
 
     lines = content.splitlines()
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
         if stripped.startswith("//") or stripped.startswith("/*"):
             continue
+
+        exp_match = export_re.search(line)
+        if exp_match:
+            exp_name = exp_match.group(1)
+            if exp_name not in exports:
+                exports.append(exp_name)
+            if exp_name not in declarations:
+                declarations.append(exp_name)
 
         match = import_re.search(line)
         if match:

@@ -4,13 +4,43 @@ from typing import Dict, Any, Tuple
 # ==============================================================================
 # CodeBase AI — Centralized Provider Pricing & Cost Model
 # Source: Google Cloud / Google AI for Developers documented pricing (Gemini APIs)
-# Note: These values represent baseline application pricing assumptions and are
-# marked as estimates. Actual provider billing may vary by tier and region.
+#
+# PRICING ASSUMPTIONS & METHODOLOGY:
+# 1. Base Rates:
+#    - Gemini Flash models (gemini-2.0-flash, gemini-1.5-flash):
+#      $0.075 per 1,000,000 input tokens; $0.30 per 1,000,000 output tokens.
+#    - Text / Multimodal Embedding models (text-embedding-004, gemini-embedding-2):
+#      $0.020 per 1,000,000 input tokens; $0.00 output tokens.
+#    - Fallback: $0.10 input / $0.40 output per 1M tokens.
+#
+# 2. Token Estimation Heuristic:
+#    - CHARS_PER_TOKEN_ESTIMATE = 3.8 characters per token.
+#    - A 10% safety buffer is incorporated to prevent under-estimating token count
+#      across diverse codebases, languages, and identifiers.
+#    - Minimum 1 token is reserved for any non-empty string.
+#
+# 3. Limitations & Unreconciled Edge Cases:
+#    - Client-side drops mid-stream: If a stream is aborted client-side after
+#      yielding partial chunks, token generation on the provider server may continue
+#      briefly. The application records completion based on tokens yielded to the client,
+#      or marks the outcome as 'uncertain' if zero chunks arrived before failure.
+#    - Ambiguous Timeouts: When an HTTP client times out waiting for Gemini, the
+#      provider may have already completed the generation and recorded billing.
+#      The application retains the estimated cost as 'uncertain' against daily/monthly
+#      caps until administrative reconciliation.
+#    - Caching & Tier Variances: Prompt caching discounts and volume discounts
+#      are not reflected in baseline application-side estimation.
+#
+# 4. Asynchronous Billing Disclaimer:
+#    - Application-side spending caps and kill switches provide defensive, preemptive
+#      cost control. They do NOT guarantee that provider-side invoices will never exceed
+#      a threshold, because upstream billing APIs and metrics can experience asynchronous
+#      reporting delays.
 # ==============================================================================
 
 MODEL_PRICING_PER_1M_TOKENS = {
     # Gemini Flash models
-    "gemini-3.8-flash": {"input": 0.075, "output": 0.30},
+    "gemini-2.5-flash": {"input": 0.075, "output": 0.30},
     "gemini-2.0-flash": {"input": 0.075, "output": 0.30},
     "gemini-1.5-flash": {"input": 0.075, "output": 0.30},
     # Gemini Embedding models
@@ -20,7 +50,7 @@ MODEL_PRICING_PER_1M_TOKENS = {
 
 DEFAULT_FALLBACK_PRICING = {"input": 0.10, "output": 0.40}
 
-# Conservative average character-to-token ratio with 10% safety margin
+# Conservative average character-to-token ratio with safety margin
 CHARS_PER_TOKEN_ESTIMATE = 3.8
 
 
