@@ -1,56 +1,226 @@
 import math
-from typing import Dict, Any, Tuple
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional, List, Tuple
+from fastapi import HTTPException, status
 
 # ==============================================================================
 # CodeBase AI — Centralized Provider Pricing & Cost Model
-# Source: Google Cloud / Google AI for Developers documented pricing (Gemini APIs)
+# Reference: https://ai.google.dev/gemini-api/docs/pricing
+# Reference: https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash
 #
-# PRICING ASSUMPTIONS & METHODOLOGY:
-# 1. Base Rates:
-#    - Gemini Flash models (gemini-2.0-flash, gemini-1.5-flash):
-#      $0.075 per 1,000,000 input tokens; $0.30 per 1,000,000 output tokens.
-#    - Text / Multimodal Embedding models (text-embedding-004, gemini-embedding-2):
-#      $0.020 per 1,000,000 input tokens; $0.00 output tokens.
-#    - Fallback: $0.10 input / $0.40 output per 1M tokens.
+# AUDITED PRICING RULES & METHODOLOGY:
+# 1. Gemini 3.8 Flash (Active Production LLM):
+#    - Promotion / Standard Paid pricing through December 31, 2026:
+#      * Input:  $0.75 per 1,000,000 tokens ($0.00000075 / token)
+#      * Output: $3.75 per 1,000,000 tokens ($0.00000375 / token)
+#    - Standard Paid pricing starting January 1, 2027:
+#      * Input:  $1.50 per 1,000,000 tokens ($0.00000150 / token)
+#      * Output: $7.50 per 1,000,000 tokens ($0.00000750 / token)
+#    - Thinking tokens: Billed at standard output token rate ($3.75 or $7.50 / 1M).
 #
-# 2. Token Estimation Heuristic:
+# 2. Gemini Embedding 2 (Active Production Embedding Model):
+#    - Standard Request Mode (client.aio.models.embed_content):
+#      * Input:  $0.20 per 1,000,000 tokens ($0.00000020 / token)
+#      * Output: $0.00
+#    - Batch API Mode (Async Google Cloud Batch API jobs):
+#      * Input:  $0.10 per 1,000,000 tokens (50% discount)
+#      * Output: $0.00
+#
+# 3. Fail-Closed Unknown Model Policy:
+#    - If a model ID is unknown, missing, or uncatalogued, budget estimation
+#      raises UnknownModelPricingError (HTTP 400 Bad Request) to BLOCK paid
+#      provider dispatch before any network call can occur.
+#    - Silent fallback to cheaper or unrelated models is strictly prohibited.
+#
+# 4. Token Estimation Heuristic:
 #    - CHARS_PER_TOKEN_ESTIMATE = 3.8 characters per token.
 #    - A 10% safety buffer is incorporated to prevent under-estimating token count
 #      across diverse codebases, languages, and identifiers.
 #    - Minimum 1 token is reserved for any non-empty string.
 #
-# 3. Limitations & Unreconciled Edge Cases:
-#    - Client-side drops mid-stream: If a stream is aborted client-side after
-#      yielding partial chunks, token generation on the provider server may continue
-#      briefly. The application records completion based on tokens yielded to the client,
-#      or marks the outcome as 'uncertain' if zero chunks arrived before failure.
-#    - Ambiguous Timeouts: When an HTTP client times out waiting for Gemini, the
-#      provider may have already completed the generation and recorded billing.
-#      The application retains the estimated cost as 'uncertain' against daily/monthly
-#      caps until administrative reconciliation.
-#    - Caching & Tier Variances: Prompt caching discounts and volume discounts
-#      are not reflected in baseline application-side estimation.
-#
-# 4. Asynchronous Billing Disclaimer:
+# 5. Asynchronous Billing Disclaimer:
 #    - Application-side spending caps and kill switches provide defensive, preemptive
 #      cost control. They do NOT guarantee that provider-side invoices will never exceed
 #      a threshold, because upstream billing APIs and metrics can experience asynchronous
 #      reporting delays.
 # ==============================================================================
 
-MODEL_PRICING_PER_1M_TOKENS = {
-    # Gemini Flash models
-    "gemini-2.5-flash": {"input": 0.075, "output": 0.30},
-    "gemini-2.0-flash": {"input": 0.075, "output": 0.30},
-    "gemini-1.5-flash": {"input": 0.075, "output": 0.30},
-    # Gemini Embedding models
-    "gemini-embedding-2": {"input": 0.02, "output": 0.00},
-    "text-embedding-004": {"input": 0.02, "output": 0.00},
-}
 
-DEFAULT_FALLBACK_PRICING = {"input": 0.10, "output": 0.40}
+@dataclass(frozen=True)
+class ModelPriceTier:
+    model_id: str
+    modality: str  # "text"
+    api_mode: str  # "standard" | "batch"
+    currency: str  # "USD"
+    input_rate_per_1m: float
+    output_rate_per_1m: float
+    effective_from: datetime
+    effective_to: Optional[datetime]
+    source: str
+    pricing_version: str
+    notes: str = ""
 
-# Conservative average character-to-token ratio with safety margin
+    def is_active_at(self, dt: datetime) -> bool:
+        """Checks if this pricing tier is active at the given UTC datetime."""
+        if dt < self.effective_from:
+            return False
+        if self.effective_to is not None and dt > self.effective_to:
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class CostCalculationResult:
+    cost_usd: float
+    pricing_version: str
+    input_cost_usd: float
+    output_cost_usd: float
+    tier: ModelPriceTier
+
+
+class UnknownModelPricingError(HTTPException):
+    def __init__(self, model_name: str, detail: Optional[str] = None):
+        msg = detail or (
+            f"Blocked AI call: Model '{model_name}' has no verified entry in the pricing catalogue. "
+            "Paid operations are blocked by budget controls."
+        )
+        super().__init__(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=msg,
+        )
+
+
+# Central Catalogue of Model Pricing Tiers
+MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
+    # --------------------------------------------------------------------------
+    # 1. Gemini 3.8 Flash (Active Production LLM)
+    # Active period through Dec 31, 2026: $0.75 / $3.75 per 1M tokens
+    # --------------------------------------------------------------------------
+    ModelPriceTier(
+        model_id="gemini-3.8-flash",
+        modality="text",
+        api_mode="standard",
+        currency="USD",
+        input_rate_per_1m=0.75,
+        output_rate_per_1m=3.75,
+        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=datetime(2026, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="gemini-3.8-flash:2026-promo-v1",
+        notes="Official Google GenAI Gemini 3.8 Flash standard paid pricing through Dec 31, 2026.",
+    ),
+    # --------------------------------------------------------------------------
+    # 2. Gemini 3.8 Flash (Active Production LLM - Effective Jan 1, 2027)
+    # Rate starting Jan 1, 2027: $1.50 / $7.50 per 1M tokens
+    # --------------------------------------------------------------------------
+    ModelPriceTier(
+        model_id="gemini-3.8-flash",
+        modality="text",
+        api_mode="standard",
+        currency="USD",
+        input_rate_per_1m=1.50,
+        output_rate_per_1m=7.50,
+        effective_from=datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=None,
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="gemini-3.8-flash:2027-standard-v1",
+        notes="Official Google GenAI Gemini 3.8 Flash standard paid pricing starting Jan 1, 2027.",
+    ),
+    # --------------------------------------------------------------------------
+    # 3. Gemini Embedding 2 (Standard Request Mode — used by client.aio.models.embed_content)
+    # Rate: $0.20 per 1M input tokens
+    # --------------------------------------------------------------------------
+    ModelPriceTier(
+        model_id="gemini-embedding-2",
+        modality="text",
+        api_mode="standard",
+        currency="USD",
+        input_rate_per_1m=0.20,
+        output_rate_per_1m=0.00,
+        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=None,
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="gemini-embedding-2:standard-v1",
+        notes="Standard embed_content request pricing for gemini-embedding-2.",
+    ),
+    # --------------------------------------------------------------------------
+    # 4. Gemini Embedding 2 (Batch API Mode — 50% discount)
+    # Rate: $0.10 per 1M input tokens
+    # --------------------------------------------------------------------------
+    ModelPriceTier(
+        model_id="gemini-embedding-2",
+        modality="text",
+        api_mode="batch",
+        currency="USD",
+        input_rate_per_1m=0.10,
+        output_rate_per_1m=0.00,
+        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=None,
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="gemini-embedding-2:batch-v1",
+        notes="Batch API request pricing for gemini-embedding-2 (50% discount).",
+    ),
+    # --------------------------------------------------------------------------
+    # 5. Text Embedding 004 (Standard & Batch)
+    # --------------------------------------------------------------------------
+    ModelPriceTier(
+        model_id="text-embedding-004",
+        modality="text",
+        api_mode="standard",
+        currency="USD",
+        input_rate_per_1m=0.20,
+        output_rate_per_1m=0.00,
+        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=None,
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="text-embedding-004:standard-v1",
+        notes="Standard embed_content request pricing for text-embedding-004.",
+    ),
+    ModelPriceTier(
+        model_id="text-embedding-004",
+        modality="text",
+        api_mode="batch",
+        currency="USD",
+        input_rate_per_1m=0.10,
+        output_rate_per_1m=0.00,
+        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=None,
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="text-embedding-004:batch-v1",
+        notes="Batch API request pricing for text-embedding-004 (50% discount).",
+    ),
+    # --------------------------------------------------------------------------
+    # 6. Legacy Models (Retained for catalog completeness)
+    # --------------------------------------------------------------------------
+    ModelPriceTier(
+        model_id="gemini-2.0-flash",
+        modality="text",
+        api_mode="standard",
+        currency="USD",
+        input_rate_per_1m=0.10,
+        output_rate_per_1m=0.40,
+        effective_from=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=None,
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="gemini-2.0-flash:standard-v1",
+        notes="Standard pricing for gemini-2.0-flash.",
+    ),
+    ModelPriceTier(
+        model_id="gemini-1.5-flash",
+        modality="text",
+        api_mode="standard",
+        currency="USD",
+        input_rate_per_1m=0.075,
+        output_rate_per_1m=0.30,
+        effective_from=datetime(2024, 5, 1, 0, 0, 0, tzinfo=timezone.utc),
+        effective_to=None,
+        source="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="gemini-1.5-flash:standard-v1",
+        notes="Standard pricing for gemini-1.5-flash.",
+    ),
+]
+
 CHARS_PER_TOKEN_ESTIMATE = 3.8
 
 
@@ -80,20 +250,146 @@ def estimate_token_count(text_or_texts: Any) -> int:
     return 0
 
 
-def calculate_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: int = 0) -> float:
+def get_model_pricing_tier(
+    model_name: str,
+    as_of: Optional[datetime] = None,
+    api_mode: str = "standard"
+) -> ModelPriceTier:
     """
-    Calculates cost in USD based on model pricing table.
-    Result is rounded to 6 decimal places.
+    Finds the active pricing tier for the specified model, api_mode, and timestamp.
+    Raises UnknownModelPricingError (HTTP 400) if model is not catalogued or has no active tier.
+    Never falls back to a cheaper unrelated model.
     """
-    pricing = MODEL_PRICING_PER_1M_TOKENS.get(model_name, DEFAULT_FALLBACK_PRICING)
-    input_cost = (prompt_tokens / 1_000_000.0) * pricing["input"]
-    output_cost = (completion_tokens / 1_000_000.0) * pricing["output"]
-    return round(input_cost + output_cost, 6)
+    if not model_name or not isinstance(model_name, str):
+        raise UnknownModelPricingError(str(model_name), "Model name must be a non-empty string.")
+
+    target_dt = as_of if as_of is not None else datetime.now(timezone.utc)
+    if target_dt.tzinfo is None:
+        target_dt = target_dt.replace(tzinfo=timezone.utc)
+
+    # 1. Search for matching model and exact api_mode
+    for tier in MODEL_PRICING_CATALOGUE:
+        if tier.model_id == model_name and tier.api_mode == api_mode:
+            if tier.is_active_at(target_dt):
+                return tier
+
+    # 2. If non-standard mode requested but not found, check standard mode
+    if api_mode != "standard":
+        for tier in MODEL_PRICING_CATALOGUE:
+            if tier.model_id == model_name and tier.api_mode == "standard":
+                if tier.is_active_at(target_dt):
+                    return tier
+
+    raise UnknownModelPricingError(
+        model_name,
+        f"Blocked AI call: Model '{model_name}' has no active pricing tier for mode '{api_mode}' at {target_dt.isoformat()}. "
+        "Paid operations are blocked by budget controls."
+    )
 
 
-MODEL_PRICING = MODEL_PRICING_PER_1M_TOKENS
+def resolve_pricing(
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int = 0,
+    as_of: Optional[datetime] = None,
+    api_mode: str = "standard"
+) -> CostCalculationResult:
+    """
+    Calculates cost and returns full pricing metadata including active tier and pricing version.
+    Fails closed with UnknownModelPricingError if the model is uncatalogued.
+    """
+    tier = get_model_pricing_tier(model_name, as_of=as_of, api_mode=api_mode)
+    p_tokens = max(0, int(prompt_tokens))
+    c_tokens = max(0, int(completion_tokens))
+
+    input_cost = (p_tokens / 1_000_000.0) * tier.input_rate_per_1m
+    output_cost = (c_tokens / 1_000_000.0) * tier.output_rate_per_1m
+    total_cost = round(input_cost + output_cost, 6)
+
+    return CostCalculationResult(
+        cost_usd=total_cost,
+        pricing_version=tier.pricing_version,
+        input_cost_usd=round(input_cost, 6),
+        output_cost_usd=round(output_cost, 6),
+        tier=tier
+    )
 
 
-def estimate_operation_cost(model_name: str, prompt_tokens: int, completion_tokens: int = 0) -> float:
-    return calculate_cost_usd(model_name, prompt_tokens, completion_tokens)
+def calculate_cost_usd(
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int = 0,
+    as_of: Optional[datetime] = None,
+    api_mode: str = "standard"
+) -> float:
+    """
+    Calculates cost in USD based on active pricing tier.
+    Fails closed with UnknownModelPricingError if model is unknown.
+    """
+    res = resolve_pricing(
+        model_name=model_name,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        as_of=as_of,
+        api_mode=api_mode,
+    )
+    return res.cost_usd
 
+
+def estimate_operation_cost(
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int = 0,
+    as_of: Optional[datetime] = None,
+    api_mode: str = "standard"
+) -> float:
+    return calculate_cost_usd(model_name, prompt_tokens, completion_tokens, as_of=as_of, api_mode=api_mode)
+
+
+def get_current_pricing_dict(as_of: Optional[datetime] = None) -> Dict[str, Dict[str, Any]]:
+    """Returns dictionary of currently active models and their input/output rates."""
+    target_dt = as_of if as_of is not None else datetime.now(timezone.utc)
+    if target_dt.tzinfo is None:
+        target_dt = target_dt.replace(tzinfo=timezone.utc)
+    res: Dict[str, Dict[str, Any]] = {}
+    for tier in MODEL_PRICING_CATALOGUE:
+        if tier.api_mode == "standard" and tier.is_active_at(target_dt):
+            res[tier.model_id] = {
+                "input": tier.input_rate_per_1m,
+                "output": tier.output_rate_per_1m,
+                "pricing_version": tier.pricing_version,
+                "currency": tier.currency,
+                "effective_from": tier.effective_from.isoformat(),
+                "effective_to": tier.effective_to.isoformat() if tier.effective_to else None,
+            }
+    return res
+
+
+# Dynamic pricing dictionary proxy for backward compatibility
+class _ModelPricingProxy(dict):
+    def __getitem__(self, key: str) -> Dict[str, Any]:
+        tier = get_model_pricing_tier(key)
+        return {
+            "input": tier.input_rate_per_1m,
+            "output": tier.output_rate_per_1m,
+            "pricing_version": tier.pricing_version,
+            "currency": tier.currency,
+        }
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except UnknownModelPricingError:
+            return default
+
+    def items(self):
+        return get_current_pricing_dict().items()
+
+    def keys(self):
+        return get_current_pricing_dict().keys()
+
+    def values(self):
+        return get_current_pricing_dict().values()
+
+
+MODEL_PRICING = _ModelPricingProxy()

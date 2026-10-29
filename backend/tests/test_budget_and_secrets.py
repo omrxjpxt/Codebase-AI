@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, delete
 
 from app.core.config import settings
-from app.core.budget_config import MODEL_PRICING, estimate_token_count, estimate_operation_cost
+from app.core.budget_config import MODEL_PRICING, estimate_token_count, estimate_operation_cost, calculate_cost_usd, resolve_pricing
 from app.db.database import AsyncSessionLocal
 from app.models.budget import ApiUsageLedger
 from app.models.chunk import Chunk
@@ -212,15 +212,23 @@ async def test_concurrent_reservations_prevent_budget_overrun(db_session):
     await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.operation_type == "concurrency_test"))
     await db_session.commit()
 
+    # Measure initial daily spend
+    spending = await BudgetService.get_current_spending()
+    current_daily = spending["daily_spend"]
+    test_text = "A short concurrency test string"
+    tokens = estimate_token_count(test_text)
+    single_cost = calculate_cost_usd(settings.CHAT_MODEL, tokens, 500)
+    test_budget = current_daily + single_cost + (single_cost * 0.5)
+
     created_ids = []
     try:
-        with patch.object(settings, "DAILY_AI_BUDGET_USD", 0.00002):
+        with patch.object(settings, "DAILY_AI_BUDGET_USD", test_budget):
             async def try_reserve():
                 try:
                     res = await BudgetService.reserve_budget(
                         model=settings.CHAT_MODEL,
                         operation_type="concurrency_test",
-                        input_text="A short concurrency test string"
+                        input_text=test_text
                     )
                     created_ids.append(res.reservation_id)
                     return True
@@ -235,9 +243,9 @@ async def test_concurrent_reservations_prevent_budget_overrun(db_session):
             success_count = sum(1 for r in results if r is True)
             blocked_count = sum(1 for r in results if r is False)
 
-            # At most 1 should have succeeded because budget is set tiny (0.00002)
-            assert success_count <= 1
-            assert blocked_count >= 7
+            # Exactly 1 should succeed and remaining 7 blocked because 2 requests exceed test_budget
+            assert success_count == 1
+            assert blocked_count == 7
     finally:
         if created_ids:
             await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.id.in_(created_ids)))
@@ -777,4 +785,191 @@ def test_secret_scan_cli_modes_execute_cleanly():
         text=True,
     )
     assert range_res.returncode == 0, f"--range failed: {range_res.stderr}\n{range_res.stdout}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 11.4: Real Model Pricing & Hard Budget Enforcement Tests
+# ---------------------------------------------------------------------------
+
+def test_gemini_3_8_flash_pricing_calculation_active_period():
+    """
+    Assert exact pricing for Gemini 3.8 Flash during active promotional period (through Dec 31, 2026):
+    $0.75 / 1M input tokens, $3.75 / 1M output tokens.
+    """
+    as_of_2026 = datetime(2026, 10, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Exactly 1,000,000 input tokens -> $0.75
+    input_cost = calculate_cost_usd("gemini-3.8-flash", prompt_tokens=1_000_000, completion_tokens=0, as_of=as_of_2026)
+    assert abs(input_cost - 0.75) < 1e-6
+
+    # 2. Exactly 1,000,000 output tokens -> $3.75
+    output_cost = calculate_cost_usd("gemini-3.8-flash", prompt_tokens=0, completion_tokens=1_000_000, as_of=as_of_2026)
+    assert abs(output_cost - 3.75) < 1e-6
+
+    # 3. Mixed input/output: 500,000 input + 100,000 output
+    # (0.5 * $0.75) + (0.1 * $3.75) = 0.375 + 0.375 = $0.750000
+    mixed_res = resolve_pricing("gemini-3.8-flash", prompt_tokens=500_000, completion_tokens=100_000, as_of=as_of_2026)
+    assert abs(mixed_res.cost_usd - 0.75) < 1e-6
+    assert mixed_res.pricing_version == "gemini-3.8-flash:2026-promo-v1"
+    assert abs(mixed_res.input_cost_usd - 0.375) < 1e-6
+    assert abs(mixed_res.output_cost_usd - 0.375) < 1e-6
+
+
+def test_gemini_3_8_flash_pricing_effective_date_boundary_2027():
+    """
+    Assert that pricing transitions automatically across the Jan 1, 2027 boundary:
+    - 2026-12-31T23:59:59Z: $0.75 / $3.75 per 1M tokens
+    - 2027-01-01T00:00:00Z: $1.50 / $7.50 per 1M tokens
+    """
+    boundary_2026 = datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    boundary_2027 = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    # Before boundary: 2026 rate
+    res_2026 = resolve_pricing("gemini-3.8-flash", prompt_tokens=1_000_000, completion_tokens=1_000_000, as_of=boundary_2026)
+    assert abs(res_2026.input_cost_usd - 0.75) < 1e-6
+    assert abs(res_2026.output_cost_usd - 3.75) < 1e-6
+    assert abs(res_2026.cost_usd - 4.50) < 1e-6
+    assert res_2026.pricing_version == "gemini-3.8-flash:2026-promo-v1"
+
+    # At/After boundary: 2027 rate ($1.50 / $7.50)
+    res_2027 = resolve_pricing("gemini-3.8-flash", prompt_tokens=1_000_000, completion_tokens=1_000_000, as_of=boundary_2027)
+    assert abs(res_2027.input_cost_usd - 1.50) < 1e-6
+    assert abs(res_2027.output_cost_usd - 7.50) < 1e-6
+    assert abs(res_2027.cost_usd - 9.00) < 1e-6
+    assert res_2027.pricing_version == "gemini-3.8-flash:2027-standard-v1"
+
+
+def test_gemini_embedding_2_standard_and_batch_pricing():
+    """
+    Assert exact pricing for gemini-embedding-2:
+    - Standard requests (embed_content): $0.20 per 1M tokens
+    - Batch API requests: $0.10 per 1M tokens (50% discount)
+    """
+    # 1. Standard mode
+    res_std = resolve_pricing("gemini-embedding-2", prompt_tokens=1_000_000, completion_tokens=0, api_mode="standard")
+    assert abs(res_std.cost_usd - 0.20) < 1e-6
+    assert abs(res_std.input_cost_usd - 0.20) < 1e-6
+    assert res_std.output_cost_usd == 0.0
+    assert res_std.pricing_version == "gemini-embedding-2:standard-v1"
+
+    # 2. Batch mode
+    res_batch = resolve_pricing("gemini-embedding-2", prompt_tokens=1_000_000, completion_tokens=0, api_mode="batch")
+    assert abs(res_batch.cost_usd - 0.10) < 1e-6
+    assert abs(res_batch.input_cost_usd - 0.10) < 1e-6
+    assert res_batch.pricing_version == "gemini-embedding-2:batch-v1"
+
+
+@pytest.mark.asyncio
+async def test_unknown_or_missing_model_blocks_paid_dispatch(db_session):
+    """
+    Unknown or uncatalogued model IDs must be rejected before calling the provider,
+    raising UnknownModelPricingError (HTTP 400 Bad Request) and never falling back silently.
+    """
+    from app.core.budget_config import UnknownModelPricingError
+
+    # 1. Direct calculator rejection
+    with pytest.raises(UnknownModelPricingError) as exc_calc:
+        calculate_cost_usd("unknown-cheaper-model-v99", 1000, 100)
+    assert exc_calc.value.status_code == 400
+    assert "Blocked AI call" in exc_calc.value.detail
+
+    # 2. Empty string model rejection
+    with pytest.raises(UnknownModelPricingError):
+        calculate_cost_usd("", 1000, 100)
+
+    # 3. Preflight reservation rejection
+    with pytest.raises(HTTPException) as exc_res:
+        await BudgetService.reserve_budget(
+            model="arbitrary-unverified-model",
+            operation_type="text_generation",
+            input_text="Test prompt for unknown model"
+        )
+    assert exc_res.value.status_code == 400
+    assert "Blocked AI call" in exc_res.value.detail or "has no active pricing tier" in exc_res.value.detail
+
+
+@pytest.mark.asyncio
+async def test_reservation_records_pricing_version_and_reconciliation(db_session):
+    """
+    Verify that reserve_budget persists pricing_version into ApiUsageLedger,
+    and reconciliation tracks it properly through completion.
+    """
+    reservation = await BudgetService.reserve_budget(
+        model="gemini-3.8-flash",
+        operation_type="unit_test_pricing_version",
+        input_text="Testing pricing version persistence in ledger",
+        estimated_output_tokens=100
+    )
+    assert reservation.pricing_version is not None
+    assert "gemini-3.8-flash" in reservation.pricing_version
+
+    # Check database record
+    stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == reservation.reservation_id)
+    entry = (await db_session.execute(stmt)).scalar_one_or_none()
+    assert entry is not None
+    assert entry.pricing_version == reservation.pricing_version
+    assert entry.status == "reserved"
+
+    # Complete reservation
+    actual_cost = await reservation.complete(prompt_tokens=1000, completion_tokens=200)
+    assert actual_cost > 0.0
+
+    await db_session.refresh(entry)
+    assert entry.status == "completed"
+    assert entry.pricing_version == reservation.pricing_version
+    # Cost with 1000 input ($0.75/1M) and 200 output ($3.75/1M):
+    # (1000/1M)*0.75 + (200/1M)*3.75 = 0.00075 + 0.00075 = $0.001500
+    assert abs(entry.actual_cost_usd - 0.0015) < 1e-6
+
+    # Clean up
+    await db_session.delete(entry)
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_per_request_limit_enforced_against_real_gemini_3_8_pricing(db_session):
+    """
+    Under real Gemini 3.8 Flash pricing ($0.75 / $3.75 per 1M), a request
+    exceeding MAX_REQUEST_ESTIMATED_COST_USD ($0.50) is blocked before provider dispatch.
+    """
+    # 700,000 input tokens * $0.75 / 1M = $0.525 > $0.50
+    huge_input = "a" * (700_000 * 4)  # ~736,000 tokens
+
+    with patch.object(settings, "MAX_REQUEST_ESTIMATED_COST_USD", 0.50):
+        with pytest.raises(HTTPException) as exc_info:
+            await BudgetService.reserve_budget(
+                model="gemini-3.8-flash",
+                operation_type="unit_test_per_request_cap",
+                estimated_input_text=huge_input,
+                estimated_output_tokens=100,
+            )
+        assert exc_info.value.status_code == 429
+        assert "exceeds the single-request maximum limit of $0.50" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_pricing_endpoint_exposes_accurate_rates_and_active_models(client, auth_headers_a):
+    """
+    Assert GET /budget/pricing exposes the audited Gemini 3.8 Flash rates ($0.75/$3.75)
+    and Gemini Embedding 2 rate ($0.20) with active model designations.
+    """
+    resp = await client.get("/budget/pricing", headers=auth_headers_a)
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["provider"] == "google_genai"
+    assert data["active_models"]["chat"] == "gemini-3.8-flash"
+    assert data["active_models"]["embedding"] == "gemini-embedding-2"
+
+    pricing = data["pricing"]
+    assert "gemini-3.8-flash" in pricing
+    assert abs(pricing["gemini-3.8-flash"]["input_cost_per_million_usd"] - 0.75) < 1e-6
+    assert abs(pricing["gemini-3.8-flash"]["output_cost_per_million_usd"] - 3.75) < 1e-6
+    assert pricing["gemini-3.8-flash"]["pricing_version"] == "gemini-3.8-flash:2026-promo-v1"
+
+    assert "gemini-embedding-2" in pricing
+    assert abs(pricing["gemini-embedding-2"]["input_cost_per_million_usd"] - 0.20) < 1e-6
+    assert abs(pricing["gemini-embedding-2"]["output_cost_per_million_usd"] - 0.0) < 1e-6
+    assert pricing["gemini-embedding-2"]["pricing_version"] == "gemini-embedding-2:standard-v1"
+
 

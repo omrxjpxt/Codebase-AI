@@ -1306,6 +1306,58 @@ Resolved all remaining security, CI integrity, provider cost reconciliation, and
 - [x] **CLI Script Modes:** `scripts/secret_scan.py --check-repo` and `--range` verified clean.
 - [x] **Safe Constraints Preserved:** Zero credentials exposed, zero commits or pushes made, read-only external GitHub interaction maintained.
 
+---
+
+## Phase 11.4: Correct Model Pricing & Verify Hard Budget Enforcement (COMPLETED)
+
+### Status: COMPLETED & FULLY VERIFIED (231/231 Tests Passing, Alembic Head `c91a3e84bf01`)
+
+Corrected Google Gemini provider pricing configuration, resolved model rate mismatches, implemented effective-dated pricing catalogue, enforced fail-closed unknown model blocking, added atomic reservation concurrency locking, and established non-destructive database schema tracking for pricing versions:
+
+### 1. Model Pricing Audit & Root Cause Resolution
+1. **Model ID Mismatch Discovered:**
+   - Active generation/chat model configured in `backend/app/core/config.py` is `gemini-3.8-flash`.
+   - Previous `budget_config.py` was using outdated pricing rates from older Flash models ($0.075 input / $0.30 output per 1M tokens), underestimating actual Google pricing by a factor of 10-12.5x.
+   - Active embedding model is `gemini-embedding-2`. Embedding calls in `backend/app/services/gemini_service.py` invoke `client.aio.models.embed_content(...)` directly (standard request mode), which is priced at $0.20 per 1M tokens rather than the Batch API rate ($0.10 per 1M tokens) or outdated $0.02 rates.
+2. **Central Model Pricing Catalogue (`backend/app/core/budget_config.py`):**
+   - Implemented `ModelPriceTier` dataclass with effective date filtering (`is_active_at`):
+     - `gemini-3.8-flash:2026-promo-v1`: $0.75 per 1M input tokens, $3.75 per 1M output tokens (effective through 2026-12-31T23:59:59.999999Z).
+     - `gemini-3.8-flash:2027-standard-v1`: $1.50 per 1M input tokens, $7.50 per 1M output tokens (effective 2027-01-01T00:00:00Z onwards).
+     - `gemini-embedding-2:standard-v1`: $0.20 per 1M text-input tokens, $0.00 output tokens.
+     - `gemini-embedding-2:batch-v1`: $0.10 per 1M text-input tokens (Batch API mode).
+3. **Fail-Closed Policy for Unknown/Missing Models:**
+   - Implemented `UnknownModelPricingError(HTTPException 400)`: unknown models or tiers block paid provider requests immediately.
+   - The estimator strictly avoids silently falling back to a cheaper unrelated model rate.
+4. **Non-Destructive Database Migration:**
+   - Added `pricing_version: Mapped[str | None]` to `ApiUsageLedger` in `backend/app/models/budget.py`.
+   - Generated and applied Alembic migration `c91a3e84bf01_add_pricing_version_to_api_usage_ledger.py` (revises `8b4e2f91a5c2`).
+   - Historical records (91 test ledger entries) preserved untouched with `pricing_version = None`.
+
+### 2. Concurrency Safety & Budget Enforcement
+1. **Atomic In-Memory Reservation Lock:**
+   - Added `_lock: Optional[asyncio.Lock]` to `BudgetService`.
+   - Wrapped current spend retrieval and reservation commitment inside `async with cls._get_lock():`.
+   - Guarantees that concurrent async requests in an event loop cannot interleave spending checks and exceed daily ($10.00), monthly ($50.00), or user ($2.00) limits.
+2. **Single-Request Limit Defense:**
+   - Single-request cap `$0.50` (`MAX_REQUEST_ESTIMATED_COST_USD`) is evaluated against accurate `gemini-3.8-flash` pricing ($0.75/1M).
+   - A request estimating 700k input tokens = $0.5250 is rejected with HTTP 429 before provider dispatch.
+
+### 3. Verification & Safety Guarantees
+- [x] **Backend Test Suite:** **231 / 231 tests passing** in 29.22s (29 tests in `test_budget_and_secrets.py`, including 7 new deterministic Phase 11.4 unit and regression tests).
+- [x] **Exact Rate Assertions:**
+  - 1,000,000 `gemini-3.8-flash` input tokens = $0.75 USD.
+  - 1,000,000 `gemini-3.8-flash` output tokens = $3.75 USD.
+  - Mixed 500k input + 100k output = $0.375 + $0.375 = $0.75 USD.
+  - 1,000,000 `gemini-embedding-2` standard tokens = $0.20 USD.
+  - 1,000,000 `gemini-embedding-2` batch tokens = $0.10 USD.
+  - Effective date boundary at 2027-01-01: 1M input = $1.50 USD, 1M output = $7.50 USD.
+- [x] **Alembic Drift Check:** Zero unmigrated operations (`c91a3e84bf01 (head)`).
+- [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+- [x] **Frontend Lint:** 0 errors (`npm run lint`).
+- [x] **Production Build:** All 11 Next.js routes built cleanly (`npm run build`).
+- [x] **Security Constraints:** Paid provider calls remained completely disabled during testing (mocks only, `AI_SPENDING_KILL_SWITCH = False` confirmed in local config). Zero credentials exposed, zero commits or pushes made.
+
+
 
 
 

@@ -1,12 +1,13 @@
 import uuid
 import logging
+import asyncio
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Tuple
 from sqlalchemy import select, func, and_, case
 from fastapi import HTTPException, status
 
 from app.core.config import settings
-from app.core.budget_config import calculate_cost_usd, estimate_token_count
+from app.core.budget_config import calculate_cost_usd, estimate_token_count, resolve_pricing, UnknownModelPricingError
 from app.models.budget import ApiUsageLedger
 from app.db.database import AsyncSessionLocal
 
@@ -55,12 +56,14 @@ class BudgetReservation:
         operation_type: str,
         estimated_cost_usd: float,
         estimated_tokens: int,
+        pricing_version: Optional[str] = None,
     ):
         self.reservation_id = reservation_id
         self.model = model
         self.operation_type = operation_type
         self.estimated_cost_usd = estimated_cost_usd
         self.estimated_tokens = estimated_tokens
+        self.pricing_version = pricing_version
         self.is_resolved = False
 
     async def complete(
@@ -83,7 +86,8 @@ class BudgetReservation:
         except (TypeError, ValueError):
             c_tokens = 0
 
-        actual_cost = float(calculate_cost_usd(self.model, p_tokens, c_tokens))
+        pricing_res = resolve_pricing(self.model, p_tokens, c_tokens)
+        actual_cost = pricing_res.cost_usd
 
         async with AsyncSessionLocal() as db:
             stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
@@ -94,10 +98,11 @@ class BudgetReservation:
                 entry.completion_tokens = c_tokens
                 entry.total_tokens = p_tokens + c_tokens
                 entry.actual_cost_usd = actual_cost
+                entry.pricing_version = pricing_res.pricing_version
                 await db.commit()
                 logger.info(
                     f"Budget reservation {self.reservation_id} completed: "
-                    f"{p_tokens}+{c_tokens} tokens = ${actual_cost:.6f} USD"
+                    f"{p_tokens}+{c_tokens} tokens = ${actual_cost:.6f} USD ({pricing_res.pricing_version})"
                 )
         return actual_cost
 
@@ -117,6 +122,8 @@ class BudgetReservation:
             if entry:
                 entry.status = "uncertain"
                 entry.actual_cost_usd = self.estimated_cost_usd
+                if self.pricing_version:
+                    entry.pricing_version = self.pricing_version
                 await db.commit()
                 logger.warning(
                     f"Budget reservation {self.reservation_id} marked UNCERTAIN ({reason}): "
@@ -145,6 +152,14 @@ class BudgetReservation:
 
 
 class BudgetService:
+    _lock: Optional[asyncio.Lock] = None
+
+    @classmethod
+    def _get_lock(cls) -> asyncio.Lock:
+        if cls._lock is None:
+            cls._lock = asyncio.Lock()
+        return cls._lock
+
     @staticmethod
     def _get_time_boundaries() -> Tuple[datetime, datetime]:
         now = datetime.now(timezone.utc)
@@ -275,7 +290,9 @@ class BudgetService:
 
         # 2. Token & Cost Estimation
         estimated_tokens = estimate_token_count(estimated_input_text)
-        estimated_cost = calculate_cost_usd(model, estimated_tokens, estimated_output_tokens)
+        pricing_res = resolve_pricing(model, estimated_tokens, estimated_output_tokens)
+        estimated_cost = pricing_res.cost_usd
+        pricing_version = pricing_res.pricing_version
 
         # 3. Per-Request Limit Check
         max_request_cost = getattr(settings, "MAX_REQUEST_ESTIMATED_COST_USD", 0.50)
@@ -288,58 +305,60 @@ class BudgetService:
                 detail=f"Estimated request cost (${estimated_cost:.4f}) exceeds the single-request maximum limit of ${max_request_cost:.2f}.",
             )
 
-        # 4. Global & User Spending Limits Check
-        spending = await cls.get_current_spending(user_id=user_id)
-        daily_limit = getattr(settings, "DAILY_AI_BUDGET_USD", 10.00)
-        monthly_limit = getattr(settings, "MONTHLY_AI_BUDGET_USD", 50.00)
-        user_daily_limit = getattr(settings, "USER_DAILY_AI_BUDGET_USD", 2.00)
+        # 4 & 5. Concurrency-safe spending check and reservation persistence
+        async with cls._get_lock():
+            spending = await cls.get_current_spending(user_id=user_id)
+            daily_limit = getattr(settings, "DAILY_AI_BUDGET_USD", 10.00)
+            monthly_limit = getattr(settings, "MONTHLY_AI_BUDGET_USD", 50.00)
+            user_daily_limit = getattr(settings, "USER_DAILY_AI_BUDGET_USD", 2.00)
 
-        if spending["daily_spend"] + estimated_cost > daily_limit:
-            logger.error(
-                f"Daily AI budget cap reached: ${spending['daily_spend']:.2f} + ${estimated_cost:.4f} > ${daily_limit:.2f}"
-            )
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Daily AI budget exhausted (${spending['daily_spend']:.2f} / ${daily_limit:.2f}). Hard spending limit enforced.",
-            )
+            if spending["daily_spend"] + estimated_cost > daily_limit:
+                logger.error(
+                    f"Daily AI budget cap reached: ${spending['daily_spend']:.2f} + ${estimated_cost:.4f} > ${daily_limit:.2f}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Daily AI budget exhausted (${spending['daily_spend']:.2f} / ${daily_limit:.2f}). Hard spending limit enforced.",
+                )
 
-        if spending["monthly_spend"] + estimated_cost > monthly_limit:
-            logger.error(
-                f"Monthly AI budget cap reached: ${spending['monthly_spend']:.2f} + ${estimated_cost:.4f} > ${monthly_limit:.2f}"
-            )
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Monthly AI budget exhausted (${spending['monthly_spend']:.2f} / ${monthly_limit:.2f}). Hard spending limit enforced.",
-            )
+            if spending["monthly_spend"] + estimated_cost > monthly_limit:
+                logger.error(
+                    f"Monthly AI budget cap reached: ${spending['monthly_spend']:.2f} + ${estimated_cost:.4f} > ${monthly_limit:.2f}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Monthly AI budget exhausted (${spending['monthly_spend']:.2f} / ${monthly_limit:.2f}). Hard spending limit enforced.",
+                )
 
-        if user_id and (spending["user_daily_spend"] + estimated_cost > user_daily_limit):
-            logger.warning(
-                f"User daily budget cap reached for user {user_id}: ${spending['user_daily_spend']:.2f} + ${estimated_cost:.4f} > ${user_daily_limit:.2f}"
-            )
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Your daily AI budget has been reached (${spending['user_daily_spend']:.2f} / ${user_daily_limit:.2f}).",
-            )
+            if user_id and (spending["user_daily_spend"] + estimated_cost > user_daily_limit):
+                logger.warning(
+                    f"User daily budget cap reached for user {user_id}: ${spending['user_daily_spend']:.2f} + ${estimated_cost:.4f} > ${user_daily_limit:.2f}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Your daily AI budget has been reached (${spending['user_daily_spend']:.2f} / ${user_daily_limit:.2f}).",
+                )
 
-        # 5. Atomically persist reservation to prevent race conditions across parallel workers
-        reservation_id = uuid.uuid4()
-        async with AsyncSessionLocal() as db:
-            ledger_entry = ApiUsageLedger(
-                id=reservation_id,
-                user_id=user_id,
-                repository_id=repository_id,
-                provider="gemini",
-                model=model,
-                operation_type=operation_type,
-                status="reserved",
-                prompt_tokens=estimated_tokens,
-                completion_tokens=estimated_output_tokens,
-                total_tokens=estimated_tokens + estimated_output_tokens,
-                estimated_cost_usd=estimated_cost,
-                actual_cost_usd=0.0,
-            )
-            db.add(ledger_entry)
-            await db.commit()
+            # Atomically persist reservation to prevent race conditions across parallel workers
+            reservation_id = uuid.uuid4()
+            async with AsyncSessionLocal() as db:
+                ledger_entry = ApiUsageLedger(
+                    id=reservation_id,
+                    user_id=user_id,
+                    repository_id=repository_id,
+                    provider="gemini",
+                    model=model,
+                    operation_type=operation_type,
+                    status="reserved",
+                    prompt_tokens=estimated_tokens,
+                    completion_tokens=estimated_output_tokens,
+                    total_tokens=estimated_tokens + estimated_output_tokens,
+                    estimated_cost_usd=estimated_cost,
+                    actual_cost_usd=0.0,
+                    pricing_version=pricing_version,
+                )
+                db.add(ledger_entry)
+                await db.commit()
 
         return BudgetReservation(
             reservation_id=reservation_id,
@@ -347,6 +366,7 @@ class BudgetService:
             operation_type=operation_type,
             estimated_cost_usd=estimated_cost,
             estimated_tokens=estimated_tokens,
+            pricing_version=pricing_version,
         )
 
     @classmethod

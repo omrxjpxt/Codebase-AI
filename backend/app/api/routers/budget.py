@@ -38,10 +38,16 @@ async def get_pricing_schedule(
     """
     return {
         "provider": "google_genai",
+        "active_models": {
+            "chat": getattr(settings, "CHAT_MODEL", "gemini-3.8-flash"),
+            "embedding": getattr(settings, "EMBEDDING_MODEL", "gemini-embedding-2"),
+        },
         "pricing": {
             model: {
                 "input_cost_per_million_usd": p["input"],
                 "output_cost_per_million_usd": p["output"],
+                "pricing_version": p.get("pricing_version"),
+                "currency": p.get("currency", "USD"),
             }
             for model, p in MODEL_PRICING.items()
         },
