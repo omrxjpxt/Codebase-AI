@@ -250,27 +250,47 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
 ]
 
 CONSERVATIVE_CHARS_PER_TOKEN = 1.0
-STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM = 16
+PER_TURN_STRUCTURAL_ALLOWANCE = 16
+PER_TOOL_SCHEMA_ALLOWANCE = 32
+STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM = 16  # Backwards-compatible alias for turn framing
+
+
+def is_tool_schema_component(obj: Any) -> bool:
+    """Detects whether an object or dictionary represents a function or tool declaration schema."""
+    if obj is None:
+        return False
+    if isinstance(obj, dict):
+        if any(k in obj for k in ("function_declarations", "function_declaration", "tool_config")):
+            return True
+        if "parameters" in obj and ("description" in obj or "name" in obj):
+            return True
+        if obj.get("type") in ("function", "object") and "properties" in obj:
+            return True
+    if hasattr(obj, "function_declarations") or hasattr(obj, "function_declaration"):
+        return True
+    return False
 
 
 def estimate_conservative_token_count(text_or_texts: Any, depth: int = 0) -> int:
     """
-    Computes a strict, verified conservative upper bound on token count for input payload.
+    Computes an empirical conservative upper bound on token count for input payload.
     CodeBase AI strictly supports text-based operations (prompts, repository code chunks, chat turns,
     system instructions, and tool declarations).
 
-    In BPE and subword tokenization, each text token represents at least 1 byte or character.
-    Therefore, max(len(text), len(text.encode('utf-8')), len(text.split())) is a proven upper bound
-    on the number of tokens a text string can produce.
+    In subword tokenization (BPE / SentencePiece), common text characters map to at least 1 byte or character.
+    This offline heuristic calculates max(len(text), len(text.encode('utf-8')), len(text.split())) per text segment,
+    augmented with empirical structural protocol framing allowances:
+    - +16 tokens per conversation turn or message structure (PER_TURN_STRUCTURAL_ALLOWANCE)
+    - +32 tokens per tool schema declaration (PER_TOOL_SCHEMA_ALLOWANCE)
 
-    To guard against protocol and turn-framing overhead (such as <start_of_turn>, <end_of_turn>,
-    JSON schema brackets, role prefixes, etc.), non-empty structured items include a structural framing allowance.
+    IMPORTANT: This estimation is an empirical conservative engineering heuristic for offline reservation
+    and preflight budgeting, NOT a mathematically proven guarantee. Subword merges, model-specific tokenizers,
+    and internal backend protocol envelopes cannot be formally proven offline without the authoritative provider.
+    Authoritative token counting should always prefer Gemini's official count_tokens endpoint using the full
+    canonical GenerateContentRequest when online.
 
-    Fails closed with ValueError for:
-    - Binary content (bytes, bytearray, memoryview)
-    - Multimodal components (inline_data, file_data, image parts, video, audio, PDFs)
-    - Unsupported or unparseable payload types
-    - Deeply nested structures exceeding maximum recursion depth
+    When no defensible count can be established (e.g. unknown types, recursion depth > 20, or binary/multimodal),
+    the function fails closed with ValueError before provider dispatch.
     """
     if depth > 20:
         raise ValueError("Payload structure exceeds maximum recursion depth. Failing closed.")
@@ -306,24 +326,28 @@ def estimate_conservative_token_count(text_or_texts: Any, depth: int = 0) -> int
             if isinstance(item, str):
                 total += estimate_conservative_token_count(item, depth + 1)
             elif isinstance(item, (list, tuple)):
-                total += STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(item, depth + 1)
+                total += PER_TURN_STRUCTURAL_ALLOWANCE + estimate_conservative_token_count(item, depth + 1)
             elif hasattr(item, "inline_data") and getattr(item, "inline_data"):
                 raise ValueError("Multimodal inline_data payload Part is not supported in CodeBase AI. Failing closed.")
             elif hasattr(item, "file_data") and getattr(item, "file_data"):
                 raise ValueError("Multimodal file_data payload Part is not supported in CodeBase AI. Failing closed.")
             elif hasattr(item, "text"):
                 t_count = estimate_conservative_token_count(getattr(item, "text", ""), depth + 1)
-                total += (STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + t_count) if t_count > 0 else 0
+                total += (PER_TURN_STRUCTURAL_ALLOWANCE + t_count) if t_count > 0 else 0
             elif hasattr(item, "parts"):
                 parts = getattr(item, "parts", [])
-                total += STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(parts, depth + 1)
+                total += PER_TURN_STRUCTURAL_ALLOWANCE + estimate_conservative_token_count(parts, depth + 1)
             elif isinstance(item, dict):
                 if "inline_data" in item or "file_data" in item:
                     raise ValueError(
                         "Multimodal payload component (inline_data/file_data/image/audio/video/PDF) "
                         "is not supported in CodeBase AI. Failing closed."
                     )
-                total += STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(list(item.values()), depth + 1)
+                allowance = PER_TOOL_SCHEMA_ALLOWANCE if is_tool_schema_component(item) else PER_TURN_STRUCTURAL_ALLOWANCE
+                total += allowance + estimate_conservative_token_count(list(item.values()), depth + 1)
+            elif is_tool_schema_component(item):
+                decls = getattr(item, "function_declarations", None) or getattr(item, "function_declaration", None)
+                total += PER_TOOL_SCHEMA_ALLOWANCE + (estimate_conservative_token_count(decls, depth + 1) if decls else 0)
             else:
                 raise ValueError(
                     f"Unsupported payload component type: '{type(item).__name__}'. "
@@ -337,7 +361,8 @@ def estimate_conservative_token_count(text_or_texts: Any, depth: int = 0) -> int
                 "Multimodal payload component (inline_data/file_data/image/audio/video/PDF) "
                 "is not supported in CodeBase AI. Failing closed."
             )
-        return STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(list(text_or_texts.values()), depth + 1)
+        allowance = PER_TOOL_SCHEMA_ALLOWANCE if is_tool_schema_component(text_or_texts) else PER_TURN_STRUCTURAL_ALLOWANCE
+        return allowance + estimate_conservative_token_count(list(text_or_texts.values()), depth + 1)
 
     if hasattr(text_or_texts, "inline_data") and getattr(text_or_texts, "inline_data"):
         raise ValueError("Multimodal inline_data payload is not supported in CodeBase AI. Failing closed.")
@@ -349,7 +374,11 @@ def estimate_conservative_token_count(text_or_texts: Any, depth: int = 0) -> int
         return estimate_conservative_token_count(getattr(text_or_texts, "text", ""), depth + 1)
 
     if hasattr(text_or_texts, "parts"):
-        return STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(getattr(text_or_texts, "parts", []), depth + 1)
+        return PER_TURN_STRUCTURAL_ALLOWANCE + estimate_conservative_token_count(getattr(text_or_texts, "parts", []), depth + 1)
+
+    if is_tool_schema_component(text_or_texts):
+        decls = getattr(text_or_texts, "function_declarations", None) or getattr(text_or_texts, "function_declaration", None)
+        return PER_TOOL_SCHEMA_ALLOWANCE + (estimate_conservative_token_count(decls, depth + 1) if decls else 0)
 
     raise ValueError(
         f"Unsupported payload type: '{type(text_or_texts).__name__}'. "

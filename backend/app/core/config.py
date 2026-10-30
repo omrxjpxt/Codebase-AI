@@ -33,7 +33,9 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
 
     # Centralized AI Spending & Budget Controls
-    AI_SPENDING_KILL_SWITCH: bool = False
+    # Defaults to True (kill switch active / fail-safe). Paid operations are blocked
+    # unless AI_SPENDING_KILL_SWITCH is explicitly set to False in environment configuration.
+    AI_SPENDING_KILL_SWITCH: bool = True
     DAILY_AI_BUDGET_USD: float = 10.00
     MONTHLY_AI_BUDGET_USD: float = 50.00
     USER_DAILY_AI_BUDGET_USD: float = 2.00
@@ -67,20 +69,50 @@ INSECURE_JWT_SECRETS = {
 
 def validate_production_configuration(s: Optional[Settings] = None) -> None:
     """
-    Validates that production environment variables are properly configured and safe.
+    Validates that production and audit environment variables are properly configured and safe.
     Enforces that:
     1. JWT_SECRET is >= 32 chars and not a known placeholder or weak default.
     2. CREDENTIAL_ENCRYPTION_KEY is present and distinct from JWT_SECRET.
     3. CORS_ORIGINS does not include wildcard '*' with credentials.
     4. DATABASE_URL is not using insecure default local credentials.
-    Raises RuntimeError on any production security violation.
+    5. AI budget limits are strictly positive and coherent.
+    6. Token bounds are strictly positive.
+    7. AI_SPENDING_KILL_SWITCH is explicitly configured in production and audit environments.
+       - Missing configuration cannot silently permit paid operations in environments requiring
+         a disabled-spending state.
+       - In audit environments, AI_SPENDING_KILL_SWITCH must be True.
+
+    Explicit Procedure for Deliberately Enabling Paid API Calls Later:
+    1. Verify and configure all hard spending caps (DAILY_AI_BUDGET_USD, MONTHLY_AI_BUDGET_USD,
+       USER_DAILY_AI_BUDGET_USD, MAX_REQUEST_ESTIMATED_COST_USD).
+    2. Explicitly set AI_SPENDING_KILL_SWITCH=false in the production environment / secret manager.
+    3. Restart the backend application service.
+    4. Verify via /budget/summary endpoint that kill_switch_status is 'DISABLED' and
+       kill_switch_active is False.
+    5. Monitor the api_usage_ledger and /budget/summary to confirm all provider costs are bounded.
+
+    Raises RuntimeError on any configuration security violation.
     """
     cfg = s or settings
     env = getattr(cfg, "ENVIRONMENT", "").lower()
-    if env not in ("production", "prod"):
+    if env not in ("production", "prod", "audit"):
         return
 
     errors = []
+
+    # In audit environments, spending must be disabled (kill switch active)
+    # Check explicit configuration of AI_SPENDING_KILL_SWITCH
+    is_kill_switch_explicit = (
+        ("AI_SPENDING_KILL_SWITCH" in getattr(cfg, "model_fields_set", set()))
+        or ("AI_SPENDING_KILL_SWITCH" in os.environ)
+    )
+    kill_switch_val = getattr(cfg, "AI_SPENDING_KILL_SWITCH", None)
+
+    if env == "audit":
+        if not is_kill_switch_explicit:
+            errors.append("AI_SPENDING_KILL_SWITCH must be explicitly configured in audit environments.")
+        if kill_switch_val is not True:
+            errors.append("AI_SPENDING_KILL_SWITCH must be True in audit environments to guarantee spending safety.")
 
     # 1. JWT_SECRET checks
     jwt_secret = getattr(cfg, "JWT_SECRET", None) or ""
@@ -91,7 +123,6 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
             errors.append("JWT_SECRET must be at least 32 characters long in production.")
         if jwt_secret.strip().lower() in INSECURE_JWT_SECRETS:
             errors.append("JWT_SECRET is using an insecure default or placeholder string.")
-
 
     # 2. CREDENTIAL_ENCRYPTION_KEY checks
     cred_key = getattr(cfg, "CREDENTIAL_ENCRYPTION_KEY", None) or ""
@@ -127,8 +158,15 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
     if getattr(cfg, "MAX_REQUEST_OUTPUT_TOKENS", 0) <= 0:
         errors.append("MAX_REQUEST_OUTPUT_TOKENS must be a positive integer in production.")
 
+    # 7. Kill-switch check in production
+    if env in ("production", "prod"):
+        if not is_kill_switch_explicit:
+            errors.append("AI_SPENDING_KILL_SWITCH must be explicitly configured in production environments.")
+        if not isinstance(kill_switch_val, bool):
+            errors.append("AI_SPENDING_KILL_SWITCH must be a valid boolean in production.")
+
     if errors:
-        msg = "PRODUCTION CONFIGURATION ERRORS:\n- " + "\n- ".join(errors)
+        msg = f"{env.upper()} CONFIGURATION ERRORS:\n- " + "\n- ".join(errors)
         raise RuntimeError(msg)
 
 

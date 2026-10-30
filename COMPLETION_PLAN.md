@@ -1581,6 +1581,42 @@ Phase 11.8 performed a focused audit and hardening of dispatch crash recovery, s
 - [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks.
 - [x] **Safety & Compliance:** Kill switch verified, zero git commits or pushes, zero credentials exposed.
 
+---
+
+## Phase 11.9: Final Spending Safety Closure (COMPLETED)
+
+### Status: COMPLETED
+Phase 11.9 delivered the final narrow-scope remediations of Phase 11.8 findings:
+1. **Kill-Switch Configuration & Safe Startup Defaults:**
+   - Changed `AI_SPENDING_KILL_SWITCH` default in `Settings` to `True` (fail-safe default so missing configuration cannot silently permit paid operations).
+   - Enabled `AI_SPENDING_KILL_SWITCH=true` in effective local runtime configuration (`backend/.env` and `backend/.env.example`).
+   - Verified the running application reports `kill_switch_active: true` and `kill_switch_status: "ENABLED"` without printing or leaking environment values or secrets.
+   - Enhanced startup validation (`validate_production_configuration`) to enforce explicit configuration of `AI_SPENDING_KILL_SWITCH` in production and audit environments; rejects missing or non-boolean values in production, and strictly enforces `AI_SPENDING_KILL_SWITCH = True` in audit environments.
+   - Documented explicit procedure for deliberately enabling paid API calls later in production.
+   - Verified all provider paths (`count_tokens`, `generate_content`, `generate_content_stream`, `embed_contents_batch`, `embed_content`, `reserve_budget`, repository reindexing) remain strictly blocked while the switch is enabled.
+2. **Automatic Stale-Dispatch Recovery & Concurrency Safety:**
+   - Wired `BudgetService.recover_stale_dispatches()` directly into application startup and background periodic execution (`periodic_stale_dispatch_recovery`, 60s interval).
+   - Made recovery concurrency-safe across multiple application instances and workers via PostgreSQL transaction advisory try-locking (`pg_try_advisory_xact_lock`) with dedicated lock ID `882910291` and in-process `asyncio.Lock()`.
+   - Verified expiration transitions claims to `uncertain` and retains conservative estimated costs against budget caps. Expiration NEVER releases reservations to $0.00 and claims CANNOT be redispatched (retries blocked with `HTTP 409 Conflict`).
+   - Verified recovery across application restarts (crashed dispatches recovered on startup).
+   - Verified healthy requests exceeding 5-minute claim TTL transition from `uncertain` to `completed` upon late response with usage metadata, recording actual tokens and costs.
+   - Verified races between recovery, late completion, and administrator reconciliation: admin reconciliation permanently locks records against late worker updates and prevents late releases.
+3. **Authoritative Token Counting & Empirical Framing Allowances:**
+   - Preferred Gemini's authoritative `count_tokens` endpoint using the full canonical `GenerateContentRequest` structure (contents, system instructions, tools, and repository context).
+   - Maintained strict rejection of binary (`bytes`, `bytearray`, `memoryview`) and multimodal (`inline_data`, `file_data`, video, audio, PDFs) inputs across both `count_tokens` and fallback estimation before any provider dispatch.
+   - Reviewed and applied empirical framing allowances: +16 per-turn (`PER_TURN_STRUCTURAL_ALLOWANCE`) and +32 per-tool-schema (`PER_TOOL_SCHEMA_ALLOWANCE`).
+   - Corrected documentation: explicit that fallback estimation is an empirical conservative engineering heuristic, NOT a mathematical guarantee, acknowledging tokenizer and protocol framing assumptions.
+   - Fail-closed: unparseable/unsupported payloads or unbounded structures fail closed with `HTTP 400 Bad Request` before provider dispatch.
+4. **Verification Results:**
+   - [x] **Backend Pytest Suite:** **274 / 274 tests passing** in 29.56s across 19 test files (13 new comprehensive Phase 11.9 tests in `test_spending_safety_closure.py`).
+   - [x] **Alembic Drift Check:** Migration head `f3a4b5c6d7e8`, clean (`alembic check`).
+   - [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+   - [x] **Frontend Lint:** 0 errors (`npm run lint`).
+   - [x] **Production Build:** Next.js production build clean across all 11 routes (`npm run build`).
+   - [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks.
+   - [x] **Zero Paid Calls Made:** Zero remote API calls dispatched during verification.
+   - [x] **Zero Git Changes Pushed:** Zero commits, tags, pushes, or deployments. Historical usage-ledger data preserved.
+
 
 
 

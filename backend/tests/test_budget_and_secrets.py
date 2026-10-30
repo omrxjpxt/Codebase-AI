@@ -40,6 +40,8 @@ from app.services.change_set_service import (
 
 def _worker_claim_process_target(idempotency_key: str, queue: Any):
     import asyncio
+    from app.core.config import settings
+    settings.AI_SPENDING_KILL_SWITCH = False
     from app.services.budget_service import BudgetService
     from fastapi import HTTPException
 

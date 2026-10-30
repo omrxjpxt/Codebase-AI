@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 # Deterministic 64-bit integer advisory lock key for PostgreSQL
 GLOBAL_BUDGET_ADVISORY_LOCK_ID = 82491028471928374
+STALE_RECOVERY_ADVISORY_LOCK_ID = 882910291
 
 
 def is_confirmed_non_billable_error(exc: Exception) -> bool:
@@ -274,6 +275,7 @@ class BudgetReservation:
 
 class BudgetService:
     _lock: Optional[asyncio.Lock] = None
+    _recovery_lock: Optional[asyncio.Lock] = None
     DISPATCH_CLAIM_TTL_SECONDS: int = 300
 
     @classmethod
@@ -283,37 +285,59 @@ class BudgetService:
         Atomically transitions them to 'uncertain' and retains the full conservative estimated cost.
         Never releases an expired claim because the worker might have already transmitted a billable request.
         Never automatically redispatches the request.
+        Concurrency-safe across multiple application instances and worker tasks.
         """
         effective_ttl = ttl_seconds if ttl_seconds is not None else cls.DISPATCH_CLAIM_TTL_SECONDS
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=effective_ttl)
         now = datetime.now(timezone.utc)
 
-        async with AsyncSessionLocal() as db:
-            stmt = (
-                update(ApiUsageLedger)
-                .where(
-                    ApiUsageLedger.status == "dispatching",
-                    or_(
-                        and_(ApiUsageLedger.claimed_at.isnot(None), ApiUsageLedger.claimed_at < cutoff),
-                        and_(ApiUsageLedger.claimed_at.is_(None), ApiUsageLedger.updated_at < cutoff),
-                    ),
+        if cls._recovery_lock is None:
+            cls._recovery_lock = asyncio.Lock()
+
+        # If recovery is already executing within this process, avoid duplicate redundant work
+        if cls._recovery_lock.locked():
+            return []
+
+        async with cls._recovery_lock:
+            async with AsyncSessionLocal() as db:
+                # Multi-instance mutual exclusion via PostgreSQL advisory try-lock
+                try:
+                    if db.bind and db.bind.dialect.name == "postgresql":
+                        got_lock = (await db.execute(
+                            text("SELECT pg_try_advisory_xact_lock(:lock_id)"),
+                            {"lock_id": STALE_RECOVERY_ADVISORY_LOCK_ID}
+                        )).scalar()
+                        if not got_lock:
+                            logger.debug("Another instance is running stale dispatch recovery; skipping this cycle.")
+                            return []
+                except Exception as lock_err:
+                    logger.debug(f"Advisory lock check skipped: {lock_err}")
+
+                stmt = (
+                    update(ApiUsageLedger)
+                    .where(
+                        ApiUsageLedger.status == "dispatching",
+                        or_(
+                            and_(ApiUsageLedger.claimed_at.isnot(None), ApiUsageLedger.claimed_at < cutoff),
+                            and_(ApiUsageLedger.claimed_at.is_(None), ApiUsageLedger.updated_at < cutoff),
+                        ),
+                    )
+                    .values(
+                        status="uncertain",
+                        actual_cost_usd=ApiUsageLedger.estimated_cost_usd,
+                        updated_at=now,
+                    )
+                    .returning(ApiUsageLedger.id)
                 )
-                .values(
-                    status="uncertain",
-                    actual_cost_usd=ApiUsageLedger.estimated_cost_usd,
-                    updated_at=now,
-                )
-                .returning(ApiUsageLedger.id)
-            )
-            res = await db.execute(stmt)
-            recovered = [row[0] for row in res.fetchall()]
-            await db.commit()
-            if recovered:
-                logger.warning(
-                    f"Recovered {len(recovered)} stale dispatch claims (older than {effective_ttl}s). "
-                    f"Transitioned to UNCERTAIN and retained conservative estimated cost."
-                )
-            return recovered
+                res = await db.execute(stmt)
+                recovered = [row[0] for row in res.fetchall()]
+                await db.commit()
+                if recovered:
+                    logger.warning(
+                        f"Recovered {len(recovered)} stale dispatch claims (older than {effective_ttl}s). "
+                        f"Transitioned to UNCERTAIN and retained conservative estimated cost."
+                    )
+                return recovered
 
     @classmethod
     async def admin_reconcile_entry(
@@ -756,6 +780,7 @@ class BudgetService:
                 ),
             },
             "kill_switch_active": kill_switch,
+            "kill_switch_status": "ENABLED" if kill_switch else "DISABLED",
             "alert_tier": alert_tier,
             "disclaimer": (
                 "Spending metrics are application-enforced estimates based on documented Google GenAI rates. "

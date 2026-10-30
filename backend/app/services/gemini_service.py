@@ -249,9 +249,9 @@ class GeminiService:
             if tools:
                 if isinstance(tools, (list, tuple)):
                     for tool in tools:
-                        _extract(str(tool))
+                        _extract(tool)
                 else:
-                    _extract(str(tools))
+                    _extract(tools)
 
         return texts
 
@@ -281,10 +281,14 @@ class GeminiService:
 
     async def count_tokens(self, contents: Any, model: str, config: Optional[Any] = None) -> Optional[int]:
         """
-        Queries the provider's official count_tokens endpoint.
+        Queries the provider's official count_tokens endpoint using the full canonical request.
         Passes system_instruction and tools via CountTokensConfig if provided.
         Returns exact total_tokens if available, or None in offline/mock mode or on network/API failure.
+        Fails closed with ValueError on binary, multimodal, or unsupported payloads before provider dispatch.
         """
+        # Strict payload validation before any provider interaction (fails closed on binary/multimodal)
+        self._extract_request_input_components(contents, config)
+
         if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
             logger.info("AI_SPENDING_KILL_SWITCH is active; skipping remote count_tokens.")
             return None
@@ -294,19 +298,22 @@ class GeminiService:
                 return None
             count_config = None
             if config is not None:
-                sys_inst = None
-                tools = None
-                if isinstance(config, dict):
-                    sys_inst = config.get("system_instruction")
-                    tools = config.get("tools")
-                elif hasattr(config, "system_instruction"):
-                    sys_inst = getattr(config, "system_instruction", None)
-                    tools = getattr(config, "tools", None)
-                if sys_inst is not None or tools is not None:
-                    count_config = types.CountTokensConfig(
-                        system_instruction=sys_inst,
-                        tools=tools,
-                    )
+                if isinstance(config, types.CountTokensConfig):
+                    count_config = config
+                else:
+                    sys_inst = None
+                    tools = None
+                    if isinstance(config, dict):
+                        sys_inst = config.get("system_instruction")
+                        tools = config.get("tools")
+                    elif hasattr(config, "system_instruction"):
+                        sys_inst = getattr(config, "system_instruction", None)
+                        tools = getattr(config, "tools", None)
+                    if sys_inst is not None or tools is not None:
+                        count_config = types.CountTokensConfig(
+                            system_instruction=sys_inst,
+                            tools=tools,
+                        )
             res = await client.aio.models.count_tokens(model=model, contents=contents, config=count_config)
             if res and hasattr(res, "total_tokens") and isinstance(res.total_tokens, int):
                 return res.total_tokens

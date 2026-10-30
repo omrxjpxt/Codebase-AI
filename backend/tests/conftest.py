@@ -148,3 +148,16 @@ async def client():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def default_test_settings(monkeypatch):
+    """
+    Ensures unit/mock tests execute simulated operations unless explicitly testing
+    circuit-breaker / kill-switch behavior. Effective runtime (.env) defaults to True.
+    """
+    monkeypatch.setattr(settings, "AI_SPENDING_KILL_SWITCH", False)
+

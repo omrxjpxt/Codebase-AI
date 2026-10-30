@@ -22,17 +22,42 @@ from app.core.config import settings, validate_production_configuration
 setup_logging()
 logger = logging.getLogger(__name__)
 
+async def periodic_stale_dispatch_recovery(interval_seconds: int = 60) -> None:
+    """
+    Periodically checks for expired 'dispatching' claims and recovers them to 'uncertain'.
+    Safe across multiple application instances and workers.
+    """
+    from app.services.budget_service import BudgetService
+    logger.info("Started periodic stale-dispatch recovery worker (interval=%ss).", interval_seconds)
+    try:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                recovered = await BudgetService.recover_stale_dispatches()
+                if recovered:
+                    logger.warning("Periodic recovery transitioned %d stale dispatch(es) to 'uncertain'.", len(recovered))
+            except Exception as e:
+                logger.error("Error during periodic stale-dispatch recovery: %s", e)
+    except asyncio.CancelledError:
+        logger.info("Periodic stale-dispatch recovery worker stopped.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Validate general production configuration (secrets, keys, cors, db)
+    # Report actual kill switch state without exposing secrets or environment variables
+    logger.info("AI Spending Kill Switch: %s", "ENABLED" if settings.AI_SPENDING_KILL_SWITCH else "DISABLED")
+
+    # Validate general production & audit configuration (secrets, keys, cors, db, kill switch)
     validate_production_configuration()
 
     # Validate Credential Encryption Keys in production
     from app.core.credential_crypto import validate_production_keys
     validate_production_keys()
 
-    # Validate API key at startup
-    if not settings.GEMINI_API_KEY:
+    # If kill switch is ENABLED, skip any remote provider validation pings
+    if settings.AI_SPENDING_KILL_SWITCH:
+        logger.info("AI_SPENDING_KILL_SWITCH is ENABLED. Remote provider ping skipped at startup.")
+    elif not settings.GEMINI_API_KEY:
         logger.warning("=" * 60)
         logger.warning("GEMINI_API_KEY IS NOT CONFIGURED IN .env!")
         logger.warning("AI features (Chat, Retrieval, Summaries) will fail.")
@@ -53,8 +78,27 @@ async def lifespan(app: FastAPI):
             logger.error(f"Error: {e}")
             logger.error("AI features will fail. Please check your API key.")
             logger.error("=" * 60)
-            
-    yield
+
+    # Automatic Stale-Dispatch Recovery on Startup & Background Worker
+    from app.services.budget_service import BudgetService
+    try:
+        recovered = await BudgetService.recover_stale_dispatches()
+        if recovered:
+            logger.warning("Startup recovery transitioned %d stale dispatch(es) to 'uncertain'.", len(recovered))
+    except Exception as e:
+        logger.error("Startup stale-dispatch recovery encountered error: %s", e)
+
+    recovery_interval = getattr(settings, "STALE_DISPATCH_RECOVERY_INTERVAL_SECONDS", 60)
+    recovery_task = asyncio.create_task(periodic_stale_dispatch_recovery(interval_seconds=recovery_interval))
+
+    try:
+        yield
+    finally:
+        recovery_task.cancel()
+        try:
+            await recovery_task
+        except asyncio.CancelledError:
+            pass
 
 app = FastAPI(
     title="CodeBase AI API",
