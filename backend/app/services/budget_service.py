@@ -1,9 +1,9 @@
 import uuid
 import logging
 import asyncio
-from datetime import datetime, timezone
-from typing import Optional, Dict, Any, Tuple
-from sqlalchemy import select, update, func, and_, case, text
+from datetime import datetime, timezone, timedelta
+from typing import Optional, Dict, Any, Tuple, List
+from sqlalchemy import select, update, func, and_, or_, case, text
 from fastapi import HTTPException, status
 
 from app.core.config import settings
@@ -81,21 +81,28 @@ class BudgetReservation:
         self.idempotency_key = idempotency_key
         self.is_resolved = False
 
-    async def claim_dispatch(self) -> bool:
+    async def claim_dispatch(self, worker_id: Optional[str] = None) -> bool:
         """
         Atomically claims the exclusive right to dispatch a remote provider API call.
-        Transitions status from 'reserved' to 'dispatching'.
+        Transitions status from 'reserved' to 'dispatching', recording claimed_at and worker_id.
         Returns True if this worker claimed dispatch, False if already claimed or resolved.
         Prevents concurrent duplicate requests from executing duplicate paid provider calls.
         """
         if self.is_resolved:
             return False
 
+        effective_worker_id = worker_id or str(uuid.uuid4())
+        now = datetime.now(timezone.utc)
         async with AsyncSessionLocal() as db:
             stmt = (
                 update(ApiUsageLedger)
                 .where(and_(ApiUsageLedger.id == self.reservation_id, ApiUsageLedger.status == "reserved"))
-                .values(status="dispatching", updated_at=datetime.now(timezone.utc))
+                .values(
+                    status="dispatching",
+                    claimed_at=now,
+                    worker_id=effective_worker_id,
+                    updated_at=now,
+                )
             )
             res = await db.execute(stmt)
             await db.commit()
@@ -147,104 +154,218 @@ class BudgetReservation:
 
         pricing_res = resolve_pricing(self.model, p_tokens, c_tokens, cached_tokens=cached_tokens)
         actual_cost = pricing_res.cost_usd
+        now = datetime.now(timezone.utc)
 
         async with AsyncSessionLocal() as db:
-            stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
-            entry = (await db.execute(stmt)).scalar_one_or_none()
-            if not entry:
-                logger.warning(f"Budget reservation {self.reservation_id} not found in database.")
-                return actual_cost
-
-            # Database-level idempotency protection
-            if entry.status in ("completed", "reconciled"):
-                logger.info(f"Budget reservation {self.reservation_id} already finalized (status={entry.status}).")
-                return entry.actual_cost_usd
-            if entry.status == "released":
-                logger.warning(f"Attempted to complete already released reservation {self.reservation_id}. Ignored.")
-                return 0.0
-
-            entry.status = "completed"
-            entry.prompt_tokens = p_tokens
-            entry.completion_tokens = c_tokens
-            entry.total_tokens = p_tokens + c_tokens
-            entry.actual_cost_usd = actual_cost
-            entry.pricing_version = pricing_res.pricing_version
-            entry.updated_at = datetime.now(timezone.utc)
-            await db.commit()
-            logger.info(
-                f"Budget reservation {self.reservation_id} completed: "
-                f"{p_tokens}+{c_tokens} tokens = ${actual_cost:.6f} USD ({pricing_res.pricing_version})"
+            # Atomic state transition: only transition if currently in active non-final state
+            # and strictly NEVER overwrite an already 'reconciled', 'released', or 'completed' entry.
+            stmt = (
+                update(ApiUsageLedger)
+                .where(
+                    ApiUsageLedger.id == self.reservation_id,
+                    ApiUsageLedger.status.in_(["reserved", "dispatching", "uncertain"]),
+                    ApiUsageLedger.status.notin_(["completed", "reconciled", "released"]),
+                )
+                .values(
+                    status="completed",
+                    prompt_tokens=p_tokens,
+                    completion_tokens=c_tokens,
+                    total_tokens=p_tokens + c_tokens,
+                    actual_cost_usd=actual_cost,
+                    pricing_version=pricing_res.pricing_version,
+                    updated_at=now,
+                )
             )
-        return actual_cost
+            res = await db.execute(stmt)
+            await db.commit()
+
+            if (res.rowcount or 0) > 0:
+                logger.info(
+                    f"Budget reservation {self.reservation_id} completed: "
+                    f"{p_tokens}+{c_tokens} tokens = ${actual_cost:.6f} USD ({pricing_res.pricing_version})"
+                )
+                return actual_cost
+            else:
+                sel = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
+                entry = (await db.execute(sel)).scalar_one_or_none()
+                if entry:
+                    logger.info(
+                        f"Budget reservation {self.reservation_id} finalized as '{entry.status}'; "
+                        f"late worker update did not overwrite record."
+                    )
+                    return entry.actual_cost_usd
+                return actual_cost
 
     async def mark_uncertain(self, reason: str = "ambiguous_failure") -> float:
         """
-        Marks reservation as uncertain when a remote call times out or encounters
-        an ambiguous network/server error where provider execution cannot be ruled out.
+        Marks reservation as uncertain when a remote call times out, encounters
+        an ambiguous network/server error, or an in-flight dispatch expires.
         Retains estimated_cost_usd to prevent budget overrun.
-        Database-level idempotency prevents overwriting finalized records.
+        Database-level atomic condition prevents overwriting finalized records.
         """
         if self.is_resolved:
             return 0.0
         self.is_resolved = True
+        now = datetime.now(timezone.utc)
 
         async with AsyncSessionLocal() as db:
-            stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
-            entry = (await db.execute(stmt)).scalar_one_or_none()
-            if not entry:
-                return self.estimated_cost_usd
-            if entry.status in ("completed", "reconciled"):
-                logger.info(f"Reservation {self.reservation_id} already finalized as '{entry.status}'. Not marking uncertain.")
-                return entry.actual_cost_usd
-            if entry.status == "released":
-                logger.warning(f"Reservation {self.reservation_id} was already released. Not marking uncertain.")
-                return 0.0
-            if entry.status == "uncertain":
-                return entry.actual_cost_usd
-
-            entry.status = "uncertain"
-            entry.actual_cost_usd = self.estimated_cost_usd
-            if self.pricing_version:
-                entry.pricing_version = self.pricing_version
-            entry.updated_at = datetime.now(timezone.utc)
-            await db.commit()
-            logger.warning(
-                f"Budget reservation {self.reservation_id} marked UNCERTAIN ({reason}): "
-                f"Retaining estimated cost ${self.estimated_cost_usd:.6f} USD against budget."
+            stmt = (
+                update(ApiUsageLedger)
+                .where(
+                    ApiUsageLedger.id == self.reservation_id,
+                    ApiUsageLedger.status.in_(["reserved", "dispatching"]),
+                )
+                .values(
+                    status="uncertain",
+                    actual_cost_usd=self.estimated_cost_usd,
+                    pricing_version=self.pricing_version,
+                    updated_at=now,
+                )
             )
-        return self.estimated_cost_usd
+            res = await db.execute(stmt)
+            await db.commit()
+            if (res.rowcount or 0) > 0:
+                logger.warning(
+                    f"Budget reservation {self.reservation_id} marked UNCERTAIN ({reason}): "
+                    f"Retaining estimated cost ${self.estimated_cost_usd:.6f} USD against budget."
+                )
+            else:
+                sel = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
+                entry = (await db.execute(sel)).scalar_one_or_none()
+                if entry:
+                    return entry.actual_cost_usd
+            return self.estimated_cost_usd
 
     async def release(self, reason: str = "confirmed_non_billable") -> None:
         """
         Releases the reserved budget back to the pool ONLY for confirmed non-billable
         errors (e.g. failure before dispatch, HTTP 400/401/403/429 rejections).
         Zeroes out actual_cost_usd and marks status as 'released'.
-        Database-level idempotency prevents releasing completed or reconciled records.
+        Atomic condition prevents releasing completed, reconciled, or uncertain records.
         """
         if self.is_resolved:
             return
         self.is_resolved = True
+        now = datetime.now(timezone.utc)
 
         async with AsyncSessionLocal() as db:
-            stmt = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
-            entry = (await db.execute(stmt)).scalar_one_or_none()
-            if not entry:
-                return
-            if entry.status in ("completed", "reconciled", "uncertain"):
-                logger.warning(f"Cannot release reservation {self.reservation_id} because it is already finalized as '{entry.status}'.")
-                return
-            if entry.status == "released":
-                return
-
-            entry.status = "released"
-            entry.actual_cost_usd = 0.0
-            entry.updated_at = datetime.now(timezone.utc)
+            stmt = (
+                update(ApiUsageLedger)
+                .where(
+                    ApiUsageLedger.id == self.reservation_id,
+                    ApiUsageLedger.status.in_(["reserved", "dispatching"]),
+                )
+                .values(
+                    status="released",
+                    actual_cost_usd=0.0,
+                    updated_at=now,
+                )
+            )
+            res = await db.execute(stmt)
             await db.commit()
-            logger.info(f"Budget reservation {self.reservation_id} released ({reason}): cost set to 0.0.")
+            if (res.rowcount or 0) > 0:
+                logger.info(f"Budget reservation {self.reservation_id} released ({reason}): cost set to 0.0.")
+            else:
+                logger.warning(
+                    f"Could not release reservation {self.reservation_id}: "
+                    "record is already completed, reconciled, released, or uncertain."
+                )
 
 
 class BudgetService:
     _lock: Optional[asyncio.Lock] = None
+    DISPATCH_CLAIM_TTL_SECONDS: int = 300
+
+    @classmethod
+    async def recover_stale_dispatches(cls, ttl_seconds: Optional[int] = None) -> List[uuid.UUID]:
+        """
+        Detects expired 'dispatching' claims where the worker may have crashed or hung.
+        Atomically transitions them to 'uncertain' and retains the full conservative estimated cost.
+        Never releases an expired claim because the worker might have already transmitted a billable request.
+        Never automatically redispatches the request.
+        """
+        effective_ttl = ttl_seconds if ttl_seconds is not None else cls.DISPATCH_CLAIM_TTL_SECONDS
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=effective_ttl)
+        now = datetime.now(timezone.utc)
+
+        async with AsyncSessionLocal() as db:
+            stmt = (
+                update(ApiUsageLedger)
+                .where(
+                    ApiUsageLedger.status == "dispatching",
+                    or_(
+                        and_(ApiUsageLedger.claimed_at.isnot(None), ApiUsageLedger.claimed_at < cutoff),
+                        and_(ApiUsageLedger.claimed_at.is_(None), ApiUsageLedger.updated_at < cutoff),
+                    ),
+                )
+                .values(
+                    status="uncertain",
+                    actual_cost_usd=ApiUsageLedger.estimated_cost_usd,
+                    updated_at=now,
+                )
+                .returning(ApiUsageLedger.id)
+            )
+            res = await db.execute(stmt)
+            recovered = [row[0] for row in res.fetchall()]
+            await db.commit()
+            if recovered:
+                logger.warning(
+                    f"Recovered {len(recovered)} stale dispatch claims (older than {effective_ttl}s). "
+                    f"Transitioned to UNCERTAIN and retained conservative estimated cost."
+                )
+            return recovered
+
+    @classmethod
+    async def admin_reconcile_entry(
+        cls,
+        ledger_id: uuid.UUID,
+        actual_prompt_tokens: int,
+        actual_completion_tokens: int,
+        admin_notes: Optional[str] = None,
+    ) -> float:
+        """
+        Provides a safe administrative reconciliation path for uncertain or stale records.
+        Transitions status to 'reconciled', calculates authoritative cost from exact tokens,
+        and permanently locks the record against being overwritten by late worker updates.
+        """
+        async with AsyncSessionLocal() as db:
+            sel = select(ApiUsageLedger).where(ApiUsageLedger.id == ledger_id)
+            entry = (await db.execute(sel)).scalar_one_or_none()
+            if not entry:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Ledger entry {ledger_id} not found."
+                )
+            if entry.status == "released":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Ledger entry {ledger_id} is marked 'released' and cannot be reconciled."
+                )
+
+            pricing_res = resolve_pricing(entry.model, actual_prompt_tokens, actual_completion_tokens)
+            actual_cost = pricing_res.cost_usd
+            now = datetime.now(timezone.utc)
+
+            upd = (
+                update(ApiUsageLedger)
+                .where(ApiUsageLedger.id == ledger_id, ApiUsageLedger.status.notin_(["released"]))
+                .values(
+                    status="reconciled",
+                    prompt_tokens=actual_prompt_tokens,
+                    completion_tokens=actual_completion_tokens,
+                    total_tokens=actual_prompt_tokens + actual_completion_tokens,
+                    actual_cost_usd=actual_cost,
+                    pricing_version=pricing_res.pricing_version,
+                    updated_at=now,
+                )
+            )
+            await db.execute(upd)
+            await db.commit()
+            logger.info(
+                f"Admin reconciled ledger {ledger_id}: status=reconciled, "
+                f"{actual_prompt_tokens}+{actual_completion_tokens} tokens = ${actual_cost:.6f} USD"
+            )
+            return actual_cost
 
     @classmethod
     def _get_lock(cls) -> asyncio.Lock:
@@ -487,8 +608,8 @@ class BudgetService:
                             detail=f"Idempotency key '{idempotency_key}' already used with different request parameters or content.",
                         )
 
-                    # Reusing an uncertain/released/reconciled/failed/cancelled reservation cannot make unbudgeted calls
-                    if existing.status in ("uncertain", "released", "reconciled", "failed", "cancelled"):
+                    # Reusing an uncertain/released/reconciled/completed/failed/cancelled reservation cannot make unbudgeted calls
+                    if existing.status in ("completed", "reconciled", "uncertain", "released", "failed", "cancelled"):
                         logger.warning(
                             f"Idempotency key '{idempotency_key}' is already finalized as '{existing.status}'. "
                             "A new idempotency key is required for retries."

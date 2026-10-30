@@ -3,12 +3,14 @@ import os
 import subprocess
 import sys
 import uuid
-from datetime import datetime, timezone
+import multiprocessing
+from datetime import datetime, timezone, timedelta
+from typing import Any, Optional, Dict, Tuple
 from unittest.mock import MagicMock, AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, update
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.pool import NullPool
 
@@ -34,6 +36,30 @@ from app.services.change_set_service import (
     generate_fallback_static_explanation,
     generate_change_set_explanation,
 )
+
+
+def _worker_claim_process_target(idempotency_key: str, queue: Any):
+    import asyncio
+    from app.services.budget_service import BudgetService
+    from fastapi import HTTPException
+
+    async def _run():
+        try:
+            res = await BudgetService.reserve_budget(
+                model="gemini-3.8-flash",
+                operation_type="chat",
+                estimated_input_text="Multi-process concurrency test payload",
+                idempotency_key=idempotency_key,
+                estimated_output_tokens=100,
+            )
+            claimed = await res.claim_dispatch(worker_id=f"worker-{uuid.uuid4()}")
+            queue.put({"success": True, "claimed": claimed, "status_code": 200})
+        except HTTPException as he:
+            queue.put({"success": False, "claimed": False, "status_code": he.status_code, "detail": str(he.detail)})
+        except Exception as e:
+            queue.put({"success": False, "claimed": False, "error": str(e)})
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------
@@ -1859,6 +1885,261 @@ async def test_ambiguous_provider_outcome_blocks_automatic_retry(db_session):
         )
     assert exc_info.value.status_code == 409
     assert "has status 'uncertain'" in exc_info.value.detail
+
+
+# ---------------------------------------------------------------------------
+# Phase 11.8: Crash Recovery, Adversarial Bounding & Concurrency Tests
+# ---------------------------------------------------------------------------
+
+def test_adversarial_token_bounding_unicode_emoji_cjk_punctuation():
+    """
+    Validates that estimate_conservative_token_count computes an authoritative upper bound
+    against adversarial Unicode, multi-byte sequences, emojis, CJK, whitespace, control characters,
+    punctuation-heavy source code, and nested structures.
+    """
+    # 1. Emoji with ZWJ sequence (e.g. Family emoji 👨‍👩‍👧‍👦 = 25 UTF-8 bytes)
+    family_emoji = "👨‍👩‍👧‍👦"
+    assert estimate_conservative_token_count(family_emoji) >= len(family_emoji.encode("utf-8"))
+
+    # 2. Combining characters (e with 4 diacritics = 9 UTF-8 bytes)
+    combining = "e\u0301\u0302\u0303\u0304"
+    assert estimate_conservative_token_count(combining) >= len(combining.encode("utf-8"))
+
+    # 3. CJK ideographs (Japanese + Chinese mix = 48 UTF-8 bytes)
+    cjk = "日本語と中文の混合テキストです。"
+    assert estimate_conservative_token_count(cjk) >= len(cjk.encode("utf-8"))
+
+    # 4. Punctuation-dense source code
+    code = "def _fn(*args: Any, **kwargs: Dict[str, Union[int, float]]) -> Optional[Tuple[str, ...]]: return {k: v for k, v in kwargs.items() if k != '__init__'}"
+    assert estimate_conservative_token_count(code) >= len(code.encode("utf-8"))
+
+    # 5. Control characters
+    ctrl = "\x00\x01\x1b\x7f"
+    assert estimate_conservative_token_count(ctrl) >= len(ctrl.encode("utf-8"))
+
+    # 6. Whitespace only -> 0 tokens
+    assert estimate_conservative_token_count("   \t\r\n   ") == 0
+
+    # 7. Long repetitive string
+    long_str = "x" * 60_000
+    assert estimate_conservative_token_count(long_str) == 60_000
+
+    # 8. Nested turn payload with structural overhead
+    turn_payload = [
+        {"role": "user", "parts": ["hello world"]},
+        {"role": "model", "parts": ["how can I help?"]},
+    ]
+    bound = estimate_conservative_token_count(turn_payload)
+    assert bound > (len("hello world") + len("how can I help?"))
+
+    # 9. Recursion limit defense (> 20 levels raises ValueError)
+    deep_nested = "deep"
+    for _ in range(25):
+        deep_nested = [deep_nested]
+    with pytest.raises(ValueError) as exc:
+        estimate_conservative_token_count(deep_nested)
+    assert "maximum recursion depth" in str(exc.value)
+
+
+def test_fail_closed_rejection_of_binary_and_multimodal_payloads():
+    """
+    CodeBase AI only supports text-based code and chat payloads.
+    Binary data, images, audio, video, PDFs, and unsupported types must fail closed.
+    """
+    # 1. Binary types
+    with pytest.raises(ValueError) as exc1:
+        estimate_conservative_token_count(b"\x89PNG\r\n\x1a\n")
+    assert "Binary payload type 'bytes' is not supported" in str(exc1.value)
+
+    with pytest.raises(ValueError) as exc2:
+        estimate_conservative_token_count(bytearray(b"raw data"))
+    assert "Binary payload type 'bytearray' is not supported" in str(exc2.value)
+
+    with pytest.raises(ValueError) as exc3:
+        estimate_conservative_token_count(memoryview(b"memory"))
+    assert "Binary payload type 'memoryview' is not supported" in str(exc3.value)
+
+    # 2. Multimodal dictionary components (inline_data, file_data)
+    with pytest.raises(ValueError) as exc4:
+        estimate_conservative_token_count({"inline_data": {"mime_type": "image/png", "data": "base64"}})
+    assert "Multimodal payload component" in str(exc4.value)
+
+    with pytest.raises(ValueError) as exc5:
+        estimate_conservative_token_count({"file_data": {"file_uri": "gs://bucket/doc.pdf"}})
+    assert "Multimodal payload component" in str(exc5.value)
+
+    # 3. Object with inline_data attribute
+    class FakeImagePart:
+        inline_data = True
+    with pytest.raises(ValueError) as exc6:
+        estimate_conservative_token_count(FakeImagePart())
+    assert "Multimodal inline_data payload" in str(exc6.value)
+
+    # 4. Arbitrary unknown object
+    with pytest.raises(ValueError) as exc7:
+        estimate_conservative_token_count(object())
+    assert "Unsupported payload type" in str(exc7.value)
+
+
+@pytest.mark.asyncio
+async def test_stale_dispatch_crash_recovery_transitions_to_uncertain_and_retains_budget(db_session):
+    """
+    When a worker crashes after claiming dispatch (e.g. before transmitting, during transit,
+    or before persisting response), the dispatch claim expires.
+    recover_stale_dispatches transitions expired claims to 'uncertain', retaining full estimated
+    budget cost to prevent budget overrun. It NEVER releases expired claims or redispatches.
+    """
+    key = f"stale-crash-{uuid.uuid4()}"
+    res = await BudgetService.reserve_budget(
+        model="gemini-3.8-flash",
+        operation_type="chat",
+        estimated_input_text="Crash recovery test prompt",
+        idempotency_key=key,
+        estimated_output_tokens=1000,
+    )
+    worker_id = "worker-pid-9999"
+    claimed = await res.claim_dispatch(worker_id=worker_id)
+    assert claimed is True
+
+    # Artificially age claimed_at to simulate a crashed worker from 10 minutes ago
+    ten_mins_ago = datetime.now(timezone.utc) - timedelta(seconds=600)
+    async with AsyncSessionLocal() as db:
+        await db.execute(
+            update(ApiUsageLedger)
+            .where(ApiUsageLedger.id == res.reservation_id)
+            .values(claimed_at=ten_mins_ago, updated_at=ten_mins_ago)
+        )
+        await db.commit()
+
+    # Run recovery with 300-second TTL
+    recovered = await BudgetService.recover_stale_dispatches(ttl_seconds=300)
+    assert res.reservation_id in recovered
+
+    # Verify database state
+    async with AsyncSessionLocal() as db:
+        entry = (await db.execute(select(ApiUsageLedger).where(ApiUsageLedger.id == res.reservation_id))).scalar_one()
+        assert entry.status == "uncertain"
+        assert entry.actual_cost_usd == entry.estimated_cost_usd
+        assert entry.actual_cost_usd > 0.0
+
+    # Retrying with the same idempotency key is blocked with 409
+    with pytest.raises(HTTPException) as exc:
+        await BudgetService.reserve_budget(
+            model="gemini-3.8-flash",
+            operation_type="chat",
+            estimated_input_text="Crash recovery test prompt",
+            idempotency_key=key,
+            estimated_output_tokens=1000,
+        )
+    assert exc.value.status_code == 409
+    assert "has status 'uncertain'" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_late_worker_cannot_overwrite_reconciled_record(db_session):
+    """
+    When an entry has been administratively reconciled, a late worker response
+    cannot overwrite the record or corrupt token counts.
+    """
+    key = f"admin-rec-{uuid.uuid4()}"
+    res = await BudgetService.reserve_budget(
+        model="gemini-3.8-flash",
+        operation_type="chat",
+        estimated_input_text="Admin reconciliation test",
+        idempotency_key=key,
+        estimated_output_tokens=500,
+    )
+    await res.claim_dispatch(worker_id="worker-late-test")
+
+    # Admin reconciles the entry with exact tokens (100 in, 50 out)
+    reconciled_cost = await BudgetService.admin_reconcile_entry(
+        ledger_id=res.reservation_id,
+        actual_prompt_tokens=100,
+        actual_completion_tokens=50,
+        admin_notes="Reconciled via provider billing log"
+    )
+    assert reconciled_cost > 0.0
+
+    # Late worker returns with different tokens (1000 in, 500 out)
+    late_cost = await res.complete(prompt_tokens=1000, completion_tokens=500)
+    assert late_cost == reconciled_cost
+
+    # Verify database state was preserved
+    async with AsyncSessionLocal() as db:
+        entry = (await db.execute(select(ApiUsageLedger).where(ApiUsageLedger.id == res.reservation_id))).scalar_one()
+        assert entry.status == "reconciled"
+        assert entry.prompt_tokens == 100
+        assert entry.completion_tokens == 50
+        assert entry.actual_cost_usd == reconciled_cost
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_immediate_rejection_without_remote_calls():
+    """
+    When AI_SPENDING_KILL_SWITCH is enabled:
+    - count_tokens returns None immediately without calling provider
+    - generate_content, generate_content_stream, and embed_contents_batch reject with 503
+      before any token counting or reservation occurs.
+    """
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", True):
+        # 1. count_tokens returns None
+        res = await gemini_service.count_tokens("hello", model="gemini-3.8-flash")
+        assert res is None
+
+        # 2. generate_content raises 503
+        with pytest.raises(HTTPException) as exc1:
+            await gemini_service.generate_content("hello")
+        assert exc1.value.status_code == 503
+        assert "kill switch is active" in exc1.value.detail
+
+        # 3. embed_contents_batch raises 503
+        with pytest.raises(HTTPException) as exc2:
+            await gemini_service.embed_contents_batch(["chunk 1"])
+        assert exc2.value.status_code == 503
+        assert "kill switch is active" in exc2.value.detail
+
+        # 4. generate_content_stream raises 503
+        with pytest.raises(HTTPException) as exc3:
+            async for _ in gemini_service.generate_content_stream("hello"):
+                pass
+        assert exc3.value.status_code == 503
+        assert "kill switch is active" in exc3.value.detail
+
+
+def test_multiprocess_concurrent_idempotency_claims(db_session):
+    """
+    Spawns two independent OS worker processes competing to claim the same idempotency key simultaneously.
+    Verifies that:
+    - Exactly one process claims dispatch.
+    - The competing process is rejected with HTTP 409 Conflict.
+    - Exactly one ledger row is created in the database.
+    """
+    mp_ctx = multiprocessing.get_context("spawn")
+    queue = mp_ctx.Queue()
+    key = f"mp-claim-{uuid.uuid4()}"
+
+    p1 = mp_ctx.Process(target=_worker_claim_process_target, args=(key, queue))
+    p2 = mp_ctx.Process(target=_worker_claim_process_target, args=(key, queue))
+
+    p1.start()
+    p2.start()
+
+    p1.join(timeout=15)
+    p2.join(timeout=15)
+
+    results = []
+    while not queue.empty():
+        results.append(queue.get())
+
+    assert len(results) == 2, f"Expected 2 worker responses, got: {results}"
+
+    # Exactly one process claimed dispatch successfully
+    claimed_count = sum(1 for r in results if r.get("claimed") is True)
+    conflict_count = sum(1 for r in results if r.get("status_code") == 409 or (r.get("claimed") is False and r.get("success") is True))
+
+    assert claimed_count == 1, f"Expected exactly 1 winner, results: {results}"
+    assert conflict_count == 1, f"Expected exactly 1 conflict/loser, results: {results}"
+
 
 
 

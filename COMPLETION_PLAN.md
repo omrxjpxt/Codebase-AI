@@ -1531,6 +1531,57 @@ Audited and corrected Google Gemini implicit-cache pricing and usage accounting,
 - [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks.
 - [x] **Kill Switch Protection:** `AI_SPENDING_KILL_SWITCH` verified to halt provider calls with 503 without leaking secrets.
 
+---
+
+## Phase 11.8: Dispatch Crash Recovery & Spending-Bound Verification (COMPLETED)
+
+### Status: COMPLETED
+Phase 11.8 performed a focused audit and hardening of dispatch crash recovery, strict input-token upper bounds, multi-process idempotency concurrency, and runtime kill-switch configuration.
+
+### 1. Strict Input-Token Upper Bound & Fail-Closed Payloads
+1. **Supported Payload Boundaries:**
+   - Established and documented supported payload types strictly as text-based code and chat payloads (prompt strings, repository code chunks, chat turns, system instructions, and JSON-schema tool declarations).
+   - Explicitly rejects binary content (`bytes`, `bytearray`, `memoryview`), multimodal components (`inline_data`, `file_data`, image parts, video, audio, PDFs), and arbitrary unsupported objects with `ValueError`.
+   - Structural framing overhead: +16 tokens per message turn / system instruction, +32 tokens per tool declaration, plus `max(len(text), len(text.encode('utf-8')), len(text.split()))`.
+   - Bounded recursion depth to 20 levels.
+   - Fail-closed behavior: unparseable/unsupported payloads raise `ValueError`, and `reserve_budget` returns `HTTP 400 Bad Request` before provider dispatch.
+   - Tested against adversarial Unicode, ZWJ emojis, CJK, control characters, whitespace, and punctuation-dense code.
+
+### 2. Crash-Safe Stale-Dispatch Recovery
+1. **Dispatch Ownership & Timestamp Tracking:**
+   - Added `claimed_at` (timestamp with timezone, indexed) and `worker_id` (string 128, indexed) to `api_usage_ledger` via migration `f3a4b5c6d7e8`.
+   - `claim_dispatch(worker_id)` atomically records worker identity and claim timestamp on transition from `reserved` to `dispatching`.
+2. **Expired Dispatch Recovery (`recover_stale_dispatches`):**
+   - Implemented `BudgetService.recover_stale_dispatches(ttl_seconds=300)`.
+   - Detects expired claims in `dispatching` status older than TTL.
+   - Atomically transitions expired claims to `status = 'uncertain'` and retains the full conservative reservation (`actual_cost_usd = estimated_cost_usd`) against active budget totals.
+   - Crucially, expired claims are NEVER released to $0.00 and NEVER automatically redispatched. Retries with the same idempotency key are rejected with `HTTP 409 Conflict`.
+3. **Late Worker Update & Admin Reconciliation Protection:**
+   - Atomic state transitions prevent late worker responses from corrupting or overwriting records marked `reconciled` or `released`.
+   - Implemented `BudgetService.admin_reconcile_entry` as a safe administrative reconciliation path that updates exact tokens and locks the entry permanently.
+
+### 3. Multi-Process Concurrency & Idempotency
+1. **Multi-Process Concurrency Verification:**
+   - Multi-process tests execute independent OS worker processes competing simultaneously for the same idempotency key using independent PostgreSQL connections.
+   - Verified that strictly ONE worker wins dispatch ownership (`claim_dispatch() == True`); all losing workers exit before making any provider request with `HTTP 409 Conflict`.
+   - Verified single ledger row creation with zero duplicate provider calls.
+
+### 4. Kill-Switch Runtime Audit
+1. **Audit Findings:**
+   - `AI_SPENDING_KILL_SWITCH`: Currently **DISABLED** (`False` in settings, absent from `backend/.env`).
+   - Startup validation (`validate_production_configuration`) does not currently enforce or check `AI_SPENDING_KILL_SWITCH`.
+   - All provider invocation paths (`count_tokens`, `generate_content`, `generate_content_stream`, `embed_contents_batch`, `reserve_budget`) now verify `AI_SPENDING_KILL_SWITCH` immediately before dispatch, failing with HTTP 503 without remote network traffic.
+
+### 5. Verification Results
+- [x] **Backend Pytest Suite:** **261 / 261 tests passing** in 29.31s across 18 test files (59 tests in `test_budget_and_secrets.py`, including 6 new Phase 11.8 tests).
+- [x] **Alembic Drift Check:** Migration head `f3a4b5c6d7e8`, clean (`alembic check`).
+- [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+- [x] **Frontend Lint:** 0 errors (`npm run lint`).
+- [x] **Production Build:** Next.js production build clean across all 11 routes (`npm run build`).
+- [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks.
+- [x] **Safety & Compliance:** Kill switch verified, zero git commits or pushes, zero credentials exposed.
+
+
 
 
 

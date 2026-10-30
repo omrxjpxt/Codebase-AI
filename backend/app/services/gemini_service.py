@@ -187,25 +187,48 @@ class GeminiService:
         """Extracts text components from contents, system instructions, and tools for token bounding."""
         texts: List[str] = []
 
-        def _extract(obj: Any):
-            if not obj:
+        def _extract(obj: Any, depth: int = 0):
+            if depth > 20:
+                raise ValueError("Payload structure exceeds maximum recursion depth. Failing closed.")
+            if obj is None:
                 return
+            if isinstance(obj, (bytes, bytearray, memoryview)):
+                raise ValueError(
+                    f"Binary payload type '{type(obj).__name__}' is not supported in CodeBase AI. "
+                    "Only text-based code and chat payloads are supported. Failing closed."
+                )
             if isinstance(obj, str):
                 if obj.strip():
                     texts.append(obj)
             elif isinstance(obj, (list, tuple)):
                 for item in obj:
-                    _extract(item)
+                    _extract(item, depth + 1)
             elif isinstance(obj, dict):
-                for v in obj.values():
-                    _extract(v)
+                if "inline_data" in obj or "file_data" in obj:
+                    raise ValueError(
+                        "Multimodal payload component (inline_data/file_data/image/video/audio/PDF) "
+                        "is not supported in CodeBase AI. Failing closed."
+                    )
+                for k, v in obj.items():
+                    if k in ("inline_data", "file_data", "blob", "data") and isinstance(v, (bytes, bytearray, dict)):
+                        raise ValueError(f"Multimodal payload component '{k}' is not supported in CodeBase AI. Failing closed.")
+                    _extract(v, depth + 1)
+            elif hasattr(obj, "inline_data") and getattr(obj, "inline_data"):
+                raise ValueError("Multimodal inline_data payload Part is not supported in CodeBase AI. Failing closed.")
+            elif hasattr(obj, "file_data") and getattr(obj, "file_data"):
+                raise ValueError("Multimodal file_data payload Part is not supported in CodeBase AI. Failing closed.")
             elif hasattr(obj, "text") and getattr(obj, "text"):
                 texts.append(str(getattr(obj, "text")))
             elif hasattr(obj, "parts") and getattr(obj, "parts"):
                 for p in getattr(obj, "parts"):
-                    _extract(p)
+                    _extract(p, depth + 1)
             elif hasattr(obj, "contents") and getattr(obj, "contents"):
-                _extract(getattr(obj, "contents"))
+                _extract(getattr(obj, "contents"), depth + 1)
+            else:
+                raise ValueError(
+                    f"Unsupported payload object of type '{type(obj).__name__}' in request components. "
+                    "Cannot establish a verified token upper bound; failing closed."
+                )
 
         _extract(contents)
 
@@ -224,7 +247,11 @@ class GeminiService:
             elif hasattr(config, "tools"):
                 tools = getattr(config, "tools", None)
             if tools:
-                _extract(str(tools))
+                if isinstance(tools, (list, tuple)):
+                    for tool in tools:
+                        _extract(str(tool))
+                else:
+                    _extract(str(tools))
 
         return texts
 
@@ -258,6 +285,9 @@ class GeminiService:
         Passes system_instruction and tools via CountTokensConfig if provided.
         Returns exact total_tokens if available, or None in offline/mock mode or on network/API failure.
         """
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            logger.info("AI_SPENDING_KILL_SWITCH is active; skipping remote count_tokens.")
+            return None
         try:
             client = self._get_client()
             if not client:
@@ -293,6 +323,11 @@ class GeminiService:
         repository_id: Optional[Any] = None,
         idempotency_key: Optional[str] = None,
     ) -> List[List[float]]:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Emergency AI spending kill switch is active. AI operations are disabled."
+            )
         if not texts:
             return []
 
@@ -416,6 +451,11 @@ class GeminiService:
         operation_type: str = "text_generation",
         idempotency_key: Optional[str] = None,
     ) -> str:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Emergency AI spending kill switch is active. AI operations are disabled."
+            )
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
 
         # 1. Output token bounds & parity
@@ -522,6 +562,11 @@ class GeminiService:
         repository_id: Optional[Any] = None,
         idempotency_key: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Emergency AI spending kill switch is active. AI operations are disabled."
+            )
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
 
         # 1. Output token bounds & parity

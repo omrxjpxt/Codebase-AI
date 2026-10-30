@@ -250,19 +250,39 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
 ]
 
 CONSERVATIVE_CHARS_PER_TOKEN = 1.0
+STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM = 16
 
 
-def estimate_conservative_token_count(text_or_texts: Any) -> int:
+def estimate_conservative_token_count(text_or_texts: Any, depth: int = 0) -> int:
     """
     Computes a strict, verified conservative upper bound on token count for input payload.
-    In BPE and subword tokenization, each token represents at least 1 byte or character.
-    Therefore, max(len(text), len(text.encode('utf-8')), len(text.split())) is a proven,
-    mathematical upper bound on the number of tokens a text can produce.
-    Enforces a minimum of 1 token per non-empty item.
-    Fails closed with ValueError if an unsupported or unparseable payload type is passed.
+    CodeBase AI strictly supports text-based operations (prompts, repository code chunks, chat turns,
+    system instructions, and tool declarations).
+
+    In BPE and subword tokenization, each text token represents at least 1 byte or character.
+    Therefore, max(len(text), len(text.encode('utf-8')), len(text.split())) is a proven upper bound
+    on the number of tokens a text string can produce.
+
+    To guard against protocol and turn-framing overhead (such as <start_of_turn>, <end_of_turn>,
+    JSON schema brackets, role prefixes, etc.), non-empty structured items include a structural framing allowance.
+
+    Fails closed with ValueError for:
+    - Binary content (bytes, bytearray, memoryview)
+    - Multimodal components (inline_data, file_data, image parts, video, audio, PDFs)
+    - Unsupported or unparseable payload types
+    - Deeply nested structures exceeding maximum recursion depth
     """
+    if depth > 20:
+        raise ValueError("Payload structure exceeds maximum recursion depth. Failing closed.")
+
     if text_or_texts is None:
         return 0
+
+    if isinstance(text_or_texts, (bytes, bytearray, memoryview)):
+        raise ValueError(
+            f"Binary payload type '{type(text_or_texts).__name__}' is not supported. "
+            "CodeBase AI only supports text-based code and chat payloads. Failing closed."
+        )
 
     if isinstance(text_or_texts, str):
         cleaned = text_or_texts.strip()
@@ -278,14 +298,32 @@ def estimate_conservative_token_count(text_or_texts: Any) -> int:
         for item in text_or_texts:
             if item is None:
                 continue
+            if isinstance(item, (bytes, bytearray, memoryview)):
+                raise ValueError(
+                    f"Binary payload type '{type(item).__name__}' in list is not supported. "
+                    "CodeBase AI only supports text payloads. Failing closed."
+                )
             if isinstance(item, str):
-                total += estimate_conservative_token_count(item)
+                total += estimate_conservative_token_count(item, depth + 1)
+            elif isinstance(item, (list, tuple)):
+                total += STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(item, depth + 1)
+            elif hasattr(item, "inline_data") and getattr(item, "inline_data"):
+                raise ValueError("Multimodal inline_data payload Part is not supported in CodeBase AI. Failing closed.")
+            elif hasattr(item, "file_data") and getattr(item, "file_data"):
+                raise ValueError("Multimodal file_data payload Part is not supported in CodeBase AI. Failing closed.")
             elif hasattr(item, "text"):
-                total += estimate_conservative_token_count(getattr(item, "text", ""))
+                t_count = estimate_conservative_token_count(getattr(item, "text", ""), depth + 1)
+                total += (STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + t_count) if t_count > 0 else 0
             elif hasattr(item, "parts"):
-                total += estimate_conservative_token_count(getattr(item, "parts", []))
+                parts = getattr(item, "parts", [])
+                total += STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(parts, depth + 1)
             elif isinstance(item, dict):
-                total += estimate_conservative_token_count(list(item.values()))
+                if "inline_data" in item or "file_data" in item:
+                    raise ValueError(
+                        "Multimodal payload component (inline_data/file_data/image/audio/video/PDF) "
+                        "is not supported in CodeBase AI. Failing closed."
+                    )
+                total += STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(list(item.values()), depth + 1)
             else:
                 raise ValueError(
                     f"Unsupported payload component type: '{type(item).__name__}'. "
@@ -294,13 +332,24 @@ def estimate_conservative_token_count(text_or_texts: Any) -> int:
         return total
 
     if isinstance(text_or_texts, dict):
-        return estimate_conservative_token_count(list(text_or_texts.values()))
+        if "inline_data" in text_or_texts or "file_data" in text_or_texts:
+            raise ValueError(
+                "Multimodal payload component (inline_data/file_data/image/audio/video/PDF) "
+                "is not supported in CodeBase AI. Failing closed."
+            )
+        return STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(list(text_or_texts.values()), depth + 1)
+
+    if hasattr(text_or_texts, "inline_data") and getattr(text_or_texts, "inline_data"):
+        raise ValueError("Multimodal inline_data payload is not supported in CodeBase AI. Failing closed.")
+
+    if hasattr(text_or_texts, "file_data") and getattr(text_or_texts, "file_data"):
+        raise ValueError("Multimodal file_data payload is not supported in CodeBase AI. Failing closed.")
 
     if hasattr(text_or_texts, "text"):
-        return estimate_conservative_token_count(getattr(text_or_texts, "text", ""))
+        return estimate_conservative_token_count(getattr(text_or_texts, "text", ""), depth + 1)
 
     if hasattr(text_or_texts, "parts"):
-        return estimate_conservative_token_count(getattr(text_or_texts, "parts", []))
+        return STRUCTURAL_FRAMING_OVERHEAD_PER_ITEM + estimate_conservative_token_count(getattr(text_or_texts, "parts", []), depth + 1)
 
     raise ValueError(
         f"Unsupported payload type: '{type(text_or_texts).__name__}'. "
