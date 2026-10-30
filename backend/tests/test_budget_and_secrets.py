@@ -16,10 +16,12 @@ from app.core.config import settings
 from app.core.budget_config import (
     MODEL_PRICING,
     estimate_token_count,
+    estimate_conservative_token_count,
     estimate_operation_cost,
     calculate_cost_usd,
     resolve_pricing,
     extract_authoritative_gemini_usage,
+    compute_request_hash,
     UnknownModelPricingError,
 )
 from app.db.database import AsyncSessionLocal
@@ -946,7 +948,7 @@ async def test_per_request_limit_enforced_against_real_gemini_3_8_pricing(db_ses
     exceeding MAX_REQUEST_ESTIMATED_COST_USD ($0.50) is blocked before provider dispatch.
     """
     # 700,000 input tokens * $0.75 / 1M = $0.525 > $0.50
-    huge_input = "a" * (700_000 * 4)  # ~736,000 tokens
+    huge_input = "a" * 700_000  # 700,000 tokens at conservative 1.0 char/token bound
 
     with patch.object(settings, "MAX_REQUEST_ESTIMATED_COST_USD", 0.50), \
          patch.object(settings, "MAX_REQUEST_INPUT_TOKENS", 2_000_000):
@@ -1268,7 +1270,7 @@ async def test_tool_use_prompt_tokens_and_cached_usage_accounting():
         completion_tokens=usage["output_tokens"],
         cached_tokens=usage["cached_tokens"],
     )
-    expected_cached = (200 / 1_000_000.0) * 0.1875
+    expected_cached = (200 / 1_000_000.0) * 0.075
     expected_std_in = (350 / 1_000_000.0) * 0.75
     expected_out = (80 / 1_000_000.0) * 3.75
     assert abs(pricing.cached_cost_usd - expected_cached) < 1e-6
@@ -1591,16 +1593,273 @@ async def test_reconciled_reservations_counted_in_active_spending_caps(db_sessio
 
 def test_context_caching_unused_and_storage_caps_documented():
     """
-    Verifies that context caching is not used by CodeBase AI, and verifies
+    Verifies that context caching is not explicitly managed via create_cache, and verifies
     pricing tiers include documented cached token rates distinct from storage costs.
     """
-    # Verify no context caching endpoints are active in the service
+    # Verify no explicit context caching management endpoints are active in the service
     assert not hasattr(gemini_service, "create_cache")
     assert not hasattr(gemini_service, "get_cache")
 
-    # Verify Gemini 3.8 Flash pricing tier documents separate cached input rates
+    # Verify Gemini 3.8 Flash pricing tier documents verified cached input rates ($0.075 / 1M)
     tier = resolve_pricing("gemini-3.8-flash", prompt_tokens=1000).tier
-    assert tier.cached_input_rate_per_1m == 0.1875
+    assert tier.cached_input_rate_per_1m == 0.075
+    assert tier.cache_storage_rate_per_1m_per_hr == 0.50
+
+
+# ==============================================================================
+# Phase 11.7 Focused Audit Tests:
+# Cache Pricing, Fail-Closed Token Bounding & Idempotent Dispatch Claims
+# ==============================================================================
+
+def test_gemini_3_8_flash_implicit_cache_pricing_and_effective_dates():
+    """
+    Verifies official Gemini 3.8 Flash pricing:
+    - Promotional (through Dec 31, 2026): $0.75 standard input, $0.075 cached input, $3.75 output
+    - Standard (from Jan 1, 2027): $1.50 standard input, $0.15 cached input, $7.50 output
+    - Explicit cache storage rates ($0.50/hr promo, $1.00/hr standard) are distinct from implicit caching ($0)
+    - Effective date transition boundary is exact.
+    """
+    from app.core.budget_config import get_model_pricing_tier
+
+    # 1. Active promotional tier
+    dt_promo = datetime(2026, 10, 30, 12, 0, 0, tzinfo=timezone.utc)
+    promo_tier = get_model_pricing_tier("gemini-3.8-flash", as_of=dt_promo)
+    assert promo_tier.pricing_version == "gemini-3.8-flash:2026-promo-v1"
+    assert promo_tier.input_rate_per_1m == 0.75
+    assert promo_tier.output_rate_per_1m == 3.75
+    assert promo_tier.cached_input_rate_per_1m == 0.075
+    assert promo_tier.cache_storage_rate_per_1m_per_hr == 0.50
+
+    # 2. Future standard tier (Jan 1, 2027)
+    dt_2027 = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    std_tier = get_model_pricing_tier("gemini-3.8-flash", as_of=dt_2027)
+    assert std_tier.pricing_version == "gemini-3.8-flash:2027-standard-v1"
+    assert std_tier.input_rate_per_1m == 1.50
+    assert std_tier.output_rate_per_1m == 7.50
+    assert std_tier.cached_input_rate_per_1m == 0.15
+    assert std_tier.cache_storage_rate_per_1m_per_hr == 1.00
+
+    # 3. Transition boundary: 2026-12-31 23:59:59.999999 vs 2027-01-01 00:00:00
+    boundary_before = datetime(2026, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+    boundary_after = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    tier_before = get_model_pricing_tier("gemini-3.8-flash", as_of=boundary_before)
+    tier_after = get_model_pricing_tier("gemini-3.8-flash", as_of=boundary_after)
+    assert tier_before.pricing_version == "gemini-3.8-flash:2026-promo-v1"
+    assert tier_after.pricing_version == "gemini-3.8-flash:2027-standard-v1"
+
+
+def test_cache_hits_misses_and_missing_metadata_accounting():
+    """
+    Verifies accounting across:
+    - Cache hit: discounted 90% rate on cached subset, standard rate on remainder
+    - Cache miss: full standard rate
+    - Missing metadata: conservative fallback (0 cached tokens, no unearned discount)
+    - Zero cache storage charge for implicit caching
+    - No double-counting or negative subtraction
+    """
+    # 1. Cache hit: 10,000 prompt tokens with 8,000 cached (promotional rates)
+    res_hit = resolve_pricing("gemini-3.8-flash", prompt_tokens=10_000, completion_tokens=1_000, cached_tokens=8_000)
+    # 8,000 cached * $0.075 / 1M = $0.000600
+    # 2,000 std in * $0.75 / 1M  = $0.001500
+    # 1,000 out    * $3.75 / 1M  = $0.003750
+    # Total = $0.005850
+    assert abs(res_hit.cached_cost_usd - 0.000600) < 1e-6
+    assert abs(res_hit.input_cost_usd - 0.002100) < 1e-6
+    assert abs(res_hit.output_cost_usd - 0.003750) < 1e-6
+    assert abs(res_hit.cost_usd - 0.005850) < 1e-6
+    assert res_hit.cache_storage_cost_usd == 0.0
+
+    # 2. Cache miss: 10,000 prompt tokens with 0 cached
+    res_miss = resolve_pricing("gemini-3.8-flash", prompt_tokens=10_000, completion_tokens=1_000, cached_tokens=0)
+    # 10,000 std in * $0.75 / 1M = $0.007500
+    # 1,000 out     * $3.75 / 1M = $0.003750
+    # Total = $0.011250
+    assert res_miss.cached_cost_usd == 0.0
+    assert abs(res_miss.input_cost_usd - 0.007500) < 1e-6
+    assert abs(res_miss.cost_usd - 0.011250) < 1e-6
+
+    # 3. Missing metadata: raw usage metadata without cached_content_token_count
+    raw_missing = {"prompt_token_count": 5_000, "candidates_token_count": 500}
+    usage_missing = extract_authoritative_gemini_usage(raw_missing)
+    assert usage_missing["cached_tokens"] == 0
+    res_missing = resolve_pricing("gemini-3.8-flash", prompt_tokens=usage_missing["input_tokens"], cached_tokens=usage_missing["cached_tokens"])
+    # 5,000 billed at full standard input rate = $0.003750
+    assert res_missing.cached_cost_usd == 0.0
+    assert abs(res_missing.input_cost_usd - 0.003750) < 1e-6
+
+    # 4. Corrupted metadata: cached_content_token_count > prompt_token_count
+    res_corrupted = resolve_pricing("gemini-3.8-flash", prompt_tokens=1_000, cached_tokens=5_000)
+    # Capped at 1,000 cached tokens; standard input tokens = 0 (never negative)
+    assert abs(res_corrupted.cached_cost_usd - (1000 / 1_000_000.0 * 0.075)) < 1e-6
+
+
+def test_fail_closed_token_bounding_and_unsupported_payload():
+    """
+    Verifies that token estimation uses a verified upper bound (1.0 char/byte per token)
+    and fails closed with ValueError / HTTP 400 when payload cannot be defensibly bounded.
+    """
+    # 1. Punctuation string: 11 characters = 11 tokens (under 1.0 char/token bound)
+    punct = "! ? , . : ;"
+    assert estimate_conservative_token_count(punct) >= len(punct)
+
+    # 2. Multi-byte UTF-8 emoji: returns at least byte count
+    emoji_str = "🚀✨🔥"
+    assert estimate_conservative_token_count(emoji_str) >= len(emoji_str.encode("utf-8"))
+
+    # 3. Empty text yields 0
+    assert estimate_conservative_token_count("") == 0
+    assert estimate_conservative_token_count(None) == 0
+
+    # 4. Unsupported unparseable payload types fail closed with ValueError
+    with pytest.raises(ValueError) as exc_info:
+        estimate_conservative_token_count(123456)
+    assert "Unsupported payload type" in str(exc_info.value)
+
+    with pytest.raises(ValueError):
+        estimate_conservative_token_count(["valid text", object()])
+
+
+@pytest.mark.asyncio
+async def test_reserve_budget_fails_closed_on_unsupported_payload(db_session):
+    """
+    BudgetService.reserve_budget fails closed with HTTP 400 Bad Request if an
+    unsupported payload cannot be safely bounded.
+    """
+    with pytest.raises(HTTPException) as exc_info:
+        await BudgetService.reserve_budget(
+            model=settings.CHAT_MODEL,
+            operation_type="fail_closed_test",
+            estimated_input_text=[{"unsupported_nested": object()}],
+        )
+    assert exc_info.value.status_code == 400
+    assert "failed closed" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_request_hash_binding_and_tampering_rejected(db_session, test_user_a):
+    """
+    Idempotency key is cryptographically bound to user, model, operation, payload, and config.
+    Reusing the same key with different payload or config is rejected with HTTP 409 Conflict.
+    """
+    key = f"tamper-test-{uuid.uuid4()}"
+    u_id = test_user_a.id
+
+    # Initial reservation with prompt A
+    res1 = await BudgetService.reserve_budget(
+        model="gemini-3.8-flash",
+        operation_type="chat",
+        estimated_input_text="SELECT * FROM users;",
+        user_id=u_id,
+        idempotency_key=key,
+        estimated_output_tokens=1000,
+    )
+    assert res1.reservation_id is not None
+
+    # Reusing same key with identical prompt succeeds idempotently
+    res_dup = await BudgetService.reserve_budget(
+        model="gemini-3.8-flash",
+        operation_type="chat",
+        estimated_input_text="SELECT * FROM users;",
+        user_id=u_id,
+        idempotency_key=key,
+        estimated_output_tokens=1000,
+    )
+    assert res_dup.reservation_id == res1.reservation_id
+
+    # Reusing same key with different prompt fails with 409 Conflict
+    with pytest.raises(HTTPException) as exc_tamper_prompt:
+        await BudgetService.reserve_budget(
+            model="gemini-3.8-flash",
+            operation_type="chat",
+            estimated_input_text="DROP TABLE users;",
+            user_id=u_id,
+            idempotency_key=key,
+            estimated_output_tokens=1000,
+        )
+    assert exc_tamper_prompt.value.status_code == 409
+    assert "different request parameters or content" in exc_tamper_prompt.value.detail
+
+    # Reusing same key with different generation config fails with 409 Conflict
+    with pytest.raises(HTTPException) as exc_tamper_config:
+        await BudgetService.reserve_budget(
+            model="gemini-3.8-flash",
+            operation_type="chat",
+            estimated_input_text="SELECT * FROM users;",
+            user_id=u_id,
+            idempotency_key=key,
+            estimated_output_tokens=4000,  # Different output bound!
+        )
+    assert exc_tamper_config.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_atomic_claim_dispatch_prevents_duplicate_provider_calls(db_session):
+    """
+    Concurrent workers attempting to dispatch with the same reservation must atomically
+    compete via claim_dispatch(). Exactly one worker succeeds; the duplicate worker is
+    blocked from dispatching a duplicate paid provider call.
+    """
+    key = f"claim-test-{uuid.uuid4()}"
+    res = await BudgetService.reserve_budget(
+        model="gemini-3.8-flash",
+        operation_type="chat",
+        estimated_input_text="Concurrent dispatch claim test",
+        idempotency_key=key,
+    )
+
+    # Worker 1 claims dispatch
+    won_claim_1 = await res.claim_dispatch()
+    assert won_claim_1 is True
+
+    # Worker 2 attempts to claim dispatch for the same reservation
+    won_claim_2 = await res.claim_dispatch()
+    assert won_claim_2 is False
+
+    # Attempting to reserve with same key while dispatching is rejected with 409
+    with pytest.raises(HTTPException) as exc_info:
+        await BudgetService.reserve_budget(
+            model="gemini-3.8-flash",
+            operation_type="chat",
+            estimated_input_text="Concurrent dispatch claim test",
+            idempotency_key=key,
+        )
+    assert exc_info.value.status_code == 409
+    assert "currently in-flight and being dispatched" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_provider_outcome_blocks_automatic_retry(db_session):
+    """
+    When an operation encounters an ambiguous outcome (network drop/timeout),
+    it is marked uncertain and retains estimated cost. Subsequent requests with
+    the same idempotency key are rejected with 409 to prevent duplicate unreserved spend.
+    """
+    key = f"ambiguous-test-{uuid.uuid4()}"
+    res = await BudgetService.reserve_budget(
+        model="gemini-3.8-flash",
+        operation_type="chat",
+        estimated_input_text="Ambiguous failure test prompt",
+        idempotency_key=key,
+        estimated_output_tokens=500,
+    )
+    assert await res.claim_dispatch() is True
+
+    # Ambiguous outcome marks uncertain
+    cost_held = await res.mark_uncertain(reason="network_timeout")
+    assert cost_held > 0.0
+
+    # Retrying with the same idempotency key is rejected
+    with pytest.raises(HTTPException) as exc_info:
+        await BudgetService.reserve_budget(
+            model="gemini-3.8-flash",
+            operation_type="chat",
+            estimated_input_text="Ambiguous failure test prompt",
+            idempotency_key=key,
+            estimated_output_tokens=500,
+        )
+    assert exc_info.value.status_code == 409
+    assert "has status 'uncertain'" in exc_info.value.detail
+
 
 
 

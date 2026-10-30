@@ -31,6 +31,7 @@ class ApiUsageLedger(Base):
     actual_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     pricing_version: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True, index=True)
+    request_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True

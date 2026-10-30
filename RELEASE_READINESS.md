@@ -1,9 +1,9 @@
 # CodeBase AI — Release Readiness, Security & Operational Safety Audit
 
-**Date of Audit:** October 29, 2026  
-**Audit Scope:** Phase 11.6 — Billing Reconciliation & Reservation Integrity Audit  
-**Alembic Migration Head:** `d1e2f3a4b5c6`  
-**Test Suite Status:** 248/248 backend tests passing (18 test files)  
+**Date of Audit:** October 30, 2026  
+**Audit Scope:** Phase 11.7 — Cache Pricing, Fail-Closed Budgeting & Idempotent Dispatch Audit  
+**Alembic Migration Head:** `e2f3a4b5c6d7`  
+**Test Suite Status:** 255/255 backend tests passing (18 test files)  
 **Frontend Status:** Next.js 15.3.3 production build clean (11/11 routes), TypeScript 0 errors, ESLint 0 errors  
 
 ---
@@ -19,7 +19,10 @@ Every operational component is evaluated according to the four formal audit stat
 | Component / Operational Area | Audit Status | Evidence & Notes |
 | :--- | :---: | :--- |
 | **Defense-in-Depth Secret Scanning** | `VERIFIED` | Full commit-pinned Actions in CI (`actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683`, `actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38`), verified against upstream official tags. Gitleaks v8.30.1 binary checksum verification via SHA256 (`551f6fc8...`). Dual-engine range & repo checks via `scripts/secret_scan.py`. Local pre-commit hook (`.githooks/pre-commit`). Narrow baseline in `.gitleaksignore`. Tested in `test_budget_and_secrets.py`. |
-| **Distributed Budget Atomicity & Token Enforcement** | `VERIFIED` | Distributed PostgreSQL transaction-scoped advisory locking (`pg_advisory_xact_lock`) eliminates process-local lock boundaries and serializes reservations across multiple Uvicorn workers and multi-process containers (proven with 4-process concurrency test). Idempotent reservations via `idempotency_key` prevent duplicate budget deduction on retry. Conservative token estimation (2.0 chars/token upper bound) and provider `count_tokens` integration. Explicit token caps (`MAX_REQUEST_INPUT_TOKENS=128k`, `MAX_REQUEST_OUTPUT_TOKENS=8.1k`) and conservative output allowances (2048/4096). Accurate pricing effective dates matching official Google release announcements. Tested in `test_budget_and_secrets.py` (46/46 tests). |
+| **Gemini Implicit-Cache Accounting & Pricing** | `VERIFIED` | Corrected Gemini 3.8 Flash cached input rates to verified official Google GenAI rates: $0.075 / 1M promotional (through Dec 31, 2026) and $0.15 / 1M standard (starting Jan 1, 2027) reflecting the 90% discount on standard input ($0.75 / $1.50). Confirmed that implicit context caching on Gemini 2.5+ and 3.8 Flash incurs $0 storage fees. Differentiated implicit caching from explicit context caching ($0.50/1M/hr promo, $1.00/1M/hr standard). Enforced conservative fallback: when `cached_content_token_count` is absent or None, cached tokens default to 0 (no unearned discount). Tested in `test_budget_and_secrets.py`. |
+| **Fail-Safe Token Bounding & Payload Validation** | `VERIFIED` | Replaced empirical character heuristics with a mathematically defensible strict upper bound: 1.0 character/byte per token (`max(len(text), len(text.encode('utf-8')), len(text.split()))`). Evaluates entire request payload including contents, system instructions, and tool declarations. Rejects unsupported or unparseable payload types with HTTP 400 Bad Request before provider dispatch. Guaranteed parity between reserved output bounds and provider generation configurations (`max_output_tokens <= 8,192`). Tested in `test_budget_and_secrets.py`. |
+| **Request-Bound Idempotency & Atomic Dispatch Claims** | `VERIFIED` | Idempotency keys are cryptographically bound to user, model, operation, and a SHA-256 canonical request hash (`request_hash` stored in `api_usage_ledger`). Tampering with prompt or config on key reuse raises HTTP 409 Conflict. Atomic database state transition `claim_dispatch` (`reserved` -> `dispatching`) guarantees that concurrent requests with the same key cannot independently execute duplicate paid provider calls. Ambiguous provider outcomes (timeouts, network drops) mark reservations as `uncertain` and block automatic retries under the same key. Database-level reconciliation is strictly idempotent and prevents overwriting completed ledger entries. Tested in `test_budget_and_secrets.py`. |
+| **Distributed Budget Atomicity & Lock Serialization** | `VERIFIED` | Distributed PostgreSQL transaction-scoped advisory locking (`pg_advisory_xact_lock`) eliminates process-local lock boundaries and serializes reservations across multiple Uvicorn workers and multi-process containers (proven with 4-process concurrency test). Idempotent reservations via `idempotency_key` prevent duplicate budget deduction on retry. Explicit token caps (`MAX_REQUEST_INPUT_TOKENS=128k`, `MAX_REQUEST_OUTPUT_TOKENS=8.1k`) and conservative output allowances (2048/4096). Tested in `test_budget_and_secrets.py`. |
 | **Billing Reconciliation & Reservation Integrity** | `VERIFIED` | Authoritative provider usage metadata extraction (`extract_authoritative_gemini_usage`) accounting for `prompt_token_count`, `candidates_token_count`, `thoughts_token_count` (thinking tokens billed at output rate), `tool_use_prompt_token_count`, and `cached_content_token_count`. Strict reservation-generation parity ensures provider `max_output_tokens` exactly matches reserved output bound. Streaming retains conservative reservation if metadata is absent (never releasing based on visible text). Idempotency keys scoped to user/model/operation (mismatches rejected with 409). Database-level reconciliation idempotency prevents overwriting finalized records. Reconciled spending included in active spending caps. Tested in `test_budget_and_secrets.py`. |
 | **Backend Environment Startup Validation** | `VERIFIED` | `validate_production_configuration` enforces 32+ char `JWT_SECRET`, non-default placeholders, independent `CREDENTIAL_ENCRYPTION_KEY`, no wildcard CORS, non-default `DATABASE_URL`, explicit budget limits, and positive token caps. Tested in `test_release_safety.py`. |
 | **Credential Encryption & Key Rotation** | `VERIFIED` | Fernet with PBKDF2 derivation (100k rounds). Dual-key candidate decryption via `OLD_CREDENTIAL_ENCRYPTION_KEY`. Tested in `test_credential_rotation.py` and `test_credential_security.py`. |
@@ -87,7 +90,7 @@ cd backend
 # 3. Verify current revision
 cd backend
 ./venv/bin/alembic current
-# Output must show: d1e2f3a4b5c6 (head)
+# Output must show: e2f3a4b5c6d7 (head)
 
 # 4. Verify no pending schema drift
 ./venv/bin/alembic check
@@ -223,17 +226,16 @@ A CI run or pull request check should fail if:
 
 ## 8. Verification Audit Summary
 
-- **Backend Pytest Suite**: 248 passed in 29.66s across 18 test modules (zero failures, zero warnings, 46 in `test_budget_and_secrets.py`).
-- **Alembic Migration Verification**: Migration head `d1e2f3a4b5c6`, zero schema drift.
+- **Backend Pytest Suite**: 255 passed in ~30s across 18 test modules (zero failures, zero warnings, 53 in `test_budget_and_secrets.py`).
+- **Alembic Migration Verification**: Migration head `e2f3a4b5c6d7` (`e2f3a4b5c6d7_add_request_hash_to_api_usage_ledger.py`), zero schema drift.
 - **Frontend Compilation**: TypeScript validation clean (`tsc --noEmit`).
 - **Frontend Code Quality**: ESLint zero errors (`next lint`).
 - **Production Build**: Next.js production build succeeded for all 11 static and dynamic routes (`npm run build`).
 - **CI Workflow Security**: Immutable full commit SHAs for third-party Actions with SHA256 binary integrity verification.
-- **Authoritative Provider Usage Reconciliation**: Reconciles generation and streaming with exact usage metadata (`prompt_token_count`, `candidates_token_count`, `thoughts_token_count`, `tool_use_prompt_token_count`, and `cached_content_token_count`). Thinking tokens are explicitly accounted for at candidate rates.
-- **Reservation & Generation Parity**: Enforces that provider `max_output_tokens` is explicitly set to the reserved output limit on every dispatch; bounds thinking budgets within output limits; rejects requests exceeding application limits (8,192 output tokens, 128,000 input tokens) before dispatch.
-- **Conservative Streaming Protection**: Streaming requests without final usage metadata complete at the full conservative reservation (`DEFAULT_STREAMING_OUTPUT_TOKENS` = 4096), never releasing budget based solely on visible streamed text.
-- **Context Caching Accounting**: Confirmed CodeBase AI does not use context caching (`client.aio.caches` is not called); documented that output-token limits do not bound context cache storage costs; separate cached token pricing rates recorded.
-- **Scoped Idempotency & Reconciliation Protection**: Idempotency keys are scoped and validated across `user_id`, `model`, and `operation_type` (mismatches rejected with HTTP 409). Finalized or uncertain keys cannot be reused to bypass spending controls. Database-level status checks ensure reconciliation is strictly idempotent and cannot zero out or overwrite completed ledger records.
-- **Reconciled Spend Accounting**: Administratively reconciled reservations (`status='reconciled'`) are included in active daily and monthly spending cap queries.
+- **Gemini Implicit Caching Rates & Pricing**: Corrected Gemini 3.8 Flash cached input rates to verified official Google GenAI rates: $0.075 / 1M tokens (promotional through Dec 31, 2026) and $0.15 / 1M tokens (standard from Jan 1, 2027) matching the 90% discount on standard input ($0.75 / $1.50). Established that implicit context caching incurs $0 storage fees; explicit cache storage ($0.50/$1.00 / 1M / hr) applies only when persistent cache objects are created. Reconciles cached tokens via `cached_content_token_count` with conservative fallback to 0 cached tokens when metadata is missing.
+- **Fail-Safe Token Bounding & Payload Validation**: Replaced heuristic characters-per-token with a mathematically proven strict upper bound: 1.0 char/byte per token (`max(len(text), len(text.encode('utf-8')), len(text.split()))`). Evaluates entire request payload (contents, system instructions, tools, history) and fails closed with HTTP 400 Bad Request before provider dispatch if payload cannot be safely bounded. Guaranteed generation parity (`max_output_tokens <= 8,192`).
+- **Request-Bound Idempotency & Atomic Dispatch Claims**: Idempotency keys are cryptographically bound to user, model, operation, and a SHA-256 canonical `request_hash` stored in `api_usage_ledger`. Key reuse with altered content or config is rejected with HTTP 409 Conflict. Database-level atomic transition `claim_dispatch` (`reserved` -> `dispatching`) guarantees concurrent duplicate requests cannot independently dispatch duplicate paid provider calls.
+- **Ambiguous Outcome & Retry Protection**: Operations encountering network timeouts or ambiguous outcomes mark reservations as `uncertain` and retain estimated costs. Automatic retries using the same idempotency key are rejected (HTTP 409 Conflict), preventing unreserved duplicate provider billing.
+- **Reconciliation Idempotency**: Completed ledger entries cannot be overwritten, zeroed out, or released. Reconciled spending is accurately included in active daily and monthly spending cap queries.
 - **Distributed Budget Atomicity**: Database-level PostgreSQL advisory locking (`pg_advisory_xact_lock`) serializes reservations across multiple OS processes and Uvicorn workers; proven with multi-process concurrency tests.
-- **Secret Protection**: Zero server credentials leaked to frontend or git tracked trees (`gitleaks dir` clean, `gitleaks git` clean across 50 commits).
+- **Secret Protection**: Zero server credentials leaked to frontend or git tracked trees (`gitleaks dir` clean, `scripts/secret_scan.py` clean). Emergency kill switch `AI_SPENDING_KILL_SWITCH` verified to halt provider calls with 503 without leaking secrets.

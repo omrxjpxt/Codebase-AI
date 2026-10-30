@@ -1473,6 +1473,64 @@ Audited all provider call funnels, eliminated under-accounting of thinking token
 - [x] **Secret Scanning:** Dual-engine check clean (`scripts/secret_scan.py`, `gitleaks dir` 0 leaks).
 - [x] **Security Constraints:** Paid provider calls remained completely disabled during testing (mocks only, `AI_SPENDING_KILL_SWITCH = False`). Zero credentials exposed, zero commits or pushes made.
 
+---
+
+## Phase 11.7: Cache Pricing, Fail-Closed Budgeting & Idempotent Dispatch Audit (COMPLETED)
+
+### Status: COMPLETED
+Audited and corrected Google Gemini implicit-cache pricing and usage accounting, replaced token estimation heuristics with a mathematically verified fail-closed upper bound, bound idempotency keys cryptographically to canonical request payloads and configuration settings, implemented atomic dispatch claiming to prevent duplicate remote paid calls, and protected against automatic retries of ambiguous provider outcomes:
+
+### 1. Correct Gemini Implicit-Cache Pricing & Usage Accounting
+1. **Official Pricing Corrections (`budget_config.py`):**
+   - Corrected Gemini 3.8 Flash cached input rates to verified Google GenAI rates:
+     * Promotional period (through Dec 31, 2026): **$0.075** per 1,000,000 tokens ($0.000000075 / token, 90% discount on standard $0.75 input).
+     * Standard period (starting Jan 1, 2027): **$0.15** per 1,000,000 tokens ($0.00000015 / token, 90% discount on standard $1.50 input).
+   - Documented explicit context caching storage rates ($0.50 / 1M / hr promo, $1.00 / 1M / hr standard) and established that implicit caching incurs **$0 storage fees**.
+2. **Authoritative Metadata Parsing & Conservative Accounting:**
+   - Provider usage metadata field `cached_content_token_count` represents prompt tokens served from cache.
+   - Non-cached input tokens: `max(0, prompt_token_count - cached_content_token_count)`.
+   - Billable input cost = `(non_cached_tokens / 1M * standard_rate) + (cached_tokens / 1M * cached_rate) + (tool_use_tokens / 1M * standard_rate)`.
+   - Conservative fallback: when `cached_content_token_count` is absent or None, cached tokens default to 0 (billing 100% of prompt at standard rates; never granting unearned discounts).
+   - Cached tokens are capped at `prompt_token_count` to prevent under-subtraction or negative token counts.
+
+### 2. Genuinely Fail-Safe Input Budgeting
+1. **Proven Mathematical Upper Bound:**
+   - Replaced empirical character heuristics (`2.0` / `3.8` chars/token) with a mathematically proven strict upper bound: **1.0 character or byte per token** (`max(len(text), len(text.encode('utf-8')), len(text.split()))`).
+   - In BPE and subword tokenizers, each token represents at least 1 character or byte; a 1:1 ratio is a guaranteed upper bound.
+2. **Payload Component Inspection:**
+   - Evaluates full payload components: `contents` (turn history, prompt, code), `system_instruction`, and `tools`.
+   - Authoritative `count_tokens` endpoint is preferred; when unavailable or offline, the conservative 1.0 char/byte upper bound is applied.
+3. **Fail-Closed Payload Validation:**
+   - If an unsupported or unparseable payload type is passed, token estimation fails closed with `ValueError`, and `reserve_budget` returns `HTTP 400 Bad Request` before any dispatch can occur.
+4. **Cap Enforcement:**
+   - Strictly preserves `MAX_REQUEST_INPUT_TOKENS=128,000`, `MAX_REQUEST_OUTPUT_TOKENS=8,192`, `$0.50` single-request cost cap, global daily/monthly budgets, and per-user daily budgets.
+   - Guaranteed generation parity: `_ensure_generation_config` ensures provider `max_output_tokens <= 8,192` matching the reserved bound.
+
+### 3. Request-Bound Idempotency & Atomic Dispatch Claims
+1. **Cryptographic Request Hash Binding:**
+   - Added `request_hash` column to `api_usage_ledger` with index via non-destructive Alembic migration `e2f3a4b5c6d7`.
+   - `compute_request_hash` computes a deterministic SHA-256 hash binding `user_id`, `model`, `operation_type`, canonical payload contents, and generation config settings.
+   - Reusing an existing `idempotency_key` with different prompt content or generation parameters is rejected with `HTTP 409 Conflict`.
+2. **Atomic Dispatch Claiming (`claim_dispatch`):**
+   - Introduced `claim_dispatch()` on `BudgetReservation`, performing an atomic database state transition from `status = 'reserved'` to `status = 'dispatching'`.
+   - If two concurrent requests arrive with the same key, exactly one wins the claim. The competing request receives `HTTP 409 Conflict` and is prevented from independently firing a duplicate paid provider call.
+3. **Ambiguous Provider Outcome Protection:**
+   - Network timeouts, connection drops, and 5xx server errors after dispatch mark reservations as `uncertain` and retain estimated costs.
+   - Retries using the same `idempotency_key` are rejected with `HTTP 409 Conflict`, requiring a new key and fresh budget reservation.
+   - Automatic retry mechanisms are prohibited from retrying ambiguous outcomes without a dedicated budget reservation.
+4. **Reconciliation Idempotency:**
+   - Completed and reconciled ledger records are guarded at database level; late release or mark uncertain calls cannot overwrite finalized records.
+   - Reconciled spending is included in active daily and monthly spending calculations.
+
+### 4. Verification Results
+- [x] **Backend Pytest Suite:** **255 / 255 tests passing** in 29.67s across 18 test modules (53 tests in `test_budget_and_secrets.py`, including 7 new Phase 11.7 tests).
+- [x] **Alembic Drift Check:** Migration head `e2f3a4b5c6d7`, zero schema drift (`alembic check`).
+- [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+- [x] **Frontend Lint:** 0 errors (`npm run lint`).
+- [x] **Production Build:** Next.js production build clean across all 11 routes (`npm run build`).
+- [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks.
+- [x] **Kill Switch Protection:** `AI_SPENDING_KILL_SWITCH` verified to halt provider calls with 503 without leaking secrets.
+
 
 
 

@@ -40,11 +40,17 @@ from fastapi import HTTPException, status
 #    - Minimum 1 token is reserved for any non-empty string.
 #
 # 5. Context Caching Policy:
-#    - CodeBase AI does NOT use explicit or implicit context caching.
-#    - Output-token limits (MAX_REQUEST_OUTPUT_TOKENS) strictly bound generation and thinking tokens,
-#      and do NOT bound context-caching storage costs.
-#    - If context caching is enabled in the future, cached input tokens and time-based cache storage
-#      must be accounted for separately under Google GenAI caching rates.
+#    - Gemini 2.5 and newer models (including Gemini 3.8 Flash) automatically apply
+#      Implicit Context Caching for large, repeated prompt prefixes (>= 4,096 tokens).
+#    - Implicit caching incurs $0 storage fees (unlike explicit caching via client.aio.caches.create
+#      which incurs $0.50/1M/hr through 2026-12-31 and $1.00/1M/hr from 2027-01-01).
+#    - Cached input tokens receive a 90% discount:
+#      * Promotional (through Dec 31, 2026): $0.075 per 1,000,000 tokens ($0.000000075 / token)
+#      * Standard (starting Jan 1, 2027): $0.15 per 1,000,000 tokens ($0.00000015 / token)
+#    - CodeBase AI does not create explicit cache objects; implicit cache hits are automatically
+#      reported by Google GenAI in usage_metadata.cached_content_token_count and reconciled.
+#    - When cached_content_token_count is missing or None, conservative accounting defaults
+#      cached_tokens = 0 (billing the entire prompt at standard input rates; no unearned discount).
 #
 # 6. Asynchronous Billing Disclaimer:
 #    - Application-side spending caps and kill switches provide defensive, preemptive
@@ -68,6 +74,7 @@ class ModelPriceTier:
     pricing_version: str
     notes: str = ""
     cached_input_rate_per_1m: Optional[float] = None
+    cache_storage_rate_per_1m_per_hr: Optional[float] = None
 
     def is_active_at(self, dt: datetime) -> bool:
         """Checks if this pricing tier is active at the given UTC datetime."""
@@ -86,6 +93,7 @@ class CostCalculationResult:
     output_cost_usd: float
     tier: ModelPriceTier
     cached_cost_usd: float = 0.0
+    cache_storage_cost_usd: float = 0.0
 
 
 class UnknownModelPricingError(HTTPException):
@@ -106,7 +114,8 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
     # 1. Gemini 3.8 Flash (Active Production LLM)
     # Announced & Released Sept 2, 2026.
     # Promotional period through Dec 31, 2026: $0.75 / $3.75 per 1M tokens
-    # Cached input tokens: $0.1875 per 1M tokens
+    # Cached input tokens: $0.075 per 1M tokens (90% discount on standard input)
+    # Context cache storage: $0.50 per 1M tokens/hr (explicit cache objects only; $0 for implicit)
     # --------------------------------------------------------------------------
     ModelPriceTier(
         model_id="gemini-3.8-flash",
@@ -119,13 +128,15 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         effective_to=datetime(2026, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-3.8-flash:2026-promo-v1",
-        notes="Official Google GenAI Gemini 3.8 Flash promotional paid pricing announced Sept 2, 2026 through Dec 31, 2026.",
-        cached_input_rate_per_1m=0.1875,
+        notes="Official Google GenAI Gemini 3.8 Flash promotional paid pricing through Dec 31, 2026: $0.75 input, $3.75 output, $0.075 cached input. Storage $0.50/1M/hr applies only to explicit cache objects.",
+        cached_input_rate_per_1m=0.075,
+        cache_storage_rate_per_1m_per_hr=0.50,
     ),
     # --------------------------------------------------------------------------
     # 2. Gemini 3.8 Flash (Active Production LLM - Effective Jan 1, 2027)
     # Rate starting Jan 1, 2027: $1.50 / $7.50 per 1M tokens
-    # Cached input tokens: $0.375 per 1M tokens
+    # Cached input tokens: $0.15 per 1M tokens (90% discount on standard input)
+    # Context cache storage: $1.00 per 1M tokens/hr (explicit cache objects only; $0 for implicit)
     # --------------------------------------------------------------------------
     ModelPriceTier(
         model_id="gemini-3.8-flash",
@@ -138,8 +149,9 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
         effective_to=None,
         source="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="gemini-3.8-flash:2027-standard-v1",
-        notes="Official Google GenAI Gemini 3.8 Flash standard paid pricing starting Jan 1, 2027.",
-        cached_input_rate_per_1m=0.375,
+        notes="Official Google GenAI Gemini 3.8 Flash standard paid pricing starting Jan 1, 2027: $1.50 input, $7.50 output, $0.15 cached input. Storage $1.00/1M/hr applies only to explicit cache objects.",
+        cached_input_rate_per_1m=0.15,
+        cache_storage_rate_per_1m_per_hr=1.00,
     ),
     # --------------------------------------------------------------------------
     # 3. Gemini Embedding 2 (Standard Request Mode — used by client.aio.models.embed_content)
@@ -237,18 +249,19 @@ MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
     ),
 ]
 
-CONSERVATIVE_CHARS_PER_TOKEN = 2.0
+CONSERVATIVE_CHARS_PER_TOKEN = 1.0
 
 
 def estimate_conservative_token_count(text_or_texts: Any) -> int:
     """
-    Computes a strict conservative upper bound on token count for input text.
-    Designed to prevent budget under-reservation across arbitrary programming languages,
-    symbols, punctuation, and multi-byte characters when provider count_tokens is unavailable.
-    Uses 2.0 characters per token as an aggressive upper bound, verified against
-    worst-case code tokenization ratios, and enforces a minimum of 1 token per non-empty item.
+    Computes a strict, verified conservative upper bound on token count for input payload.
+    In BPE and subword tokenization, each token represents at least 1 byte or character.
+    Therefore, max(len(text), len(text.encode('utf-8')), len(text.split())) is a proven,
+    mathematical upper bound on the number of tokens a text can produce.
+    Enforces a minimum of 1 token per non-empty item.
+    Fails closed with ValueError if an unsupported or unparseable payload type is passed.
     """
-    if not text_or_texts:
+    if text_or_texts is None:
         return 0
 
     if isinstance(text_or_texts, str):
@@ -256,19 +269,106 @@ def estimate_conservative_token_count(text_or_texts: Any) -> int:
         if not cleaned:
             return 0
         char_bound = int(math.ceil(len(cleaned) / CONSERVATIVE_CHARS_PER_TOKEN))
+        byte_bound = len(cleaned.encode("utf-8"))
         word_bound = len(cleaned.split())
-        return max(1, char_bound, word_bound)
+        return max(1, char_bound, byte_bound, word_bound)
 
     if isinstance(text_or_texts, (list, tuple)):
         total = 0
         for item in text_or_texts:
+            if item is None:
+                continue
             if isinstance(item, str):
                 total += estimate_conservative_token_count(item)
             elif hasattr(item, "text"):
                 total += estimate_conservative_token_count(getattr(item, "text", ""))
+            elif hasattr(item, "parts"):
+                total += estimate_conservative_token_count(getattr(item, "parts", []))
+            elif isinstance(item, dict):
+                total += estimate_conservative_token_count(list(item.values()))
+            else:
+                raise ValueError(
+                    f"Unsupported payload component type: '{type(item).__name__}'. "
+                    "Cannot establish a verified token upper bound; failing closed."
+                )
         return total
 
-    return 0
+    if isinstance(text_or_texts, dict):
+        return estimate_conservative_token_count(list(text_or_texts.values()))
+
+    if hasattr(text_or_texts, "text"):
+        return estimate_conservative_token_count(getattr(text_or_texts, "text", ""))
+
+    if hasattr(text_or_texts, "parts"):
+        return estimate_conservative_token_count(getattr(text_or_texts, "parts", []))
+
+    raise ValueError(
+        f"Unsupported payload type: '{type(text_or_texts).__name__}'. "
+        "Cannot establish a verified token upper bound; failing closed."
+    )
+
+
+def compute_request_hash(
+    user_id: Optional[Any],
+    model: str,
+    operation_type: str,
+    contents: Any,
+    config: Optional[Any] = None,
+) -> str:
+    """
+    Computes a canonical SHA-256 hash binding:
+    - user_id (normalized string or 'anonymous')
+    - model (canonical model ID)
+    - operation_type
+    - canonical payload contents
+    - relevant generation configuration settings
+    Used to detect payload/config mismatch on idempotency key reuse.
+    """
+    import hashlib
+    import json
+
+    def _canonicalize(obj: Any) -> Any:
+        if obj is None:
+            return None
+        if isinstance(obj, (str, int, float, bool)):
+            return obj
+        if isinstance(obj, (list, tuple)):
+            return [_canonicalize(x) for x in obj]
+        if isinstance(obj, dict):
+            return {str(k): _canonicalize(v) for k, v in sorted(obj.items())}
+        if hasattr(obj, "to_json_dict"):
+            try:
+                return _canonicalize(obj.to_json_dict())
+            except Exception:
+                pass
+        if hasattr(obj, "parts"):
+            return [_canonicalize(p) for p in getattr(obj, "parts", [])]
+        if hasattr(obj, "text"):
+            return getattr(obj, "text", "")
+        return str(obj)
+
+    cfg_summary = {}
+    if config is not None:
+        if isinstance(config, dict):
+            for k in ("max_output_tokens", "temperature", "top_p", "top_k", "thinking_config", "system_instruction", "tools"):
+                if k in config:
+                    cfg_summary[k] = _canonicalize(config[k])
+        else:
+            for k in ("max_output_tokens", "temperature", "top_p", "top_k", "thinking_config", "system_instruction", "tools"):
+                if hasattr(config, k):
+                    v = getattr(config, k, None)
+                    if v is not None:
+                        cfg_summary[k] = _canonicalize(v)
+
+    canonical_data = {
+        "user_id": str(user_id) if user_id is not None else "anonymous",
+        "model": str(model),
+        "operation_type": str(operation_type),
+        "contents": _canonicalize(contents),
+        "config": cfg_summary,
+    }
+    encoded = json.dumps(canonical_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 # Backwards compatibility alias
@@ -439,6 +539,7 @@ def resolve_pricing(
         output_cost_usd=round(output_cost, 6),
         tier=tier,
         cached_cost_usd=round(cached_cost, 6),
+        cache_storage_cost_usd=0.0,
     )
 
 

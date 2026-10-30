@@ -3,7 +3,7 @@ import logging
 import asyncio
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Tuple
-from sqlalchemy import select, func, and_, case, text
+from sqlalchemy import select, update, func, and_, case, text
 from fastapi import HTTPException, status
 
 from app.core.config import settings
@@ -13,6 +13,7 @@ from app.core.budget_config import (
     estimate_conservative_token_count,
     resolve_pricing,
     extract_authoritative_gemini_usage,
+    compute_request_hash,
     UnknownModelPricingError,
 )
 from app.models.budget import ApiUsageLedger
@@ -79,6 +80,26 @@ class BudgetReservation:
         self.pricing_version = pricing_version
         self.idempotency_key = idempotency_key
         self.is_resolved = False
+
+    async def claim_dispatch(self) -> bool:
+        """
+        Atomically claims the exclusive right to dispatch a remote provider API call.
+        Transitions status from 'reserved' to 'dispatching'.
+        Returns True if this worker claimed dispatch, False if already claimed or resolved.
+        Prevents concurrent duplicate requests from executing duplicate paid provider calls.
+        """
+        if self.is_resolved:
+            return False
+
+        async with AsyncSessionLocal() as db:
+            stmt = (
+                update(ApiUsageLedger)
+                .where(and_(ApiUsageLedger.id == self.reservation_id, ApiUsageLedger.status == "reserved"))
+                .values(status="dispatching", updated_at=datetime.now(timezone.utc))
+            )
+            res = await db.execute(stmt)
+            await db.commit()
+            return (res.rowcount or 0) > 0
 
     async def complete(
         self,
@@ -209,7 +230,7 @@ class BudgetReservation:
             entry = (await db.execute(stmt)).scalar_one_or_none()
             if not entry:
                 return
-            if entry.status in ("completed", "reconciled"):
+            if entry.status in ("completed", "reconciled", "uncertain"):
                 logger.warning(f"Cannot release reservation {self.reservation_id} because it is already finalized as '{entry.status}'.")
                 return
             if entry.status == "released":
@@ -244,7 +265,7 @@ class BudgetService:
     ) -> Dict[str, float]:
         """Calculates current daily, monthly, and user spending including active reservations and reconciled costs."""
         start_of_day, start_of_month = cls._get_time_boundaries()
-        active_statuses = ("completed", "reserved", "uncertain", "reconciled")
+        active_statuses = ("completed", "reserved", "uncertain", "reconciled", "dispatching")
 
         async def _query_spend(session: Any) -> Dict[str, float]:
             # 1. Daily global spend (actual for completed, uncertain, or reconciled; estimated for reserved)
@@ -344,6 +365,7 @@ class BudgetService:
         estimated_output_tokens: int = 2048,
         idempotency_key: Optional[str] = None,
         input_text: Any = None,
+        request_hash: Optional[str] = None,
     ) -> BudgetReservation:
         """
         Preflight distributed atomic reservation check.
@@ -353,9 +375,9 @@ class BudgetService:
         3. Per-request maximum estimated cost cap.
         4. PostgreSQL transaction-scoped advisory locking (pg_advisory_xact_lock)
            ensuring atomicity across multiple worker processes, Uvicorn instances, and nodes.
-        5. Idempotent reservation deduplication via idempotency_key.
+        5. Idempotent reservation deduplication bound to user, model, operation, and request_hash.
         6. Global daily, global monthly, and per-user daily hard spending caps.
-        7. Fail-closed rejection of unknown models or pricing tiers.
+        7. Fail-closed rejection of unknown models or unsupported payloads.
         """
         if estimated_input_text is None and input_text is not None:
             estimated_input_text = input_text
@@ -370,11 +392,18 @@ class BudgetService:
                 detail="AI service operations are temporarily paused by the global emergency kill switch.",
             )
 
-        # 2. Token Estimation & Input/Output Caps
-        if exact_input_tokens is not None and isinstance(exact_input_tokens, int) and exact_input_tokens > 0:
-            input_tokens = exact_input_tokens
-        else:
-            input_tokens = estimate_conservative_token_count(estimated_input_text)
+        # 2. Token Estimation & Input/Output Caps (Fail-Closed)
+        try:
+            if exact_input_tokens is not None and isinstance(exact_input_tokens, int) and exact_input_tokens > 0:
+                input_tokens = exact_input_tokens
+            else:
+                input_tokens = estimate_conservative_token_count(estimated_input_text)
+        except ValueError as ve:
+            logger.error(f"Fail-closed token bounding rejected payload: {ve}")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unable to establish a verified token upper bound for payload; request failed closed: {ve}",
+            )
 
         max_input_tokens = getattr(settings, "MAX_REQUEST_INPUT_TOKENS", 128_000)
         max_output_tokens = getattr(settings, "MAX_REQUEST_OUTPUT_TOKENS", 8_192)
@@ -391,6 +420,16 @@ class BudgetService:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Requested output tokens ({estimated_output_tokens}) exceed the maximum per-request limit of {max_output_tokens}.",
+            )
+
+        # Compute canonical request hash if not passed
+        if request_hash is None:
+            request_hash = compute_request_hash(
+                user_id=user_id,
+                model=model,
+                operation_type=operation_type,
+                contents=estimated_input_text,
+                config={"max_output_tokens": estimated_output_tokens},
             )
 
         # 3. Model Pricing Resolution & Single-Request Cost Check
@@ -425,7 +464,7 @@ class BudgetService:
                     detail="Budget reservation lock timed out or failed. Request rejected to prevent budget overrun."
                 )
 
-            # Idempotency check: if already reserved/completed for this idempotency_key, return it
+            # Idempotency check: if already reserved/completed for this idempotency_key, validate and return
             if idempotency_key:
                 stmt = select(ApiUsageLedger).where(ApiUsageLedger.idempotency_key == idempotency_key)
                 existing = (await db.execute(stmt)).scalar_one_or_none()
@@ -436,19 +475,20 @@ class BudgetService:
                         existing_user != incoming_user
                         or existing.model != model
                         or existing.operation_type != operation_type
+                        or (existing.request_hash and request_hash and existing.request_hash != request_hash)
                     ):
                         logger.error(
                             f"Idempotency conflict: key '{idempotency_key}' reused with mismatched parameters: "
-                            f"existing (user={existing_user}, model={existing.model}, op={existing.operation_type}) vs "
-                            f"incoming (user={incoming_user}, model={model}, op={operation_type})"
+                            f"existing (user={existing_user}, model={existing.model}, op={existing.operation_type}, hash={existing.request_hash}) vs "
+                            f"incoming (user={incoming_user}, model={model}, op={operation_type}, hash={request_hash})"
                         )
                         raise HTTPException(
                             status_code=status.HTTP_409_CONFLICT,
-                            detail=f"Idempotency key '{idempotency_key}' already used with different request parameters.",
+                            detail=f"Idempotency key '{idempotency_key}' already used with different request parameters or content.",
                         )
 
-                    # Reusing an uncertain/released/reconciled reservation cannot be used to make new unbudgeted calls
-                    if existing.status in ("uncertain", "released", "reconciled"):
+                    # Reusing an uncertain/released/reconciled/failed/cancelled reservation cannot make unbudgeted calls
+                    if existing.status in ("uncertain", "released", "reconciled", "failed", "cancelled"):
                         logger.warning(
                             f"Idempotency key '{idempotency_key}' is already finalized as '{existing.status}'. "
                             "A new idempotency key is required for retries."
@@ -456,6 +496,15 @@ class BudgetService:
                         raise HTTPException(
                             status_code=status.HTTP_409_CONFLICT,
                             detail=f"Idempotency key '{idempotency_key}' has status '{existing.status}'. Please use a new idempotency key for retries.",
+                        )
+
+                    if existing.status == "dispatching":
+                        logger.warning(
+                            f"Idempotency key '{idempotency_key}' is currently in-flight and being dispatched by another worker."
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Idempotency key '{idempotency_key}' is currently in-flight and being dispatched by another worker.",
                         )
 
                     logger.info(
@@ -526,6 +575,7 @@ class BudgetService:
                 actual_cost_usd=0.0,
                 pricing_version=pricing_version,
                 idempotency_key=idempotency_key,
+                request_hash=request_hash,
             )
             db.add(ledger_entry)
             await db.commit()

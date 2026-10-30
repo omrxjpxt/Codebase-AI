@@ -11,6 +11,7 @@ from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_excep
 
 import math
 from app.core.config import settings
+from app.core.budget_config import compute_request_hash
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +299,12 @@ class GeminiService:
         from app.services.budget_service import BudgetService, is_confirmed_non_billable_error
 
         exact_tokens = await self.count_tokens(contents=texts, model=model)
+        request_hash = compute_request_hash(
+            user_id=user_id,
+            model=model,
+            operation_type="embedding",
+            contents=texts,
+        )
         reservation = await BudgetService.reserve_budget(
             model=model,
             operation_type="embedding",
@@ -307,7 +314,13 @@ class GeminiService:
             repository_id=repository_id,
             estimated_output_tokens=0,
             idempotency_key=idempotency_key,
+            request_hash=request_hash,
         )
+        if not await reservation.claim_dispatch():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Idempotency conflict: reservation {reservation.reservation_id} is already in-flight or finalized."
+            )
         try:
             # Construct distinct Content objects for each text item
             content_objects = [
@@ -454,6 +467,13 @@ class GeminiService:
         # 2. Input token calculation including system instruction and tools
         input_texts = self._extract_request_input_components(contents, config)
         exact_tokens = await self.count_tokens(contents=contents, model=model, config=config)
+        request_hash = compute_request_hash(
+            user_id=user_id,
+            model=model,
+            operation_type=operation_type,
+            contents=contents,
+            config=config,
+        )
 
         reservation = await BudgetService.reserve_budget(
             model=model,
@@ -464,7 +484,13 @@ class GeminiService:
             repository_id=repository_id,
             estimated_output_tokens=max_output,
             idempotency_key=idempotency_key,
+            request_hash=request_hash,
         )
+        if not await reservation.claim_dispatch():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Idempotency conflict: reservation {reservation.reservation_id} is already in-flight or finalized."
+            )
 
         call_config = self._ensure_generation_config(config, max_output)
 
@@ -524,6 +550,13 @@ class GeminiService:
         # 2. Input token calculation including system instruction and tools
         input_texts = self._extract_request_input_components(contents, config)
         exact_tokens = await self.count_tokens(contents=contents, model=model, config=config)
+        request_hash = compute_request_hash(
+            user_id=user_id,
+            model=model,
+            operation_type="chat_stream",
+            contents=contents,
+            config=config,
+        )
 
         reservation = await BudgetService.reserve_budget(
             model=model,
@@ -534,7 +567,13 @@ class GeminiService:
             repository_id=repository_id,
             estimated_output_tokens=max_output,
             idempotency_key=idempotency_key,
+            request_hash=request_hash,
         )
+        if not await reservation.claim_dispatch():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Idempotency conflict: reservation {reservation.reservation_id} is already in-flight or finalized."
+            )
 
         call_config = self._ensure_generation_config(config, max_output)
 
