@@ -160,4 +160,6 @@ def default_test_settings(monkeypatch):
     circuit-breaker / kill-switch behavior. Effective runtime (.env) defaults to True.
     """
     monkeypatch.setattr(settings, "AI_SPENDING_KILL_SWITCH", False)
+    from app.services.gemini_service import gemini_service
+    gemini_service._client = None
 

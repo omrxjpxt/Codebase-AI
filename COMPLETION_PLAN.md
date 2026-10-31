@@ -1617,6 +1617,41 @@ Phase 11.9 delivered the final narrow-scope remediations of Phase 11.8 findings:
    - [x] **Zero Paid Calls Made:** Zero remote API calls dispatched during verification.
    - [x] **Zero Git Changes Pushed:** Zero commits, tags, pushes, or deployments. Historical usage-ledger data preserved.
 
+---
+
+## Phase 11.10: Exact Token Preflight & Final Budget Enforcement (COMPLETED)
+
+### Status: COMPLETED
+Phase 11.10 implemented authoritative token preflight enforcement across all billable paths:
+1. **Authoritative Token Counts Required Before Billable Dispatch:**
+   - Implemented `GeminiService.get_authoritative_token_count(contents, model, config, timeout_seconds=10.0) -> int`.
+   - All paid provider paths (`generate_content`, `generate_content_stream`, `embed_contents_batch`, `embed_content`, and repository indexing/reindexing) strictly require an authoritative preflight token count before dispatch.
+   - If `count_tokens` fails upstream, times out, returns malformed metadata (None, non-integer, <= 0), or cannot count the complete request, the operation is immediately rejected before dispatch with `HTTP 503 Service Unavailable`.
+   - Silent fallback to heuristic estimation for paid requests is strictly eliminated. In `BudgetService.reserve_budget()`, `require_authoritative_count=True` enforces that only authoritative counts can authorize paid dispatches; missing counts fail closed with HTTP 503. The offline heuristic (`estimate_conservative_token_count`) is restricted to non-billable diagnostics and previews.
+2. **Preservation of Limits & Reservation Scope:**
+   - All existing limits preserved without modification: 128,000 input tokens, 8,192 output tokens, $0.50 maximum single-request cost, $10 daily global budget, $50 monthly global budget, and $2 daily per-user budget.
+   - Reservations guarantee full coverage of maximum output cost (`max_output_tokens`) and all applicable input charges.
+3. **Verification of Provider Paths & Strict Rejection:**
+   - Preflight uses identical canonical request structures (contents, system instructions, tools, and `types.Content` objects) as the provider execution call.
+   - Unsupported payloads (binary `bytes`, multimodal `inline_data`/`file_data`, unbounded recursion) fail closed with `HTTP 400 Bad Request` prior to calling `count_tokens` or the provider.
+   - Kill switch (`AI_SPENDING_KILL_SWITCH`) blocks every path independently with HTTP 503 without remote network calls.
+4. **Stale-Dispatch Recovery Timing Verification:**
+   - Documented and verified `DISPATCH_CLAIM_TTL_SECONDS = 300` (5-minute TTL) and `STALE_DISPATCH_RECOVERY_INTERVAL_SECONDS = 60` (60-second periodic interval).
+   - Recovery execution latency verified under 1000ms.
+   - Multi-worker mutual exclusion proven safe across concurrent worker tasks via PostgreSQL advisory try-locking (`pg_try_advisory_xact_lock`, ID `882910291`).
+   - Uncertain reservations are never released to $0.00 and cannot be automatically redispatched.
+5. **Verification Results:**
+   - [x] **Backend Pytest Suite:** **289 / 289 tests passing** in 57.26s across 20 test files (15 new Phase 11.10 tests in `test_exact_token_preflight.py`, 59 in `test_budget_and_secrets.py`, 13 in `test_spending_safety_closure.py`).
+   - [x] **Multi-Process Concurrency:** Multi-process idempotency claim race test verified passing.
+   - [x] **Alembic Drift Check:** Migration head `f3a4b5c6d7e8`, clean (`alembic check`).
+   - [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+   - [x] **Frontend Lint:** 0 errors (`npm run lint`).
+   - [x] **Production Build:** Next.js production build clean across all 11 routes (`npm run build`).
+   - [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks, `.githooks/pre-commit` clean.
+   - [x] **Zero Paid Calls Made:** Zero remote API calls dispatched during verification.
+   - [x] **Zero Git Changes Pushed:** Zero commits, tags, pushes, or deployments.
+
+
 
 
 

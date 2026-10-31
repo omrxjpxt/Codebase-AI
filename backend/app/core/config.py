@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     DEFAULT_STREAMING_OUTPUT_TOKENS: int = 4_096
     MAX_FREE_REINDEX_CHUNKS: int = 150
     MAX_INDEXING_CHUNKS_PER_RUN: int = 500
+    DISPATCH_CLAIM_TTL_SECONDS: int = 300
+    STALE_DISPATCH_RECOVERY_INTERVAL_SECONDS: int = 60
 
     model_config = SettingsConfigDict(
         env_file=(os.path.join(BASE_DIR, ".env"), ".env"),

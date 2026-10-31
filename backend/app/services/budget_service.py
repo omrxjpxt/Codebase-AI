@@ -511,18 +511,20 @@ class BudgetService:
         idempotency_key: Optional[str] = None,
         input_text: Any = None,
         request_hash: Optional[str] = None,
+        require_authoritative_count: bool = False,
     ) -> BudgetReservation:
         """
         Preflight distributed atomic reservation check.
         Enforces:
         1. Emergency kill switch.
-        2. Maximum input and output token caps.
-        3. Per-request maximum estimated cost cap.
-        4. PostgreSQL transaction-scoped advisory locking (pg_advisory_xact_lock)
+        2. Exact authoritative token preflight enforcement (rejects heuristic authorization for paid dispatch).
+        3. Maximum input and output token caps.
+        4. Per-request maximum estimated cost cap.
+        5. PostgreSQL transaction-scoped advisory locking (pg_advisory_xact_lock)
            ensuring atomicity across multiple worker processes, Uvicorn instances, and nodes.
-        5. Idempotent reservation deduplication bound to user, model, operation, and request_hash.
-        6. Global daily, global monthly, and per-user daily hard spending caps.
-        7. Fail-closed rejection of unknown models or unsupported payloads.
+        6. Idempotent reservation deduplication bound to user, model, operation, and request_hash.
+        7. Global daily, global monthly, and per-user daily hard spending caps.
+        8. Fail-closed rejection of unknown models or unsupported payloads.
         """
         if estimated_input_text is None and input_text is not None:
             estimated_input_text = input_text
@@ -538,17 +540,26 @@ class BudgetService:
             )
 
         # 2. Token Estimation & Input/Output Caps (Fail-Closed)
-        try:
-            if exact_input_tokens is not None and isinstance(exact_input_tokens, int) and exact_input_tokens > 0:
-                input_tokens = exact_input_tokens
-            else:
-                input_tokens = estimate_conservative_token_count(estimated_input_text)
-        except ValueError as ve:
-            logger.error(f"Fail-closed token bounding rejected payload: {ve}")
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unable to establish a verified token upper bound for payload; request failed closed: {ve}",
-            )
+        if require_authoritative_count:
+            if exact_input_tokens is None or not isinstance(exact_input_tokens, int) or exact_input_tokens <= 0:
+                logger.error("Authoritative preflight token count missing or invalid for billable dispatch.")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Authoritative preflight token count from AI provider is required for billable dispatch. Offline heuristic fallback cannot authorize paid provider calls."
+                )
+            input_tokens = exact_input_tokens
+        else:
+            try:
+                if exact_input_tokens is not None and isinstance(exact_input_tokens, int) and exact_input_tokens > 0:
+                    input_tokens = exact_input_tokens
+                else:
+                    input_tokens = estimate_conservative_token_count(estimated_input_text)
+            except ValueError as ve:
+                logger.error(f"Fail-closed token bounding rejected payload: {ve}")
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unable to establish a verified token upper bound for payload; request failed closed: {ve}",
+                )
 
         max_input_tokens = getattr(settings, "MAX_REQUEST_INPUT_TOKENS", 128_000)
         max_output_tokens = getattr(settings, "MAX_REQUEST_OUTPUT_TOKENS", 8_192)
