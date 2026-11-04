@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends
 from app.core.budget_config import MODEL_PRICING
 from app.core.config import settings
 from app.services.budget_service import BudgetService
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, get_current_admin_user
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -72,13 +72,15 @@ class ReconcileReservationRequest(BaseModel):
 async def reconcile_reservation_endpoint(
     reservation_id: uuid.UUID,
     payload: ReconcileReservationRequest,
-    current_user: User = Depends(get_current_user),
+    current_admin: User = Depends(get_current_admin_user),
 ):
     """
     Administratively reconciles an uncertain or hung reservation with verified provider billing.
+    Restricted to superusers (RBAC enforced).
     """
     return await BudgetService.reconcile_uncertain_reservation(
         reservation_id=reservation_id,
+        admin_user_id=current_admin.id,
         confirmed_actual_cost_usd=payload.confirmed_actual_cost_usd,
         release_if_unbilled=payload.release_if_unbilled,
         note=payload.note,

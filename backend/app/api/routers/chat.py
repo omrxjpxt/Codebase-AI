@@ -201,7 +201,7 @@ async def ask_chat_session(
     await db.commit()
     
     # Retrieve
-    sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8)
+    sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8, user_id=current_user.id)
     file_paths = list(set([s['path'] for s in sources_data]))
     chunks_text = "\n\n".join([f"--- File: {s['path']} ---\n{s['content']}" for s in sources_data])
     
@@ -247,6 +247,8 @@ Provide:
             response_stream = gemini_service.generate_content_stream(
                 model=settings.CHAT_MODEL,
                 contents=prompt,
+                user_id=current_user.id,
+                repository_id=session.repository_id,
             )
             
             yield json.dumps({"type": "sources", "data": sources_data}) + "\n"

@@ -744,11 +744,16 @@ def test_kill_switch_active_stops_retries_immediately():
 
 
 @pytest.mark.asyncio
-async def test_admin_reconcile_uncertain_reservation_endpoint(client, auth_headers_a, db_session):
+async def test_admin_reconcile_uncertain_reservation_endpoint(client, test_user_a, auth_headers_a, db_session):
     """
     Administrative endpoint POST /budget/reconcile/{reservation_id} allows
     reconciling uncertain entries with verified provider invoices.
     """
+    from app.models.user import User
+    from sqlalchemy import update
+    await db_session.execute(update(User).where(User.id == test_user_a.id).values(is_superuser=True))
+    await db_session.commit()
+
     entry_id = uuid.uuid4()
     uncertain_entry = ApiUsageLedger(
         id=entry_id,
@@ -784,9 +789,40 @@ async def test_admin_reconcile_uncertain_reservation_endpoint(client, auth_heade
         assert data["status"] == "reconciled"
         assert abs(data["confirmed_actual_cost_usd"] - 0.035) < 1e-6
 
-        # 2. Reconcile with release_if_unbilled
-        resp2 = await client.post(
+        # 2. Re-reconciling an already reconciled reservation must be rejected with 409 Conflict
+        conflict_resp = await client.post(
             f"/budget/reconcile/{entry_id}",
+            json={
+                "confirmed_actual_cost_usd": 0.0,
+                "release_if_unbilled": True,
+                "note": "Attacker attempting to overwrite finalized reconciliation",
+            },
+            headers=auth_headers_a,
+        )
+        assert conflict_resp.status_code == 409
+
+        # 3. Reconcile with release_if_unbilled on a new uncertain entry
+        entry_id_2 = uuid.uuid4()
+        uncertain_entry_2 = ApiUsageLedger(
+            id=entry_id_2,
+            user_id=None,
+            repository_id=None,
+            provider="gemini",
+            model=settings.CHAT_MODEL,
+            operation_type="unit_test_admin_reconcile_2",
+            status="uncertain",
+            prompt_tokens=1000,
+            completion_tokens=500,
+            total_tokens=1500,
+            estimated_cost_usd=0.05,
+            actual_cost_usd=0.05,
+            created_at=datetime.now(timezone.utc),
+        )
+        db_session.add(uncertain_entry_2)
+        await db_session.commit()
+
+        resp2 = await client.post(
+            f"/budget/reconcile/{entry_id_2}",
             json={
                 "confirmed_actual_cost_usd": 0.0,
                 "release_if_unbilled": True,
@@ -799,7 +835,7 @@ async def test_admin_reconcile_uncertain_reservation_endpoint(client, auth_heade
         assert data2["status"] == "released"
         assert data2["confirmed_actual_cost_usd"] == 0.0
     finally:
-        await db_session.delete(uncertain_entry)
+        await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.id.in_([entry_id, entry_id_2 if 'entry_id_2' in locals() else entry_id])))
         await db_session.commit()
 
 

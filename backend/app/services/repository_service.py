@@ -21,12 +21,14 @@ logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 15
 
-async def generate_repository_summary(repo_id: uuid.UUID):
+async def generate_repository_summary(repo_id: uuid.UUID, user_id: uuid.UUID | None = None):
     async with AsyncSessionLocal() as db:
         stmt = select(Repository).where(Repository.id == repo_id)
         repo = (await db.execute(stmt)).scalar_one_or_none()
         if not repo or not settings.GEMINI_API_KEY:
             return
+            
+        effective_user_id = user_id or repo.user_id
             
         # Get file paths to understand project structure
         file_stmt = select(File.path, File.content).where(File.repository_id == repo_id)
@@ -64,6 +66,8 @@ Please output a comprehensive Markdown summary including:
             response_text = await gemini_service.generate_content(
                 model=settings.CHAT_MODEL,
                 contents=prompt,
+                user_id=effective_user_id,
+                repository_id=repo_id,
             )
             
             repo.summary = response_text
@@ -144,7 +148,11 @@ async def get_repository_readiness(db: AsyncSession, repo: Repository) -> dict:
     }
 
 
-async def generate_embeddings_for_repo(repo_id: uuid.UUID, max_chunks: Optional[int] = None):
+async def generate_embeddings_for_repo(
+    repo_id: uuid.UUID,
+    max_chunks: Optional[int] = None,
+    user_id: Optional[uuid.UUID] = None
+):
     """
     Generate embeddings for eligible chunks in repository `repo_id`.
     
@@ -175,6 +183,7 @@ async def generate_embeddings_for_repo(repo_id: uuid.UUID, max_chunks: Optional[
             logger.error(f"Cannot generate embeddings: Repository {repo_id} not found.")
             return
             
+        effective_user_id = user_id or repo.user_id
         previous_status = repo.status
         if max_chunks is None:
             repo.status = "indexing"
@@ -269,7 +278,11 @@ async def generate_embeddings_for_repo(repo_id: uuid.UUID, max_chunks: Optional[
                 ]
                 
                 # Call batch embedding API via GeminiService
-                embeddings = await gemini_service.embed_contents_batch(batch_texts)
+                embeddings = await gemini_service.embed_contents_batch(
+                    batch_texts,
+                    user_id=effective_user_id,
+                    repository_id=repo_id,
+                )
                 
                 if len(embeddings) != len(batch):
                     raise ValueError(f"Batch embedding returned {len(embeddings)} vectors, expected {len(batch)}.")
@@ -298,7 +311,7 @@ async def generate_embeddings_for_repo(repo_id: uuid.UUID, max_chunks: Optional[
                 await db.commit()
                 # Fire and forget summary generation if API key is present
                 if settings.GEMINI_API_KEY:
-                    asyncio.create_task(generate_repository_summary(repo_id))
+                    asyncio.create_task(generate_repository_summary(repo_id, user_id=effective_user_id))
             elif max_chunks is not None:
                 # Bounded run: set to partially_indexed (or completed if 0 indexed)
                 repo.status = readiness["status"]
@@ -388,7 +401,7 @@ async def process_and_store_repository(
         await db.commit()
         
         # 4. Generate embeddings in background
-        asyncio.create_task(generate_embeddings_for_repo(repo_id))
+        asyncio.create_task(generate_embeddings_for_repo(repo_id, user_id=user_id))
         
         await db.refresh(repo)
         return repo

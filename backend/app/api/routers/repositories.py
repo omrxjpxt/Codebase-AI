@@ -321,7 +321,7 @@ async def reindex_repository(
     repo.error_message = None
     await db.commit()
     
-    asyncio.create_task(generate_embeddings_for_repo(repo.id))
+    asyncio.create_task(generate_embeddings_for_repo(repo.id, user_id=current_user.id))
     
     file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == id)
     file_count = (await db.execute(file_count_stmt)).scalar() or 0
@@ -388,7 +388,7 @@ async def ask_repository_question(
             detail="Repository has not been indexed yet. Please trigger indexing before asking questions."
         )
         
-    sources_data = await retrieve_relevant_chunks(db, id, request.question, top_k=8)
+    sources_data = await retrieve_relevant_chunks(db, id, request.question, top_k=8, user_id=current_user.id)
     
     file_paths = list(set([source['path'] for source in sources_data]))
     chunks_text = "\n\n".join([f"--- File: {s['path']} ---\n{s['content']}" for s in sources_data])
@@ -423,6 +423,8 @@ Provide:
         response_text = await gemini_service.generate_content(
             model=settings.CHAT_MODEL,
             contents=prompt,
+            user_id=current_user.id,
+            repository_id=id,
         )
         return AskResponse(answer=response_text, sources=sources_data)
     except Exception as e:

@@ -1,10 +1,31 @@
 import uuid
+from decimal import Decimal
 from datetime import datetime, timezone
-from sqlalchemy import String, Integer, Float, DateTime, ForeignKey, Index
+from sqlalchemy import String, Integer, Numeric, DateTime, ForeignKey, Index, TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.base import Base
+from app.core.budget_config import Cost
+
+
+class CostType(TypeDecorator):
+    """
+    SQLAlchemy TypeDecorator mapping PostgreSQL Numeric(24, 12) to Python Cost(Decimal).
+    Guarantees sub-nanodollar financial precision while allowing seamless arithmetic/comparison.
+    """
+    impl = Numeric(24, 12)
+    cache_ok = True
+
+    def process_result_value(self, value, dialect):
+        if value is not None:
+            return Cost(str(value))
+        return None
+
+    def process_bind_param(self, value, dialect):
+        if value is not None:
+            return Decimal(str(value))
+        return None
 
 
 class ApiUsageLedger(Base):
@@ -15,7 +36,7 @@ class ApiUsageLedger(Base):
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     repository_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("repositories.id", ondelete="CASCADE"), nullable=True, index=True
+        ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
     provider: Mapped[str] = mapped_column(String(64), nullable=False, default="gemini")
@@ -27,13 +48,21 @@ class ApiUsageLedger(Base):
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
-    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    actual_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    estimated_cost_usd: Mapped[Cost] = mapped_column(CostType(), default=Cost("0.0"), nullable=False)
+    actual_cost_usd: Mapped[Cost] = mapped_column(CostType(), default=Cost("0.0"), nullable=False)
     pricing_version: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True, index=True)
     request_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+
+    # Reconciliation audit fields (Task 1.3)
+    reconciled_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reconciliation_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    previous_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
@@ -48,3 +77,4 @@ class ApiUsageLedger(Base):
     # Relationships
     user = relationship("User", foreign_keys=[user_id])
     repository = relationship("Repository", foreign_keys=[repository_id])
+    reconciler = relationship("User", foreign_keys=[reconciled_by])

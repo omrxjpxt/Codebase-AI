@@ -1,6 +1,7 @@
 import uuid
 import logging
 import asyncio
+from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, Tuple, List
 from sqlalchemy import select, update, func, and_, or_, case, text
@@ -814,6 +815,7 @@ class BudgetService:
     async def reconcile_uncertain_reservation(
         cls,
         reservation_id: uuid.UUID,
+        admin_user_id: Optional[uuid.UUID] = None,
         confirmed_actual_cost_usd: float = 0.0,
         release_if_unbilled: bool = False,
         note: Optional[str] = None,
@@ -821,7 +823,10 @@ class BudgetService:
         """
         Administratively reconciles an uncertain or hung reservation with verified provider billing.
         Updates ledger entry status to 'reconciled' (or 'released' if release_if_unbilled)
-        and sets actual_cost_usd to confirmed_actual_cost_usd.
+        and sets actual_cost_usd to confirmed_actual_cost_usd using exact Decimal arithmetic.
+        Enforces:
+        - Completed or already reconciled ledger entries cannot be reset or overwritten (HTTP 409).
+        - Records admin actor, timestamp, previous status, and note for audit immutability.
         """
         async with AsyncSessionLocal() as db:
             entry = await db.get(ApiUsageLedger, reservation_id)
@@ -831,22 +836,44 @@ class BudgetService:
                     detail=f"Ledger reservation {reservation_id} not found."
                 )
 
-            new_status = "released" if (release_if_unbilled and confirmed_actual_cost_usd == 0.0) else "reconciled"
+            # Never allow completed or reconciled ledger entries to be arbitrarily reset or overwritten
+            if entry.status in ("completed", "reconciled"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot reconcile reservation {reservation_id} in finalized state '{entry.status}'. Finalized records cannot be modified or reset.",
+                )
+
+            if entry.status == "released":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot reconcile reservation {reservation_id} with status 'released'.",
+                )
+
             old_status = entry.status
+            new_status = "released" if (release_if_unbilled and confirmed_actual_cost_usd == 0.0) else "reconciled"
+            final_cost = Decimal("0.0") if new_status == "released" else max(Decimal("0.0"), Decimal(str(confirmed_actual_cost_usd)))
+            now = datetime.now(timezone.utc)
+
+            entry.previous_status = old_status
             entry.status = new_status
-            entry.actual_cost_usd = max(0.0, confirmed_actual_cost_usd)
-            entry.updated_at = datetime.now(timezone.utc)
+            entry.actual_cost_usd = final_cost
+            entry.reconciled_by = admin_user_id
+            entry.reconciled_at = now
+            entry.reconciliation_reason = note
+            entry.updated_at = now
             await db.commit()
 
             logger.info(
-                f"Ledger reservation {reservation_id} reconciled: {old_status} -> {new_status}, "
-                f"cost=${entry.actual_cost_usd:.6f}, note={note}"
+                f"AUDIT: Ledger reservation {reservation_id} reconciled by admin {admin_user_id}: "
+                f"{old_status} -> {new_status}, cost=${float(final_cost):.6f}, note={note}"
             )
             return {
                 "reservation_id": str(reservation_id),
                 "previous_status": old_status,
                 "status": new_status,
-                "confirmed_actual_cost_usd": entry.actual_cost_usd,
+                "confirmed_actual_cost_usd": float(final_cost),
+                "reconciled_by": str(admin_user_id) if admin_user_id else None,
+                "reconciled_at": now.isoformat(),
                 "note": note,
             }
 

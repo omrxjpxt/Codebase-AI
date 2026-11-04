@@ -161,21 +161,74 @@ async def github_callback(request: Request, db: AsyncSession = Depends(get_db), 
                     
         if not primary_email:
             raise HTTPException(status_code=400, detail="No verified email found on GitHub account")
+
+        # Get GitHub user profile for immutable account ID
+        user_res = await client.get(
+            "https://api.github.com/user",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/vnd.github.v3+json",
+            }
+        )
+        if user_res.status_code != 200:
+            raise HTTPException(status_code=400, detail="Failed to fetch GitHub profile")
+        
+        github_user_data = user_res.json()
+        github_user_id = str(github_user_data.get("id"))
+        if not github_user_id:
+            raise HTTPException(status_code=400, detail="Invalid GitHub account ID")
             
-    stmt = select(User).where(User.email == primary_email)
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+    # 1. Check if user is already linked by immutable GitHub ID
+    stmt_oauth = select(User).where(User.github_user_id == github_user_id)
+    result_oauth = await db.execute(stmt_oauth)
+    user = result_oauth.scalar_one_or_none()
     
-    if not user:
-        hashed_password = get_password_hash(secrets.token_urlsafe(32))
-        user = User(email=primary_email, password_hash=hashed_password, github_access_token=encrypt_credential(access_token))
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
-    else:
+    if user:
+        # Legitimate established OAuth user
         user.github_access_token = encrypt_credential(access_token)
         await db.commit()
         await db.refresh(user)
+    else:
+        # 2. Check if a local account exists with the same email
+        stmt_email = select(User).where(User.email == primary_email)
+        result_email = await db.execute(stmt_email)
+        user_by_email = result_email.scalar_one_or_none()
+        
+        if user_by_email:
+            # Existing local account found with matching email!
+            # Reject automatic account linking to prevent account takeover (AUTH-01).
+            # Issue signed intermediate linking challenge token requiring password verification.
+            challenge_payload = {
+                "sub": user_by_email.email,
+                "github_user_id": github_user_id,
+                "access_token": encrypt_credential(access_token),
+                "type": "oauth_link_challenge",
+            }
+            challenge_token = create_access_token(
+                data=challenge_payload,
+                expires_delta=timedelta(minutes=10)
+            )
+            
+            link_redirect = RedirectResponse(
+                url=f"{settings.FRONTEND_URL}/auth/link-account?challenge={challenge_token}",
+                status_code=status.HTTP_302_FOUND
+            )
+            link_redirect.delete_cookie("github_oauth_state", path="/")
+            return link_redirect
+        else:
+            # 3. New user signup via GitHub OAuth
+            hashed_password = get_password_hash(secrets.token_urlsafe(32))
+            user = User(
+                email=primary_email,
+                password_hash=hashed_password,
+                auth_provider="github",
+                github_user_id=github_user_id,
+                github_access_token=encrypt_credential(access_token),
+                is_verified=True,
+            )
+            db.add(user)
+            await db.commit()
+            await db.refresh(user)
         
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     jwt_token = create_access_token(
@@ -194,6 +247,71 @@ async def github_callback(request: Request, db: AsyncSession = Depends(get_db), 
     frontend_redirect.delete_cookie("github_oauth_state", path="/")
     
     return frontend_redirect
+
+
+class ConfirmLinkRequest(BaseModel):
+    challenge_token: str
+    password: str
+
+
+@router.post("/confirm-link", response_model=Token)
+async def confirm_account_link(
+    payload: ConfirmLinkRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Explicitly confirms account linking between a GitHub identity and an existing local account.
+    Requires proof of password ownership for the local account (neutralizing AUTH-01).
+    """
+    from jose import jwt, JWTError
+    try:
+        data = jwt.decode(payload.challenge_token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        if data.get("type") != "oauth_link_challenge":
+            raise HTTPException(status_code=400, detail="Invalid challenge token type")
+        email = data.get("sub")
+        github_user_id = data.get("github_user_id")
+        encrypted_token = data.get("access_token")
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Expired or invalid challenge token")
+
+    stmt = select(User).where(User.email == email)
+    result = await db.execute(stmt)
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User account not found")
+
+    if not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid password for account linking")
+
+    # Reject identity collision: check if this github_user_id is already linked to another account
+    collision_stmt = select(User).where(User.github_user_id == github_user_id, User.id != user.id)
+    collision = (await db.execute(collision_stmt)).scalar_one_or_none()
+    if collision:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This GitHub account is already linked to another user profile."
+        )
+
+    # Legitimate verified linking
+    user.github_user_id = github_user_id
+    user.github_access_token = encrypted_token
+    await db.commit()
+    await db.refresh(user)
+
+    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    session_token = create_access_token(
+        data={"sub": user.email}, expires_delta=access_token_expires
+    )
+    response.set_cookie(
+        key="access_token",
+        value=session_token,
+        httponly=True,
+        secure=settings.ENVIRONMENT != "development",
+        samesite="lax",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    )
+    return {"access_token": session_token, "token_type": "bearer"}
 
 
 class GithubTokenUpdateRequest(BaseModel):

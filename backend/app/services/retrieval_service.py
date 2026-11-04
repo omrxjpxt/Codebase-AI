@@ -14,15 +14,18 @@ logger = logging.getLogger(__name__)
 
 from app.services.gemini_service import gemini_service, format_query_for_embedding
 
-async def generate_query_embedding(question: str) -> list[float]:
+async def generate_query_embedding(question: str, user_id: uuid.UUID | None = None) -> list[float]:
     formatted_query = format_query_for_embedding(question)
+    if user_id is not None:
+        return await gemini_service.embed_content(text=formatted_query, user_id=user_id)
     return await gemini_service.embed_content(text=formatted_query)
 
 async def retrieve_relevant_chunks(
     db: AsyncSession, 
     repository_id: uuid.UUID, 
     question: str, 
-    top_k: int = 8
+    top_k: int = 8,
+    user_id: uuid.UUID | None = None,
 ) -> List[Dict[str, Any]]:
     start_time = time.time()
     
@@ -37,7 +40,7 @@ async def retrieve_relevant_chunks(
         logger.info(f"Repository {repository_id} has 0 embedded chunks matching model {settings.EMBEDDING_MODEL}. Returning empty sources.")
         return []
 
-    query_embedding = await generate_query_embedding(question)
+    query_embedding = await generate_query_embedding(question, user_id=user_id)
     
     # Fetch more candidates to allow for diversity and deduplication
     stmt = (
