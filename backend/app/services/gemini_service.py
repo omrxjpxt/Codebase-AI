@@ -47,6 +47,46 @@ def is_retryable_gemini_error(exc: BaseException) -> bool:
     return False
 
 
+def check_google_sdk_compatibility() -> None:
+    """
+    Verifies that the installed google-genai SDK version and all internal symbols
+    required by the authoritative token preflight transport are present and compatible.
+    Guarantees that an unintended or unpinned SDK upgrade cannot silently break token preflight.
+    Raises RuntimeError if any check fails.
+    """
+    import google.genai as genai
+    from google.genai import models as genai_models
+    from google.genai import _common as genai_common
+    from google.genai import types as genai_types
+
+    version = getattr(genai, "__version__", "unknown")
+    if not version.startswith("2.10."):
+        raise RuntimeError(
+            f"Google GenAI SDK version mismatch: expected pinned 2.10.x, found '{version}'. "
+            "Authoritative token preflight transport requires verified 2.10.x SDK serialization."
+        )
+
+    required_symbols = [
+        (genai_models, "_GenerateContentParameters_to_mldev"),
+        (genai_models, "_CountTokensParameters_to_vertex"),
+        (genai_models, "_CountTokensConfig_to_mldev"),
+        (genai_common, "convert_to_dict"),
+        (genai_common, "encode_unserializable_types"),
+        (genai_types, "_GenerateContentParameters"),
+    ]
+    for module, symbol_name in required_symbols:
+        if not hasattr(module, symbol_name):
+            raise RuntimeError(
+                f"Google GenAI SDK compatibility failure: symbol '{symbol_name}' not found in module '{module.__name__}'. "
+                "Failing closed to prevent silent token preflight failure."
+            )
+        attr = getattr(module, symbol_name)
+        if symbol_name != "_GenerateContentParameters" and not callable(attr):
+            raise RuntimeError(
+                f"Google GenAI SDK compatibility failure: symbol '{symbol_name}' in module '{module.__name__}' is not callable."
+            )
+
+
 class GeminiService:
     _instance: Optional['GeminiService'] = None
     _client: Optional[genai.Client] = None
@@ -62,6 +102,10 @@ class GeminiService:
                 raise ValueError("GEMINI_API_KEY is not configured")
             self._client = genai.Client(api_key=settings.GEMINI_API_KEY.strip())
         return self._client
+
+    def check_sdk_compatibility(self) -> None:
+        """Instance helper verifying SDK compatibility for authoritative token preflight."""
+        check_google_sdk_compatibility()
 
     def _validate_embedding_dimension(self, embedding: List[float]) -> None:
         expected = settings.EMBEDDING_DIMENSIONS
@@ -340,16 +384,19 @@ class GeminiService:
                 detail="AI client internal API client unavailable for REST countTokens.",
             )
 
+        model_path = model if model.startswith("models/") else f"models/{model}"
+        path = f"{model_path}:countTokens"
+
         serialized_gen = genai_models._GenerateContentParameters_to_mldev(
             api_client, gen_params, None, gen_params
         )
         gen_body = {k: v for k, v in serialized_gen.items() if not k.startswith("_")}
+        # In Google's Generative Language REST API schema for CountTokensRequest,
+        # the nested generateContentRequest MUST explicitly specify the model.
+        gen_body["model"] = model_path
         req_dict = {"generateContentRequest": gen_body}
         converted = genai_common.convert_to_dict(req_dict)
         encoded_req = genai_common.encode_unserializable_types(converted)
-
-        model_path = model if model.startswith("models/") else f"models/{model}"
-        path = f"{model_path}:countTokens"
 
         raw_resp = await asyncio.wait_for(
             client.aio._api_client.async_request(

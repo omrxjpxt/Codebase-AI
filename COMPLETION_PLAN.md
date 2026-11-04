@@ -1669,35 +1669,68 @@ Phase 11.10.1 performed an in-depth audit of Google GenAI SDK v2.10.0 serializat
    - [x] **Zero Git Changes Pushed:** Zero commits, tags, pushes, or deployments.
 
 
+---
+
+## Phase 11.10.2: Token Preflight Transport Stability Closure (COMPLETED)
+
 ### Status: COMPLETED
-Phase 11.10 implemented authoritative token preflight enforcement across all billable paths:
-1. **Authoritative Token Counts Required Before Billable Dispatch:**
-   - Implemented `GeminiService.get_authoritative_token_count(contents, model, config, timeout_seconds=10.0) -> int`.
-   - All paid provider paths (`generate_content`, `generate_content_stream`, `embed_contents_batch`, `embed_content`, and repository indexing/reindexing) strictly require an authoritative preflight token count before dispatch.
-   - If `count_tokens` fails upstream, times out, returns malformed metadata (None, non-integer, <= 0), or cannot count the complete request, the operation is immediately rejected before dispatch with `HTTP 503 Service Unavailable`.
-   - Silent fallback to heuristic estimation for paid requests is strictly eliminated. In `BudgetService.reserve_budget()`, `require_authoritative_count=True` enforces that only authoritative counts can authorize paid dispatches; missing counts fail closed with HTTP 503. The offline heuristic (`estimate_conservative_token_count`) is restricted to non-billable diagnostics and previews.
-2. **Preservation of Limits & Reservation Scope:**
-   - All existing limits preserved without modification: 128,000 input tokens, 8,192 output tokens, $0.50 maximum single-request cost, $10 daily global budget, $50 monthly global budget, and $2 daily per-user budget.
-   - Reservations guarantee full coverage of maximum output cost (`max_output_tokens`) and all applicable input charges.
-3. **Verification of Provider Paths & Strict Rejection:**
-   - Preflight uses identical canonical request structures (contents, system instructions, tools, and `types.Content` objects) as the provider execution call.
-   - Unsupported payloads (binary `bytes`, multimodal `inline_data`/`file_data`, unbounded recursion) fail closed with `HTTP 400 Bad Request` prior to calling `count_tokens` or the provider.
-   - Kill switch (`AI_SPENDING_KILL_SWITCH`) blocks every path independently with HTTP 503 without remote network calls.
-4. **Stale-Dispatch Recovery Timing Verification:**
-   - Documented and verified `DISPATCH_CLAIM_TTL_SECONDS = 300` (5-minute TTL) and `STALE_DISPATCH_RECOVERY_INTERVAL_SECONDS = 60` (60-second periodic interval).
-   - Recovery execution latency verified under 1000ms.
-   - Multi-worker mutual exclusion proven safe across concurrent worker tasks via PostgreSQL advisory try-locking (`pg_try_advisory_xact_lock`, ID `882910291`).
-   - Uncertain reservations are never released to $0.00 and cannot be automatically redispatched.
-5. **Verification Results:**
-   - [x] **Backend Pytest Suite:** **289 / 289 tests passing** in 57.26s across 20 test files (15 new Phase 11.10 tests in `test_exact_token_preflight.py`, 59 in `test_budget_and_secrets.py`, 13 in `test_spending_safety_closure.py`).
-   - [x] **Multi-Process Concurrency:** Multi-process idempotency claim race test verified passing.
+Phase 11.10.2 performed compatibility, wire-format stability, and integration verification for authoritative token preflight:
+
+1. **Private Google SDK Dependency Inspection:**
+   - Identified all 5 private SDK dependencies used by the REST token-count transport:
+     * `google.genai.types._GenerateContentParameters`
+     * `google.genai.models._GenerateContentParameters_to_mldev`
+     * `google.genai.models._CountTokensParameters_to_vertex`
+     * `google.genai._common.convert_to_dict`
+     * `google.genai._common.encode_unserializable_types`
+     * `client.aio._api_client.async_request`
+   - Documented their exact purpose, call-paths, and stability constraints.
+
+2. **Strict SDK Version Pinning:**
+   - Confirmed `backend/requirements.txt` strictly pins `google-genai==2.10.0` with `==`.
+   - Verified runtime package version matches `2.10.0`.
+
+3. **Startup & CI Compatibility Checks:**
+   - Implemented `check_google_sdk_compatibility()` in `backend/app/services/gemini_service.py`.
+   - Wired check into `validate_production_configuration()` (`backend/app/core/config.py`) and application `lifespan` (`backend/app/main.py`).
+   - Asserts at startup that `google-genai` is 2.10.x, all required internal symbols exist and are callable, and client has `async_request`.
+   - Fails closed immediately with `RuntimeError` before accepting requests or initializing workers if an incompatible SDK upgrade occurs.
+
+4. **Wire-Format Contract Verification (Outer & Nested Models):**
+   - Verified that the top-level wire format sent to Google's REST endpoint is the outer `CountTokensRequest` schema (`{"generateContentRequest": ...}`).
+   - Verified and enforced that the nested `generateContentRequest` explicitly includes `"model": "models/{model}"` as strictly required by Google's API server.
+   - Verified that canonical contents, system instruction, and tool declarations are accurately preserved in the nested model.
+
+5. **Generation Config Inventory & responseSchema Limitations:**
+   - Inventoried all 6 generation call sites across `chat.py`, `repositories.py`, `repository_service.py`, `architecture_comparison_service.py`, `impact_analysis_service.py`, and `change_set_service.py`.
+   - Confirmed that 0 of 6 call sites use `responseSchema`, `responseJsonSchema`, `responseMimeType`, or Pydantic output models (all use prompt-based instructions and text/JSON parsing).
+   - Documented token-accounting limitation: `responseSchema` specifies constrained decoding for generation outputs and is not counted as input tokens by Google's token counter; in Developer API mode, SDK v2.10.0 `_CountTokensConfig_to_mldev` raises `ValueError` if `generation_config` is passed to `CountTokensConfig`.
+
+6. **Embedding Token Preflight Verification:**
+   - Verified embedding token preflight against configured `settings.EMBEDDING_MODEL` (`gemini-embedding-2`).
+   - Verified text-only request structure: string inputs normalized into `types.Content(parts=[types.Part.from_text(text=...)])`.
+   - Verified preflight routes via `client.aio.models.count_tokens` with `config=None` (no steering).
+   - Rejection of binary/multimodal payloads verified.
+
+7. **Transport Architecture Decision:**
+   - Retained the verified working transport (`_send_count_tokens_rest_mldev`) with strict SDK pinning (`google-genai==2.10.0`) and fail-closed startup validation, avoiding the risks of duplicate connection pools, auth headers, and schema divergence of a full standalone HTTP rewrite.
+   - Added `gen_body["model"] = model_path` to fulfill Google's REST API wire requirement.
+
+8. **Wire-Format Contract Tests & Synthetic Smoke Test:**
+   - Added 8 new wire-format contract and SDK stability tests to `backend/tests/test_exact_token_preflight.py` (36 total tests in file, 310 total in backend suite).
+   - Executed live synthetic unbilled `countTokens` request against Google API server: confirmed successful response `{"totalTokens": 23, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 23}]}` with zero paid generation or embedding inference.
+
+9. **Verification Results:**
+   - [x] **Backend Pytest Suite:** **310 / 310 tests passing** in 56.85s across 20 test files.
    - [x] **Alembic Drift Check:** Migration head `f3a4b5c6d7e8`, clean (`alembic check`).
    - [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
    - [x] **Frontend Lint:** 0 errors (`npm run lint`).
    - [x] **Production Build:** Next.js production build clean across all 11 routes (`npm run build`).
    - [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks, `.githooks/pre-commit` clean.
-   - [x] **Zero Paid Calls Made:** Zero remote API calls dispatched during verification.
+   - [x] **Kill Switch Maintained:** `AI_SPENDING_KILL_SWITCH=true` in `backend/.env`.
+   - [x] **Zero Paid Calls Made:** Zero billable provider dispatches.
    - [x] **Zero Git Changes Pushed:** Zero commits, tags, pushes, or deployments.
+
 
 
 

@@ -54,6 +54,10 @@ async def lifespan(app: FastAPI):
     from app.core.credential_crypto import validate_production_keys
     validate_production_keys()
 
+    # Validate Google GenAI SDK compatibility for token preflight transport across all environments
+    from app.services.gemini_service import check_google_sdk_compatibility
+    check_google_sdk_compatibility()
+
     # If kill switch is ENABLED, skip any remote provider validation pings
     if settings.AI_SPENDING_KILL_SWITCH:
         logger.info("AI_SPENDING_KILL_SWITCH is ENABLED. Remote provider ping skipped at startup.")

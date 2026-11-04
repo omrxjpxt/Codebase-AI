@@ -167,6 +167,13 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
         if not isinstance(kill_switch_val, bool):
             errors.append("AI_SPENDING_KILL_SWITCH must be a valid boolean in production.")
 
+    # 8. Google GenAI SDK compatibility check for token preflight transport
+    try:
+        from app.services.gemini_service import check_google_sdk_compatibility
+        check_google_sdk_compatibility()
+    except Exception as sdk_err:
+        errors.append(f"Google GenAI SDK compatibility check failed: {sdk_err}")
+
     if errors:
         msg = f"{env.upper()} CONFIGURATION ERRORS:\n- " + "\n- ".join(errors)
         raise RuntimeError(msg)
