@@ -1619,7 +1619,55 @@ Phase 11.9 delivered the final narrow-scope remediations of Phase 11.8 findings:
 
 ---
 
-## Phase 11.10: Exact Token Preflight & Final Budget Enforcement (COMPLETED)
+## Phase 11.10.1: Google SDK Serialization & Real Token Preflight Compatibility Audit (COMPLETED)
+
+### Status: COMPLETED
+Phase 11.10.1 performed an in-depth audit of Google GenAI SDK v2.10.0 serialization and canonical request construction for authoritative preflight token counting across all paid provider paths:
+
+1. **Verified Actual SDK and API Mode:**
+   - Installed `google-genai` version: `2.10.0`.
+   - Gemini client initialization in `app/services/gemini_service.py`: `genai.Client(api_key=settings.GEMINI_API_KEY)`.
+   - Verified effective runtime API mode: **Gemini Developer API mode** (`client.vertexai == False`, mldev), NOT Gemini Enterprise Agent Platform / Vertex AI mode.
+
+2. **Investigated `CountTokensConfig` Compatibility & Root Cause:**
+   - Demonstrated and reproduced that the SDK's v2.10.0 Developer API serializer (`models._CountTokensConfig_to_mldev`) explicitly raises `ValueError: system_instruction parameter is only supported in Gemini Enterprise Agent Platform mode, not in Gemini Developer API mode` and `ValueError: tools parameter is only supported in Gemini Enterprise Agent Platform mode...`.
+   - Confirmed upstream SDK limitation (documented in SDK comments: `# TODO(b/378952792): MLDev count_tokens needs to merge contents and model param into generateContentRequest field`).
+   - Confirmed Google Generative Language Developer API REST specification: `POST /v1beta/models/{model}:countTokens` natively accepts `generateContentRequest`, which encapsulates full canonical contents, system instructions, and tool definitions.
+   - Implemented supported transport `_send_count_tokens_rest_mldev()` utilizing `client.aio._api_client.async_request` to dispatch canonical `{"generateContentRequest": ...}` directly to the REST endpoint.
+   - Preserves API-key security via the SDK's internal client (`x-goog-api-key` header) and enforces 10.0s timeouts.
+   - Does not silently omit system instructions or tool declarations from token accounting.
+   - Verified that in Enterprise/Vertex mode (`client.vertexai == True`), `CountTokensConfig` is natively serialized via `_CountTokensParameters_to_vertex`.
+
+3. **Verified Every Provider Path:**
+   - `generate_content`: Authoritative preflight includes contents and steering (system instructions, tool declarations).
+   - `generate_content_stream`: Authoritative preflight includes contents and steering before streaming starts.
+   - `embed_contents_batch`: Authoritative preflight counts distinct normalized `types.Content` objects using `gemini-embedding-2` without steering (embeddings do not support system instructions or tools).
+   - `embed_content`: Delegates to `embed_contents_batch` with identical preflight bounds.
+   - Repository indexing & reindexing: Pipeline in `repository_service.py` calls `gemini_service.embed_contents_batch`, ensuring 100% of background indexing requests are guarded by preflight counts and budget reservations.
+
+4. **Added Real SDK Serialization & REST Request Construction Tests:**
+   - 13 new comprehensive tests added to `backend/tests/test_exact_token_preflight.py` (total 28 tests in file):
+     * `test_sdk_v2_10_0_mldev_serializer_rejects_count_tokens_config_fields`: Proves `_CountTokensConfig_to_mldev` raises `ValueError` on `system_instruction` and `tools`.
+     * `test_developer_api_mode_with_system_instructions_constructs_valid_rest_generate_content_request`: Verifies Developer API mode REST request with `systemInstruction`.
+     * `test_developer_api_mode_with_tools_constructs_valid_rest_generate_content_request`: Verifies Developer API mode REST request with functionDeclarations.
+     * `test_full_canonical_generate_content_request_serialization`: Tests multi-turn conversation + system instruction + tools + generation config.
+     * `test_embedding_model_count_tokens_request_construction`: Verifies `gemini-embedding-2` countTokens request without steering.
+     * `test_rest_transport_network_timeout_rejects_and_blocks_dispatch`: Verifies timeout fail-closed behavior (HTTP 503, no provider call).
+     * `test_rest_transport_malformed_response_rejects_and_blocks_dispatch`: Verifies empty body, 0 tokens, negative tokens, and string tokens reject with HTTP 503 and block dispatch.
+     * `test_enterprise_vertex_serializer_compatibility`: Verifies `client.vertexai == True` serializes `systemInstruction` and `tools` without error.
+     * `test_enterprise_vertex_mode_invokes_count_tokens_with_config`: Verifies Vertex mode passes `CountTokensConfig`.
+
+5. **Verification Results:**
+   - [x] **Backend Pytest Suite:** **302 / 302 tests passing** in 56.00s across 20 test files (28 in `test_exact_token_preflight.py`, 59 in `test_budget_and_secrets.py`, 13 in `test_spending_safety_closure.py`).
+   - [x] **Alembic Drift Check:** Migration head `f3a4b5c6d7e8`, clean (`alembic check`).
+   - [x] **TypeScript Validation:** 0 errors (`npx tsc --noEmit`).
+   - [x] **Frontend Lint:** 0 errors (`npm run lint`).
+   - [x] **Production Build:** Next.js production build clean across all 11 routes (`npm run build`).
+   - [x] **Secret Scanning:** `scripts/secret_scan.py --check-repo` clean, `gitleaks dir` 0 leaks, `.githooks/pre-commit` clean.
+   - [x] **Kill Switch Maintained:** `AI_SPENDING_KILL_SWITCH=true` in `backend/.env`.
+   - [x] **Zero Paid Calls Made:** Zero remote billable calls dispatched.
+   - [x] **Zero Git Changes Pushed:** Zero commits, tags, pushes, or deployments.
+
 
 ### Status: COMPLETED
 Phase 11.10 implemented authoritative token preflight enforcement across all billable paths:

@@ -8,6 +8,8 @@ import pytest
 import httpx
 from fastapi import HTTPException
 from google.genai import types
+from google.genai import models as genai_models
+import google.genai as genai
 from google.genai.errors import APIError
 from sqlalchemy import select
 
@@ -691,3 +693,395 @@ async def test_uncertain_reservations_never_released_or_redispatched(db_session)
         )
     assert exc.value.status_code == 409
     assert "uncertain" in exc.value.detail
+
+
+# -----------------------------------------------------------------------------
+# 9. Phase 11.10.1: Google SDK Serialization & Real Token Preflight Compatibility Audit
+# -----------------------------------------------------------------------------
+
+def test_sdk_v2_10_0_mldev_serializer_rejects_count_tokens_config_fields():
+    """
+    Directly inspects the installed google-genai v2.10.0 Developer API (mldev) serializer.
+    Proves that _CountTokensConfig_to_mldev explicitly raises ValueError when
+    system_instruction or tools are passed in CountTokensConfig, necessitating
+    our supported REST generateContentRequest transport.
+    """
+    # 1. Test system_instruction in Developer API serializer
+    cfg_sys = types.CountTokensConfig(system_instruction="Audit system prompt")
+    with pytest.raises(ValueError) as exc_sys:
+        genai_models._CountTokensConfig_to_mldev(cfg_sys)
+    assert "system_instruction parameter is only supported in Gemini Enterprise Agent Platform mode" in str(exc_sys.value)
+    assert "not in Gemini Developer API mode" in str(exc_sys.value)
+
+    # 2. Test tools in Developer API serializer
+    tool = types.Tool(function_declarations=[
+        types.FunctionDeclaration(name="audit_tool", description="Audit declaration")
+    ])
+    cfg_tools = types.CountTokensConfig(tools=[tool])
+    with pytest.raises(ValueError) as exc_tools:
+        genai_models._CountTokensConfig_to_mldev(cfg_tools)
+    assert "tools parameter is only supported in Gemini Enterprise Agent Platform mode" in str(exc_tools.value)
+    assert "not in Gemini Developer API mode" in str(exc_tools.value)
+
+
+@pytest.mark.asyncio
+async def test_developer_api_mode_with_system_instructions_constructs_valid_rest_generate_content_request(db_session):
+    """
+    Verifies that in Gemini Developer API mode with system instructions:
+    1. A real genai.Client(api_key=...) is used (vertexai == False).
+    2. SDK does not raise ValueError.
+    3. Official countTokens REST request is constructed with canonical generateContentRequest.
+    4. systemInstruction is serialized and transmitted.
+    5. Provider dispatch occurs only after exact count verification.
+    """
+    client = genai.Client(api_key="audit_mock_api_key_test")
+    assert client.vertexai is False
+
+    mock_http_resp = MagicMock()
+    mock_http_resp.body = '{"totalTokens": 142}'
+    client.aio._api_client.async_request = AsyncMock(return_value=mock_http_resp)
+
+    mock_gen_resp = MagicMock()
+    mock_gen_resp.text = "Audit generated response"
+    mock_usage = MagicMock()
+    mock_usage.prompt_token_count = 142
+    mock_usage.candidates_token_count = 38
+    mock_usage.total_token_count = 180
+    mock_gen_resp.usage_metadata = mock_usage
+
+    unique_op = f"rest_sys_inst_audit_{uuid.uuid4().hex[:6]}"
+
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False), \
+         patch.object(gemini_service, "_get_client", return_value=client), \
+         patch.object(gemini_service, "_generate_content_raw", AsyncMock(return_value=mock_gen_resp)) as mock_raw:
+
+        result = await gemini_service.generate_content(
+            contents="Explain Python metaclasses",
+            model=settings.CHAT_MODEL,
+            config={"system_instruction": "You are a senior compiler architect."},
+            operation_type=unique_op,
+        )
+
+        assert result == "Audit generated response"
+        mock_raw.assert_called_once()
+        client.aio._api_client.async_request.assert_called_once()
+
+        call_kwargs = client.aio._api_client.async_request.call_args[1]
+        assert call_kwargs["http_method"] == "post"
+        assert call_kwargs["path"] == f"models/{settings.CHAT_MODEL}:countTokens"
+
+        req_dict = call_kwargs["request_dict"]
+        assert "generateContentRequest" in req_dict
+        gen_req = req_dict["generateContentRequest"]
+
+        # Assert contents and systemInstruction in generateContentRequest
+        assert "contents" in gen_req
+        assert gen_req["contents"] == [{'parts': [{'text': 'Explain Python metaclasses'}], 'role': 'user'}]
+        assert "systemInstruction" in gen_req
+        assert gen_req["systemInstruction"] == {'parts': [{'text': 'You are a senior compiler architect.'}], 'role': 'user'}
+
+    stmt = select(ApiUsageLedger).where(ApiUsageLedger.operation_type == unique_op)
+    entry = (await db_session.execute(stmt)).scalar_one_or_none()
+    assert entry is not None
+    assert entry.status == "completed"
+    assert entry.prompt_tokens == 142
+
+
+@pytest.mark.asyncio
+async def test_developer_api_mode_with_tools_constructs_valid_rest_generate_content_request(db_session):
+    """
+    Verifies that in Gemini Developer API mode with tools:
+    1. A real genai.Client(api_key=...) is used.
+    2. SDK does not raise ValueError.
+    3. Official countTokens REST request is constructed with canonical generateContentRequest.
+    4. Tools declarations are serialized and transmitted.
+    5. Provider dispatch occurs only after exact count verification.
+    """
+    client = genai.Client(api_key="audit_mock_api_key_test")
+    assert client.vertexai is False
+
+    mock_http_resp = MagicMock()
+    mock_http_resp.body = '{"totalTokens": 215}'
+    client.aio._api_client.async_request = AsyncMock(return_value=mock_http_resp)
+
+    mock_gen_resp = MagicMock()
+    mock_gen_resp.text = "Audit generated response with tool"
+    mock_usage = MagicMock()
+    mock_usage.prompt_token_count = 215
+    mock_usage.candidates_token_count = 45
+    mock_usage.total_token_count = 260
+    mock_gen_resp.usage_metadata = mock_usage
+
+    def search_repository(query: str, limit: int = 10) -> list[str]:
+        """Search codebase indexed symbols and files."""
+        return ["found"]
+
+    unique_op = f"rest_tool_audit_{uuid.uuid4().hex[:6]}"
+
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False), \
+         patch.object(gemini_service, "_get_client", return_value=client), \
+         patch.object(gemini_service, "_generate_content_raw", AsyncMock(return_value=mock_gen_resp)) as mock_raw:
+
+        result = await gemini_service.generate_content(
+            contents="Find references to payment processor",
+            model=settings.CHAT_MODEL,
+            config={"tools": [search_repository]},
+            operation_type=unique_op,
+        )
+
+        assert result == "Audit generated response with tool"
+        mock_raw.assert_called_once()
+        client.aio._api_client.async_request.assert_called_once()
+
+        call_kwargs = client.aio._api_client.async_request.call_args[1]
+        assert call_kwargs["http_method"] == "post"
+        assert call_kwargs["path"] == f"models/{settings.CHAT_MODEL}:countTokens"
+
+        req_dict = call_kwargs["request_dict"]
+        assert "generateContentRequest" in req_dict
+        gen_req = req_dict["generateContentRequest"]
+        assert "tools" in gen_req
+        tools_list = gen_req["tools"]
+        assert len(tools_list) == 1
+        assert "functionDeclarations" in tools_list[0]
+        func_decl = tools_list[0]["functionDeclarations"][0]
+        assert func_decl["name"] == "search_repository"
+        assert func_decl["description"] == "Search codebase indexed symbols and files."
+
+    stmt = select(ApiUsageLedger).where(ApiUsageLedger.operation_type == unique_op)
+    entry = (await db_session.execute(stmt)).scalar_one_or_none()
+    assert entry is not None
+    assert entry.status == "completed"
+    assert entry.prompt_tokens == 215
+
+
+@pytest.mark.asyncio
+async def test_full_canonical_generate_content_request_serialization():
+    """
+    Verifies full canonical GenerateContentRequest serialization for a multi-turn conversation
+    combining user turns, model turns, system instruction, and tools.
+    """
+    client = genai.Client(api_key="audit_mock_api_key_test")
+    mock_http_resp = MagicMock()
+    mock_http_resp.body = '{"totalTokens": 480}'
+    client.aio._api_client.async_request = AsyncMock(return_value=mock_http_resp)
+
+    conversation_contents = [
+        {"role": "user", "parts": [{"text": "Can you inspect the security perimeter?"}]},
+        {"role": "model", "parts": [{"text": "I can help inspect the firewall and authorization boundaries."}]},
+        {"role": "user", "parts": [{"text": "Check port 5432 ingress rules."}]},
+    ]
+
+    def verify_firewall_rule(port: int) -> bool:
+        """Verify whether an ingress port rule is open."""
+        return False
+
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False), \
+         patch.object(gemini_service, "_get_client", return_value=client):
+
+        count = await gemini_service.get_authoritative_token_count(
+            contents=conversation_contents,
+            model=settings.CHAT_MODEL,
+            config={
+                "system_instruction": "You are an infrastructure security sentinel.",
+                "tools": [verify_firewall_rule],
+            },
+        )
+
+        assert count == 480
+        client.aio._api_client.async_request.assert_called_once()
+        call_kwargs = client.aio._api_client.async_request.call_args[1]
+        req_dict = call_kwargs["request_dict"]
+        gen_req = req_dict["generateContentRequest"]
+
+        # Verify multi-turn structure
+        assert len(gen_req["contents"]) == 3
+        assert gen_req["contents"][0]["role"] == "user"
+        assert gen_req["contents"][0]["parts"][0]["text"] == "Can you inspect the security perimeter?"
+        assert gen_req["contents"][1]["role"] == "model"
+        assert gen_req["contents"][1]["parts"][0]["text"] == "I can help inspect the firewall and authorization boundaries."
+        assert gen_req["contents"][2]["role"] == "user"
+        assert gen_req["contents"][2]["parts"][0]["text"] == "Check port 5432 ingress rules."
+
+        # Verify system instruction and tools
+        assert gen_req["systemInstruction"]["parts"][0]["text"] == "You are an infrastructure security sentinel."
+        assert gen_req["tools"][0]["functionDeclarations"][0]["name"] == "verify_firewall_rule"
+
+
+@pytest.mark.asyncio
+async def test_embedding_model_count_tokens_request_construction(db_session):
+    """
+    Verifies embedding model preflight token count construction:
+    1. gemini-embedding-2 does not use system instructions or tools.
+    2. Routes directly via client.aio.models.count_tokens without generateContentRequest.
+    3. Normalizes input texts into distinct types.Content objects.
+    4. Successful preflight authorizes reservation and dispatches embedding generation.
+    """
+    client = genai.Client(api_key="audit_mock_api_key_test")
+    mock_count_resp = types.CountTokensResponse(total_tokens=64)
+    client.aio.models.count_tokens = AsyncMock(return_value=mock_count_resp)
+
+    mock_emb1 = MagicMock()
+    mock_emb1.values = [0.1] * settings.EMBEDDING_DIMENSIONS
+    mock_emb2 = MagicMock()
+    mock_emb2.values = [0.2] * settings.EMBEDDING_DIMENSIONS
+    mock_embed_resp = MagicMock()
+    mock_embed_resp.embeddings = [mock_emb1, mock_emb2]
+    mock_usage = MagicMock()
+    mock_usage.prompt_token_count = 64
+    mock_embed_resp.usage_metadata = mock_usage
+    client.aio.models.embed_content = AsyncMock(return_value=mock_embed_resp)
+
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False), \
+         patch.object(gemini_service, "_get_client", return_value=client):
+
+        result = await gemini_service.embed_contents_batch(
+            texts=["class AuthManager: pass", "def authenticate(): pass"],
+            model=settings.EMBEDDING_MODEL,
+        )
+
+        assert len(result) == 2
+        assert len(result[0]) == settings.EMBEDDING_DIMENSIONS
+        client.aio.models.count_tokens.assert_called_once()
+        count_call_args = client.aio.models.count_tokens.call_args[1]
+        assert count_call_args["model"] == settings.EMBEDDING_MODEL
+        assert count_call_args["config"] is None
+        # Contents must be a list of 2 types.Content objects
+        contents_arg = count_call_args["contents"]
+        assert len(contents_arg) == 2
+        assert isinstance(contents_arg[0], types.Content)
+        assert isinstance(contents_arg[1], types.Content)
+
+
+@pytest.mark.asyncio
+async def test_rest_transport_network_timeout_rejects_and_blocks_dispatch(db_session):
+    """
+    Verifies that network timeout during countTokens REST transport immediately fails closed
+    with HTTP 503 and blocks provider dispatch.
+    """
+    client = genai.Client(api_key="audit_mock_api_key_test")
+    client.aio._api_client.async_request = AsyncMock(side_effect=httpx.TimeoutException("Connection timed out to generativelanguage.googleapis.com"))
+
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False), \
+         patch.object(gemini_service, "_get_client", return_value=client), \
+         patch.object(gemini_service, "_generate_content_raw", AsyncMock()) as mock_raw:
+
+        with pytest.raises(HTTPException) as exc:
+            await gemini_service.generate_content(
+                contents="Timeout test prompt",
+                model=settings.CHAT_MODEL,
+                config={"system_instruction": "You are a timeout tester."},
+            )
+
+        assert exc.value.status_code == 503
+        assert "preflight failed upstream" in exc.value.detail or "preflight timed out" in exc.value.detail
+        mock_raw.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_body, expected_err", [
+    ('{}', "invalid metadata"),
+    ('{"totalTokens": 0}', "invalid metadata"),
+    ('{"totalTokens": -15}', "invalid metadata"),
+    ('{"totalTokens": "invalid_string"}', "invalid metadata"),
+    ('{"someOtherKey": 100}', "invalid metadata"),
+])
+async def test_rest_transport_malformed_response_rejects_and_blocks_dispatch(db_session, invalid_body, expected_err):
+    """
+    Verifies that malformed or non-positive totalTokens in countTokens REST response
+    immediately fails closed with HTTP 503 and blocks provider dispatch.
+    """
+    client = genai.Client(api_key="audit_mock_api_key_test")
+    mock_http_resp = MagicMock()
+    mock_http_resp.body = invalid_body
+    client.aio._api_client.async_request = AsyncMock(return_value=mock_http_resp)
+
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False), \
+         patch.object(gemini_service, "_get_client", return_value=client), \
+         patch.object(gemini_service, "_generate_content_raw", AsyncMock()) as mock_raw:
+
+        with pytest.raises(HTTPException) as exc:
+            await gemini_service.generate_content(
+                contents="Malformed test prompt",
+                model=settings.CHAT_MODEL,
+                config={"system_instruction": "You are a malformed response tester."},
+            )
+
+        assert exc.value.status_code == 503
+        assert expected_err in exc.value.detail
+        mock_raw.assert_not_called()
+
+
+def test_enterprise_vertex_serializer_compatibility():
+    """
+    Verifies that in Enterprise/Vertex mode (client.vertexai == True), the SDK's
+    native _CountTokensParameters_to_vertex serializer supports system_instruction
+    and tools declarations without raising ValueError.
+    """
+    client_vertex = genai.Client(project="test-audit-proj", location="us-central1", vertexai=True)
+    assert client_vertex.vertexai is True
+
+    tool = types.Tool(function_declarations=[
+        types.FunctionDeclaration(name="vertex_tool", description="Vertex declaration")
+    ])
+    params = types._CountTokensParameters(
+        model=settings.CHAT_MODEL,
+        contents="Hello Vertex",
+        config=types.CountTokensConfig(
+            system_instruction="Vertex system instruction",
+            tools=[tool],
+        ),
+    )
+
+    # In Vertex mode, the serializer accepts CountTokensConfig with system_instruction and tools
+    serialized = genai_models._CountTokensParameters_to_vertex(
+        client_vertex._api_client, params, None, params
+    )
+
+    assert "_url" in serialized
+    assert "contents" in serialized
+    assert "systemInstruction" in serialized
+    assert serialized["systemInstruction"]["parts"][0]["text"] == "Vertex system instruction"
+    assert "tools" in serialized
+    func_decl = serialized["tools"][0]["functionDeclarations"][0]
+    func_name = getattr(func_decl, "name", None) or func_decl.get("name")
+    assert func_name == "vertex_tool"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_vertex_mode_invokes_count_tokens_with_config():
+    """
+    Verifies that get_authoritative_token_count with client.vertexai == True passes
+    CountTokensConfig(system_instruction, tools) to client.aio.models.count_tokens.
+    """
+    client_vertex = genai.Client(project="test-audit-proj", location="us-central1", vertexai=True)
+    assert client_vertex.vertexai is True
+
+    mock_count_resp = types.CountTokensResponse(total_tokens=150)
+    client_vertex.aio.models.count_tokens = AsyncMock(return_value=mock_count_resp)
+
+    tool = types.Tool(function_declarations=[
+        types.FunctionDeclaration(name="vertex_fn", description="Vertex function")
+    ])
+
+    with patch.object(settings, "AI_SPENDING_KILL_SWITCH", False), \
+         patch.object(gemini_service, "_get_client", return_value=client_vertex):
+
+        count = await gemini_service.get_authoritative_token_count(
+            contents="Vertex prompt",
+            model=settings.CHAT_MODEL,
+            config={
+                "system_instruction": "You are a vertex system prompt.",
+                "tools": [tool],
+            },
+        )
+
+        assert count == 150
+        client_vertex.aio.models.count_tokens.assert_called_once()
+        call_kwargs = client_vertex.aio.models.count_tokens.call_args[1]
+        assert call_kwargs["model"] == settings.CHAT_MODEL
+        assert call_kwargs["contents"] == "Vertex prompt"
+        assert isinstance(call_kwargs["config"], types.CountTokensConfig)
+        assert call_kwargs["config"].system_instruction == "You are a vertex system prompt."
+        assert call_kwargs["config"].tools == [tool]
+
