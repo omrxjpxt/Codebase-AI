@@ -4,7 +4,7 @@ from jose import jwt, JWTError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.db.database import get_db
+from app.db.database import get_db, set_tenant_context
 from app.core.config import settings
 from app.schemas.token import TokenData
 from app.models.user import User
@@ -18,11 +18,34 @@ async def get_current_user(request: Request, token: str = Depends(oauth2_scheme)
         headers={"WWW-Authenticate": "Bearer"},
     )
     
+    is_cookie_auth = False
     if not token:
         token = request.cookies.get("access_token")
+        if token:
+            is_cookie_auth = True
         
     if not token:
         raise credentials_exception
+
+    # Explicit CSRF protection on state-changing cookie-authenticated requests
+    if is_cookie_auth and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin:
+            allowed_origins = [o.strip() for o in settings.CORS_ORIGINS.split(',')]
+            server_origin = str(request.base_url).rstrip('/')
+            if origin not in allowed_origins and origin != server_origin:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="CSRF validation failed: untrusted request origin"
+                )
+        csrf_cookie = request.cookies.get("csrf_token")
+        if csrf_cookie:
+            csrf_header = request.headers.get("x-csrf-token")
+            if not csrf_header or csrf_header != csrf_cookie:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="CSRF validation failed: missing or invalid anti-CSRF token"
+                )
 
     try:
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
@@ -39,6 +62,9 @@ async def get_current_user(request: Request, token: str = Depends(oauth2_scheme)
     
     if user is None:
         raise credentials_exception
+
+    # Establish transaction-local tenant context for Row Level Security (RLS)
+    await set_tenant_context(db, user.id, is_superuser=getattr(user, "is_superuser", False))
     return user
 
 

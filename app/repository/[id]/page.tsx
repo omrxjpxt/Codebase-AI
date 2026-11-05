@@ -564,7 +564,7 @@ export default function RepositoryPage({ params }: PageProps) {
 
                 {repo.summary ? (
                   <div className="prose prose-invert max-w-none text-[14px]">
-                    <div dangerouslySetInnerHTML={{ __html: repo.summary.replace(/\n/g, '<br/>') }} />
+                    <div className="whitespace-pre-wrap leading-relaxed">{repo.summary}</div>
                   </div>
                 ) : (
                   <div className="text-center py-20 text-[var(--secondary-text)] text-[14px]">

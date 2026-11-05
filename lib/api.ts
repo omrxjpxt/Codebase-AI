@@ -105,6 +105,14 @@ export async function fetchApi(endpoint: string, options: RequestInit = {}) {
     headers["Authorization"] = `Bearer ${token}`;
   }
 
+  // Read csrf_token cookie if available for state-changing CSRF protection (Task 4)
+  if (typeof document !== 'undefined') {
+    const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/);
+    if (match && match[1]) {
+      headers["X-CSRF-Token"] = decodeURIComponent(match[1]);
+    }
+  }
+
   // Set default content type if not FormData
   if (!(options.body instanceof FormData) && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";

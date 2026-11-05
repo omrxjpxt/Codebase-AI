@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.logging import setup_logging, RequestIDMiddleware
+from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.core.config import settings, validate_production_configuration
 
 setup_logging()
@@ -124,6 +125,7 @@ from app.api.routers import auth, repositories, chat, chat_sessions, search, bud
 
 # Include routers
 app.add_middleware(RequestIDMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 app.include_router(auth.router)
 app.include_router(repositories.router)
 app.include_router(chat.router)

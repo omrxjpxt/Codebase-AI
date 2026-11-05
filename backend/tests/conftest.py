@@ -2,7 +2,7 @@ import uuid
 import pytest_asyncio
 from datetime import timedelta
 from httpx import AsyncClient, ASGITransport
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.pool import NullPool
 
@@ -21,6 +21,8 @@ TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False, class
 
 async def override_get_db():
     async with TestSessionLocal() as session:
+        if session.bind and session.bind.dialect.name == "postgresql":
+            await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true)"))
         yield session
 
 app.dependency_overrides[get_db] = override_get_db
@@ -28,6 +30,8 @@ app.dependency_overrides[get_db] = override_get_db
 @pytest_asyncio.fixture
 async def db_session():
     async with TestSessionLocal() as session:
+        if session.bind and session.bind.dialect.name == "postgresql":
+            await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
         yield session
 
 @pytest_asyncio.fixture
@@ -47,6 +51,8 @@ async def test_user_a():
 
     # Teardown: delete test user (cascades to all user's test records)
     async with TestSessionLocal() as session:
+        if session.bind and session.bind.dialect.name == "postgresql":
+            await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
         stmt = select(User).where(User.id == user_id)
         existing = (await session.execute(stmt)).scalar_one_or_none()
         if existing:
@@ -70,6 +76,8 @@ async def test_user_b():
 
     # Teardown
     async with TestSessionLocal() as session:
+        if session.bind and session.bind.dialect.name == "postgresql":
+            await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
         stmt = select(User).where(User.id == user_id)
         existing = (await session.execute(stmt)).scalar_one_or_none()
         if existing:
@@ -162,4 +170,19 @@ def default_test_settings(monkeypatch):
     monkeypatch.setattr(settings, "AI_SPENDING_KILL_SWITCH", False)
     from app.services.gemini_service import gemini_service
     gemini_service._client = None
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def clean_test_ledger():
+    """
+    Ensures tests do not accumulate financial ledger entries that trip global/user
+    spending caps in subsequent tests. Runs after each test completes.
+    """
+    yield
+    async with TestSessionLocal() as session:
+        if session.bind and session.bind.dialect.name == "postgresql":
+            async with session.begin():
+                await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
+                await session.execute(text("DELETE FROM api_usage_ledger"))
+
 

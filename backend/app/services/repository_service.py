@@ -29,6 +29,8 @@ async def generate_repository_summary(repo_id: uuid.UUID, user_id: uuid.UUID | N
             return
             
         effective_user_id = user_id or repo.user_id
+        from app.db.database import set_tenant_context
+        await set_tenant_context(db, effective_user_id)
             
         # Get file paths to understand project structure
         file_stmt = select(File.path, File.content).where(File.repository_id == repo_id)
@@ -184,6 +186,11 @@ async def generate_embeddings_for_repo(
             return
             
         effective_user_id = user_id or repo.user_id
+        from app.db.database import set_tenant_context
+        await set_tenant_context(db, effective_user_id)
+        from app.db.database import set_tenant_context
+        await set_tenant_context(db, effective_user_id)
+
         previous_status = repo.status
         if max_chunks is None:
             repo.status = "indexing"
@@ -342,6 +349,8 @@ async def process_and_store_repository(
     repo_id: Optional[uuid.UUID] = None
 ) -> Repository:
     from sqlalchemy import delete
+    from app.db.database import set_tenant_context
+    await set_tenant_context(db, user_id)
     # 1. Create or retrieve repository entry
     if repo_id:
         stmt = select(Repository).where(Repository.id == repo_id, Repository.user_id == user_id)

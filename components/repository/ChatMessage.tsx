@@ -144,6 +144,7 @@ export default function ChatMessage({ message, onSourceClick }: ChatMessageProps
               try {
                 import('sonner').then(m => m.toast.info("Generating PDF..."));
                 const html2pdf = (await import('html2pdf.js')).default;
+                const DOMPurify = (await import('dompurify')).default;
                 
                 // Create a temporary container for formatting
                 const container = document.createElement('div');
@@ -152,16 +153,27 @@ export default function ChatMessage({ message, onSourceClick }: ChatMessageProps
                 container.style.color = '#000';
                 container.style.backgroundColor = '#fff';
                 
-                // Replace basic markdown for PDF (bold and code)
-                let formattedText = message.content
+                // First sanitize untrusted message content with DOMPurify to strip any malicious HTML
+                const safeContent = DOMPurify.sanitize(message.content, {
+                  ALLOWED_TAGS: [],
+                });
+
+                // Replace basic markdown for PDF (bold and code) on sanitized text
+                const formattedText = safeContent
                   .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
                   .replace(/`(.*?)`/g, '<code style="background:#f4f4f5;padding:2px 4px;border-radius:4px;font-family:monospace;">$1</code>')
                   .replace(/\n/g, '<br/>');
                   
-                container.innerHTML = `
+                const sanitizedHtml = DOMPurify.sanitize(`
                   <h2 style="margin-bottom: 20px; font-size: 18px;">CodeBase AI - Chat Export</h2>
                   <div style="font-size: 14px; line-height: 1.6;">${formattedText}</div>
-                `;
+                `, {
+                  ALLOWED_TAGS: ['h2', 'div', 'strong', 'code', 'br'],
+                  ALLOWED_ATTR: ['style'],
+                  ALLOWED_URI_REGEXP: /^(?:(?:https?):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+                });
+
+                container.innerHTML = sanitizedHtml;
                 
                 const opt = {
                   margin:       0.5,

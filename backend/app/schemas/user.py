@@ -11,7 +11,7 @@ class UserCreate(UserBase):
 class UserResponse(UserBase):
     id: uuid.UUID
     is_superuser: bool = False
-    is_verified: bool = True
+    is_verified: bool = False
     auth_provider: str = "local"
     created_at: datetime
 

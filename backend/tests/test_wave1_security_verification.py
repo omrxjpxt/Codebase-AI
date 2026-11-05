@@ -200,11 +200,11 @@ async def test_offline_cli_bootstrap_requires_existing_verified_account(db_sessi
         refreshed = (await db_session.execute(select(User).where(User.id == unverified_id))).scalar_one()
         assert refreshed.is_superuser is False
 
-        # 3. Verified user succeeds
+        # 3. Verified user succeeds with operator approval (DL-01)
         refreshed.is_verified = True
         await db_session.commit()
 
-        success_verified = await promote_superuser(unverified_email)
+        success_verified = await promote_superuser(unverified_email, confirm_approval=True)
         assert success_verified is True
         await db_session.refresh(refreshed)
         assert refreshed.is_superuser is True
@@ -318,11 +318,13 @@ async def test_oauth_callback_refuses_auto_link_to_existing_local_user(client, t
             follow_redirects=False
         )
 
-        # Assert redirected to link-account challenge, NOT /dashboard
+        # Assert redirected to link-account challenge, NOT /dashboard (DL-02 opaque cookie)
         assert resp.status_code == 302
         location = resp.headers["location"]
-        assert "/auth/link-account?challenge=" in location, f"Auto-linking occurred! Redirected to {location}"
+        assert location.endswith("/auth/link-account"), f"Auto-linking occurred or exposed token! Redirected to {location}"
+        assert "?challenge=" not in location, "Challenge token must not be exposed in URL query string (DL-02)"
         assert "/dashboard" not in location
+        assert "oauth_link_session" in resp.cookies, "HttpOnly oauth_link_session cookie must be set (DL-02)"
 
         # Assert no session cookie was set for the user
         assert "access_token" not in resp.cookies or resp.cookies.get("access_token") == ""

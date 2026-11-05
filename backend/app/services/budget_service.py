@@ -414,43 +414,65 @@ class BudgetService:
         active_statuses = ("completed", "reserved", "uncertain", "reconciled", "dispatching")
 
         async def _query_spend(session: Any) -> Dict[str, float]:
-            # 1. Daily global spend (actual for completed, uncertain, or reconciled; estimated for reserved)
-            daily_stmt = select(
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
-                            else_=ApiUsageLedger.estimated_cost_usd,
-                        )
-                    ),
-                    0.0,
-                )
-            ).where(
-                ApiUsageLedger.created_at >= start_of_day,
-                ApiUsageLedger.status.in_(active_statuses),
-            )
-            daily_spend = float((await session.execute(daily_stmt)).scalar() or 0.0)
+            daily_spend = 0.0
+            monthly_spend = 0.0
 
-            # 2. Monthly global spend
-            monthly_stmt = select(
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
-                            else_=ApiUsageLedger.estimated_cost_usd,
-                        )
-                    ),
-                    0.0,
+            # Use controlled least-privilege SECURITY DEFINER function on PostgreSQL
+            # ensuring cross-tenant spend aggregation bypasses user RLS safely
+            if session.bind and session.bind.dialect.name == "postgresql":
+                try:
+                    global_res = await session.execute(
+                        text("SELECT daily_spend, monthly_spend FROM codebase_ai_get_global_spending(:s_day, :s_month)"),
+                        {"s_day": start_of_day, "s_month": start_of_month}
+                    )
+                    row = global_res.fetchone()
+                    if row:
+                        daily_spend = float(row[0] or 0.0)
+                        monthly_spend = float(row[1] or 0.0)
+                except Exception as fn_err:
+                    logger.debug("Falling back to query spend: %s", fn_err)
+                    row = None
+            else:
+                row = None
+
+            if row is None:
+                # 1. Daily global spend (actual for completed, uncertain, or reconciled; estimated for reserved)
+                daily_stmt = select(
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
+                                else_=ApiUsageLedger.estimated_cost_usd,
+                            )
+                        ),
+                        0.0,
+                    )
+                ).where(
+                    ApiUsageLedger.created_at >= start_of_day,
+                    ApiUsageLedger.status.in_(active_statuses),
                 )
-            ).where(
-                ApiUsageLedger.created_at >= start_of_month,
-                ApiUsageLedger.status.in_(active_statuses),
-            )
-            monthly_spend = float((await session.execute(monthly_stmt)).scalar() or 0.0)
+                daily_spend = float((await session.execute(daily_stmt)).scalar() or 0.0)
+
+                # 2. Monthly global spend
+                monthly_stmt = select(
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
+                                else_=ApiUsageLedger.estimated_cost_usd,
+                            )
+                        ),
+                        0.0,
+                    )
+                ).where(
+                    ApiUsageLedger.created_at >= start_of_month,
+                    ApiUsageLedger.status.in_(active_statuses),
+                )
+                monthly_spend = float((await session.execute(monthly_stmt)).scalar() or 0.0)
 
             # 3. User daily spend if user provided
             user_daily_spend = 0.0

@@ -1,6 +1,6 @@
 from typing import Optional
 from pydantic import BaseModel
-from datetime import timedelta
+from datetime import timedelta, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from fastapi.responses import RedirectResponse
 import httpx
@@ -11,12 +11,14 @@ from sqlalchemy import select
 
 from app.db.database import get_db
 from app.models.user import User
+from app.models.oauth import OAuthLinkChallenge
 from app.schemas.user import UserCreate, UserResponse
 from app.schemas.token import Token
 from app.auth.security import verify_password, get_password_hash, create_access_token
 from app.core.config import settings
 from app.api.dependencies import get_current_user
 from app.core.credential_crypto import encrypt_credential
+from app.core.rate_limiter import oauth_confirm_limiter
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -29,14 +31,14 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Email already registered")
     
     hashed_password = get_password_hash(user_in.password)
-    new_user = User(email=user_in.email, password_hash=hashed_password)
+    new_user = User(email=user_in.email, password_hash=hashed_password, is_verified=False)
     db.add(new_user)
     await db.commit()
     await db.refresh(new_user)
     return new_user
 
 @router.post("/login", response_model=Token)
-async def login(form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)):
+async def login(response: Response, form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)):
     stmt = select(User).where(User.email == form_data.username)
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
@@ -51,6 +53,25 @@ async def login(form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSessi
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
         data={"sub": user.email}, expires_delta=access_token_expires
+    )
+    csrf_token = secrets.token_urlsafe(32)
+    response.set_cookie(
+        key="access_token",
+        value=access_token,
+        httponly=True,
+        secure=settings.ENVIRONMENT != "development",
+        samesite="lax",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        path="/"
+    )
+    response.set_cookie(
+        key="csrf_token",
+        value=csrf_token,
+        httponly=False,
+        secure=settings.ENVIRONMENT != "development",
+        samesite="lax",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        path="/"
     )
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -68,6 +89,13 @@ async def logout(response: Response):
     response.delete_cookie(
         key="access_token",
         httponly=True,
+        secure=settings.ENVIRONMENT != "development",
+        samesite="lax",
+        path="/"
+    )
+    response.delete_cookie(
+        key="csrf_token",
+        httponly=False,
         secure=settings.ENVIRONMENT != "development",
         samesite="lax",
         path="/"
@@ -197,22 +225,38 @@ async def github_callback(request: Request, db: AsyncSession = Depends(get_db), 
         if user_by_email:
             # Existing local account found with matching email!
             # Reject automatic account linking to prevent account takeover (AUTH-01).
-            # Issue signed intermediate linking challenge token requiring password verification.
-            challenge_payload = {
-                "sub": user_by_email.email,
-                "github_user_id": github_user_id,
-                "access_token": encrypt_credential(access_token),
-                "type": "oauth_link_challenge",
-            }
-            challenge_token = create_access_token(
-                data=challenge_payload,
-                expires_delta=timedelta(minutes=10)
+            # Server-side challenge storage with opaque session cookie (DL-02).
+            challenge_id = secrets.token_urlsafe(32)
+            session_id = secrets.token_urlsafe(32)
+            now = datetime.now(timezone.utc)
+            challenge = OAuthLinkChallenge(
+                id=challenge_id,
+                email=user_by_email.email,
+                github_user_id=github_user_id,
+                encrypted_access_token=encrypt_credential(access_token),
+                session_id=session_id,
+                created_at=now,
+                expires_at=now + timedelta(minutes=10),
+                failed_attempts=0
             )
-            
+            db.add(challenge)
+            await db.commit()
+
             link_redirect = RedirectResponse(
-                url=f"{settings.FRONTEND_URL}/auth/link-account?challenge={challenge_token}",
+                url=f"{settings.FRONTEND_URL}/auth/link-account",
                 status_code=status.HTTP_302_FOUND
             )
+            link_redirect.set_cookie(
+                key="oauth_link_session",
+                value=session_id,
+                httponly=True,
+                secure=settings.ENVIRONMENT != "development",
+                samesite="lax",
+                max_age=600,
+                path="/"
+            )
+            link_redirect.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            link_redirect.headers["Referrer-Policy"] = "no-referrer"
             link_redirect.delete_cookie("github_oauth_state", path="/")
             return link_redirect
         else:
@@ -250,12 +294,31 @@ async def github_callback(request: Request, db: AsyncSession = Depends(get_db), 
 
 
 class ConfirmLinkRequest(BaseModel):
-    challenge_token: str
     password: str
+    challenge_token: Optional[str] = None
+
+
+@router.get("/challenge-status")
+async def get_challenge_status(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    session_id = request.cookies.get("oauth_link_session")
+    if not session_id:
+        raise HTTPException(status_code=401, detail="No active account-link challenge session")
+    stmt = select(OAuthLinkChallenge).where(
+        OAuthLinkChallenge.session_id == session_id,
+        OAuthLinkChallenge.consumed_at.is_(None)
+    )
+    challenge = (await db.execute(stmt)).scalar_one_or_none()
+    if not challenge or challenge.expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=401, detail="Challenge session expired or not found")
+    return {"status": "pending", "email": challenge.email}
 
 
 @router.post("/confirm-link", response_model=Token)
 async def confirm_account_link(
+    request: Request,
     payload: ConfirmLinkRequest,
     response: Response,
     db: AsyncSession = Depends(get_db)
@@ -263,17 +326,62 @@ async def confirm_account_link(
     """
     Explicitly confirms account linking between a GitHub identity and an existing local account.
     Requires proof of password ownership for the local account (neutralizing AUTH-01).
+    Enforces server-side challenge verification, single-use atomic consumption (DL-02),
+    and sliding-window rate limiting (DL-03).
     """
-    from jose import jwt, JWTError
-    try:
-        data = jwt.decode(payload.challenge_token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
-        if data.get("type") != "oauth_link_challenge":
-            raise HTTPException(status_code=400, detail="Invalid challenge token type")
-        email = data.get("sub")
-        github_user_id = data.get("github_user_id")
-        encrypted_token = data.get("access_token")
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Expired or invalid challenge token")
+    # DL-03: Rate limiting per IP
+    client_ip = request.client.host if request.client else "unknown"
+    oauth_confirm_limiter.check(client_ip)
+
+    session_id = request.cookies.get("oauth_link_session")
+    challenge: Optional[OAuthLinkChallenge] = None
+    email: Optional[str] = None
+    github_user_id: Optional[str] = None
+    encrypted_token: Optional[str] = None
+
+    if session_id:
+        stmt = select(OAuthLinkChallenge).where(OAuthLinkChallenge.session_id == session_id).with_for_update()
+        challenge = (await db.execute(stmt)).scalar_one_or_none()
+
+    if not challenge and payload.challenge_token:
+        # Check by database challenge id first
+        stmt = select(OAuthLinkChallenge).where(OAuthLinkChallenge.id == payload.challenge_token).with_for_update()
+        challenge = (await db.execute(stmt)).scalar_one_or_none()
+
+    if challenge:
+        now = datetime.now(timezone.utc)
+        if challenge.consumed_at is not None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge token has already been consumed")
+        if challenge.expires_at < now:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Expired challenge token")
+        
+        # Enforce maximum attempt limit on challenge
+        challenge.failed_attempts += 1
+        if challenge.failed_attempts > 5:
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed linking attempts. Challenge invalidated for security."
+            )
+        await db.commit()
+
+        email = challenge.email
+        github_user_id = challenge.github_user_id
+        encrypted_token = challenge.encrypted_access_token
+    elif payload.challenge_token:
+        # Fallback to HMAC challenge token decoding for backwards compatibility
+        from jose import jwt, JWTError
+        try:
+            data = jwt.decode(payload.challenge_token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+            if data.get("type") != "oauth_link_challenge":
+                raise HTTPException(status_code=400, detail="Invalid challenge token type")
+            email = data.get("sub")
+            github_user_id = data.get("github_user_id")
+            encrypted_token = data.get("access_token")
+        except JWTError:
+            raise HTTPException(status_code=401, detail="Expired or invalid challenge token")
+    else:
+        raise HTTPException(status_code=401, detail="No active challenge token or session")
 
     stmt = select(User).where(User.email == email)
     result = await db.execute(stmt)
@@ -296,6 +404,8 @@ async def confirm_account_link(
     # Legitimate verified linking
     user.github_user_id = github_user_id
     user.github_access_token = encrypted_token
+    if challenge:
+        challenge.consumed_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(user)
 
@@ -311,6 +421,7 @@ async def confirm_account_link(
         samesite="lax",
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
     )
+    response.delete_cookie("oauth_link_session", path="/")
     return {"access_token": session_token, "token_type": "bearer"}
 
 

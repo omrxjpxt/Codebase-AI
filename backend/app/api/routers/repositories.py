@@ -501,7 +501,7 @@ async def link_repository_github(
         )
 
     if not commit_sha:
-        token = get_effective_github_token(current_user, allow_server_fallback=True)
+        token = get_effective_github_token(current_user, allow_server_fallback=False)
         commit_sha = await get_repository_commit_sha(owner, repo_name, ref="HEAD", token=token)
 
     repo.github_url = canonical_url
@@ -553,7 +553,7 @@ async def list_github_pull_requests(
         )
 
     owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     prs, meta = await fetch_github_pull_requests(
         owner=owner,
@@ -598,7 +598,7 @@ async def analyze_github_pull_request(
         )
 
     owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     # 1. Fetch real PR diff and authoritative metadata from GitHub REST API
     diff_text, pr_meta = await fetch_github_pull_request_diff(
@@ -706,7 +706,7 @@ async def get_repository_provenance(
         )
 
     owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     from app.services.git_provenance_service import (
         fetch_github_git_tree,
@@ -756,7 +756,7 @@ async def import_repository_at_commit(
             detail="Commit SHA must be between 7 and 40 hexadecimal characters."
         )
 
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     from app.services.github_service import download_github_repo_at_commit
     try:
@@ -998,7 +998,7 @@ async def evaluate_repository_policies_endpoint(
             )
 
         owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-        token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+        token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
         # 1. Fetch authoritative PR diff from GitHub REST API
         diff_text, pr_meta = await fetch_github_pull_request_diff(
