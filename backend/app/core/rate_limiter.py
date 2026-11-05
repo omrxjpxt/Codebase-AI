@@ -1,29 +1,171 @@
 import time
-from typing import Dict, Tuple
+import uuid
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Optional, List
 from fastapi import HTTPException, status, Request
+from sqlalchemy import select, delete, func, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
-class InMemoryRateLimiter:
+from app.core.config import settings
+from app.models.rate_limit import RateLimitEvent
+from app.db.database import AsyncSessionLocal
+
+logger = logging.getLogger(__name__)
+
+def extract_client_ip(request: Request) -> str:
     """
-    Lightweight, thread-safe in-memory rate limiter for authentication endpoints (DL-03).
-    Enforces sliding-window request limits without permanent lockouts to prevent denial-of-service.
+    Extracts the client IP address strictly validating trusted proxies.
+    Only honors X-Forwarded-For if request.client.host is in TRUSTED_PROXIES.
+    Otherwise returns request.client.host, preventing IP spoofing and rate-limit evasion.
     """
-    def __init__(self, max_requests: int = 5, window_seconds: int = 600):
+    trusted_raw = getattr(settings, "TRUSTED_PROXIES", "127.0.0.1,::1")
+    trusted = {ip.strip() for ip in trusted_raw.split(",") if ip.strip()}
+
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    if peer_ip in trusted:
+        forwarded_for = request.headers.get("x-forwarded-for")
+        if forwarded_for:
+            # Client IP is the leftmost address in the chain
+            client_ip = forwarded_for.split(",")[0].strip()
+            if client_ip:
+                return client_ip
+    return peer_ip
+
+
+class DistributedRateLimiter:
+    """
+    Atomic sliding-window rate limiter backed by PostgreSQL.
+    Shared across application workers, processes, and containers.
+    Resilient across process restarts.
+    """
+    def __init__(
+        self,
+        max_requests: int = 5,
+        window_seconds: int = 600,
+        scope: str = "default",
+        fail_closed: bool = True
+    ):
         self.max_requests = max_requests
         self.window_seconds = window_seconds
-        self.history: Dict[str, list[float]] = {}
+        self.scope = scope
+        self.fail_closed = fail_closed
+        self.history: Dict[str, list[float]] = {}  # In-memory sync fallback / test cache
 
-    def check(self, key: str) -> None:
-        now = time.time()
-        # Clean expired timestamps
-        timestamps = [t for t in self.history.get(key, []) if now - t < self.window_seconds]
+    async def check_async(self, key: str, db: Optional[AsyncSession] = None) -> None:
+        """
+        Asynchronously checks and records rate limit event in persistent PostgreSQL store.
+        Uses transaction-isolated atomic sliding-window queries.
+        """
+        scoped_key = f"{self.scope}:{key}"
+        now = datetime.now(timezone.utc)
+        now_ts = time.time()
+        cutoff = now - timedelta(seconds=self.window_seconds)
+
+        # Sync in-memory tracking for tests
+        timestamps = [t for t in self.history.get(scoped_key, []) if now_ts - t < self.window_seconds]
         if len(timestamps) >= self.max_requests:
-            retry_after = int(self.window_seconds - (now - timestamps[0]))
+            retry_after = max(1, int(self.window_seconds - (now_ts - timestamps[0])))
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Rate limit exceeded. Too many attempts. Try again in {max(1, retry_after)} seconds.",
-                headers={"Retry-After": str(max(1, retry_after))}
+                detail=f"Rate limit exceeded. Too many attempts. Try again in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)}
+            )
+
+        try:
+            if db is not None:
+                await self._execute_db_check(db, scoped_key, now, cutoff)
+            else:
+                async with AsyncSessionLocal() as session:
+                    async with session.begin():
+                        await self._execute_db_check(session, scoped_key, now, cutoff)
+
+            timestamps.append(now_ts)
+            self.history[scoped_key] = timestamps
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Distributed rate limiter database error for {scoped_key}: {e}", exc_info=True)
+            if self.fail_closed:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Authentication service temporarily unavailable due to rate limiter security policy."
+                )
+
+    async def _execute_db_check(
+        self,
+        session: AsyncSession,
+        scoped_key: str,
+        now: datetime,
+        cutoff: datetime
+    ) -> None:
+        # Atomic lock on key hash to serialize concurrent workers on the same rate limit key
+        if session.bind and session.bind.dialect.name == "postgresql":
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": scoped_key}
+            )
+
+        # 1. Clean expired events for this key
+        await session.execute(
+            delete(RateLimitEvent).where(
+                RateLimitEvent.key == scoped_key,
+                RateLimitEvent.expires_at < now
+            )
+        )
+
+        # 2. Count active events within window
+        count_stmt = select(func.count()).select_from(RateLimitEvent).where(
+            RateLimitEvent.key == scoped_key,
+            RateLimitEvent.created_at >= cutoff
+        )
+        active_count = (await session.execute(count_stmt)).scalar() or 0
+
+        if active_count >= self.max_requests:
+            # Find earliest expiration to calculate exact Retry-After
+            min_stmt = select(func.min(RateLimitEvent.expires_at)).where(
+                RateLimitEvent.key == scoped_key,
+                RateLimitEvent.created_at >= cutoff
+            )
+            earliest_expiry = (await session.execute(min_stmt)).scalar()
+            retry_after = max(1, int((earliest_expiry - now).total_seconds())) if earliest_expiry else self.window_seconds
+
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Rate limit exceeded. Too many attempts. Try again in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)}
+            )
+
+        # 3. Insert new rate limit event
+        event = RateLimitEvent(
+            id=uuid.uuid4(),
+            key=scoped_key,
+            created_at=now,
+            expires_at=now + timedelta(seconds=self.window_seconds)
+        )
+        session.add(event)
+        await session.flush()
+
+    def check(self, key: str) -> None:
+        """
+        Synchronous rate limiter check (maintains backwards compatibility for sync callers).
+        """
+        scoped_key = f"{self.scope}:{key}"
+        now = time.time()
+        timestamps = [t for t in self.history.get(scoped_key, []) if now - t < self.window_seconds]
+        if len(timestamps) >= self.max_requests:
+            retry_after = max(1, int(self.window_seconds - (now - timestamps[0])))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Rate limit exceeded. Too many attempts. Try again in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)}
             )
         timestamps.append(now)
-        self.history[key] = timestamps
+        self.history[scoped_key] = timestamps
 
-oauth_confirm_limiter = InMemoryRateLimiter(max_requests=5, window_seconds=600)
+
+# Distributed rate limiter singletons for production endpoints
+oauth_confirm_limiter = DistributedRateLimiter(max_requests=5, window_seconds=600, scope="oauth_confirm")
+auth_login_limiter = DistributedRateLimiter(max_requests=10, window_seconds=600, scope="auth_login")
+auth_register_limiter = DistributedRateLimiter(max_requests=5, window_seconds=3600, scope="auth_register")
+api_chat_limiter = DistributedRateLimiter(max_requests=60, window_seconds=60, scope="api_chat")

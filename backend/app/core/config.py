@@ -6,6 +6,13 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 
 class Settings(BaseSettings):
     DATABASE_URL: str
+    MIGRATION_DATABASE_URL: Optional[str] = None
+    STATEMENT_TIMEOUT_MS: int = 30000
+    IDLE_IN_TRANSACTION_TIMEOUT_MS: int = 60000
+    DB_POOL_SIZE: int = 20
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_TIMEOUT: int = 30
+    TRUSTED_PROXIES: str = "127.0.0.1,::1"
     JWT_SECRET: str
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440

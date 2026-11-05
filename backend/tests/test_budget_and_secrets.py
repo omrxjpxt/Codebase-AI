@@ -26,7 +26,7 @@ from app.core.budget_config import (
     compute_request_hash,
     UnknownModelPricingError,
 )
-from app.db.database import AsyncSessionLocal
+from tests.conftest import TestSessionLocal as AsyncSessionLocal
 from app.models.budget import ApiUsageLedger
 from app.models.chunk import Chunk
 from app.models.repository import Repository

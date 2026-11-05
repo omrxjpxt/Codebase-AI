@@ -17,6 +17,7 @@ from app.schemas.chat import AskRequest
 from app.services.retrieval_service import retrieve_relevant_chunks
 from google import genai
 from app.core.config import settings
+from app.core.rate_limiter import api_chat_limiter
 
 from app.services.repository_service import get_repository_readiness
 
@@ -167,6 +168,8 @@ async def ask_chat_session(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await api_chat_limiter.check_async(str(current_user.id), db=db)
+
     stmt = select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
     session = (await db.execute(stmt)).scalar_one_or_none()
     if not session:
@@ -259,8 +262,9 @@ Provide:
                     full_text += chunk_text
                     yield json.dumps({"type": "chunk", "text": chunk_text}) + "\n"
                     
-            from app.db.database import AsyncSessionLocal
+            from app.db.database import AsyncSessionLocal, set_tenant_context
             async with AsyncSessionLocal() as local_db:
+                await set_tenant_context(local_db, current_user.id)
                 assistant_msg = Message(
                     chat_session_id=session_id,
                     role="assistant",

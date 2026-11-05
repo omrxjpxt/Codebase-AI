@@ -16,33 +16,44 @@ from app.auth.security import get_password_hash, create_access_token
 from app.core.config import settings
 
 # Use NullPool for tests so asyncpg connections are not shared across event loops
-test_engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
-TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
+# app_engine connects as codebase_app_role (the restricted application role for API endpoints)
+app_engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+AppSessionLocal = async_sessionmaker(app_engine, expire_on_commit=False, class_=AsyncSession)
+
+# admin_engine connects as the owner/migration role for administrative test harness and fixture seeding
+admin_url = getattr(settings, "MIGRATION_DATABASE_URL", None) or settings.DATABASE_URL
+admin_engine = create_async_engine(admin_url, poolclass=NullPool)
+AdminSessionLocal = async_sessionmaker(admin_engine, expire_on_commit=False, class_=AsyncSession)
+TestSessionLocal = AdminSessionLocal
 
 async def override_get_db():
-    async with TestSessionLocal() as session:
-        if session.bind and session.bind.dialect.name == "postgresql":
-            await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true)"))
+    async with AppSessionLocal() as session:
         yield session
 
 app.dependency_overrides[get_db] = override_get_db
 
 @pytest_asyncio.fixture
 async def db_session():
-    async with TestSessionLocal() as session:
+    async with AdminSessionLocal() as session:
         if session.bind and session.bind.dialect.name == "postgresql":
             await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
+        yield session
+
+@pytest_asyncio.fixture
+async def admin_db_session():
+    async with AdminSessionLocal() as session:
         yield session
 
 @pytest_asyncio.fixture
 async def test_user_a():
     unique_id = uuid.uuid4().hex[:8]
     user_id = uuid.uuid4()
-    async with TestSessionLocal() as session:
+    async with AdminSessionLocal() as session:
         user = User(
             id=user_id,
             email=f"test_a_{unique_id}@test.local",
-            password_hash=get_password_hash("TestPassword123!")
+            password_hash=get_password_hash("TestPassword123!"),
+            is_verified=True
         )
         session.add(user)
         await session.commit()
@@ -50,7 +61,7 @@ async def test_user_a():
     yield user
 
     # Teardown: delete test user (cascades to all user's test records)
-    async with TestSessionLocal() as session:
+    async with AdminSessionLocal() as session:
         if session.bind and session.bind.dialect.name == "postgresql":
             await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
         stmt = select(User).where(User.id == user_id)
@@ -63,11 +74,12 @@ async def test_user_a():
 async def test_user_b():
     unique_id = uuid.uuid4().hex[:8]
     user_id = uuid.uuid4()
-    async with TestSessionLocal() as session:
+    async with AdminSessionLocal() as session:
         user = User(
             id=user_id,
             email=f"test_b_{unique_id}@test.local",
-            password_hash=get_password_hash("TestPassword123!")
+            password_hash=get_password_hash("TestPassword123!"),
+            is_verified=True
         )
         session.add(user)
         await session.commit()
@@ -75,7 +87,7 @@ async def test_user_b():
     yield user
 
     # Teardown
-    async with TestSessionLocal() as session:
+    async with AdminSessionLocal() as session:
         if session.bind and session.bind.dialect.name == "postgresql":
             await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
         stmt = select(User).where(User.id == user_id)
@@ -106,7 +118,7 @@ async def test_repo(test_user_a):
     file_id = uuid.uuid4()
     chunk_id = uuid.uuid4()
 
-    async with TestSessionLocal() as session:
+    async with AdminSessionLocal() as session:
         repo = Repository(
             id=repo_id,
             user_id=test_user_a.id,
@@ -176,10 +188,10 @@ def default_test_settings(monkeypatch):
 async def clean_test_ledger():
     """
     Ensures tests do not accumulate financial ledger entries that trip global/user
-    spending caps in subsequent tests. Runs after each test completes.
+    spending caps in subsequent tests. Runs after each test completes using the administrative connection.
     """
     yield
-    async with TestSessionLocal() as session:
+    async with AdminSessionLocal() as session:
         if session.bind and session.bind.dialect.name == "postgresql":
             async with session.begin():
                 await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))

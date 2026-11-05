@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
-from sqlalchemy import String, DateTime, ForeignKey, Text
+from sqlalchemy import String, DateTime, ForeignKey, Text, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 
@@ -16,6 +16,11 @@ class ChatSession(Base):
     title: Mapped[str] = mapped_column(String, default="New Chat")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
+    __table_args__ = (
+        Index("idx_chat_sessions_user_id", "user_id"),
+        Index("idx_chat_sessions_repository_id", "repository_id"),
+    )
+
     user = relationship("User", back_populates="chat_sessions")
     repository = relationship("Repository", back_populates="chat_sessions")
     messages = relationship("Message", back_populates="chat_session", cascade="all, delete-orphan")
@@ -29,5 +34,9 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     sources: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("idx_messages_chat_session_id", "chat_session_id"),
+    )
 
     chat_session = relationship("ChatSession", back_populates="messages")

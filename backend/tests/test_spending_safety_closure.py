@@ -18,7 +18,7 @@ from app.core.budget_config import (
 from app.services.budget_service import BudgetService, BudgetReservation
 from app.services.gemini_service import gemini_service
 from app.models.budget import ApiUsageLedger
-from app.db.database import AsyncSessionLocal
+from tests.conftest import TestSessionLocal as AsyncSessionLocal
 from sqlalchemy import select, update
 from google.genai import types
 

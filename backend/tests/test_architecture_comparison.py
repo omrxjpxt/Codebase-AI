@@ -365,8 +365,8 @@ async def test_cross_repository_comparison_mode_labeling(db_session, test_user_a
 @pytest.mark.asyncio
 async def test_cross_user_isolation_rejection(client: AsyncClient, test_user_a, test_user_b, auth_headers_b):
     """Verifies that User B cannot trigger architecture comparison against User A's repository."""
-    from app.db.database import AsyncSessionLocal
-    async with AsyncSessionLocal() as session:
+    from tests.conftest import TestSessionLocal
+    async with TestSessionLocal() as session:
         repo_a = Repository(id=uuid.uuid4(), user_id=test_user_a.id, name="user-a-repo", status="indexed")
         repo_b = Repository(id=uuid.uuid4(), user_id=test_user_b.id, name="user-b-repo", status="indexed")
         session.add_all([repo_a, repo_b])
@@ -394,8 +394,8 @@ async def test_cross_user_isolation_rejection(client: AsyncClient, test_user_a, 
 @pytest.mark.asyncio
 async def test_api_endpoint_success(client: AsyncClient, test_user_a, auth_headers_a):
     """Verifies successful invocation of POST /repositories/{id}/compare-architecture API endpoint."""
-    from app.db.database import AsyncSessionLocal
-    async with AsyncSessionLocal() as session:
+    from tests.conftest import TestSessionLocal
+    async with TestSessionLocal() as session:
         r1 = Repository(id=uuid.uuid4(), user_id=test_user_a.id, name="endpoint-base", status="indexed")
         r2 = Repository(id=uuid.uuid4(), user_id=test_user_a.id, name="endpoint-cand", status="indexed")
         session.add_all([r1, r2])

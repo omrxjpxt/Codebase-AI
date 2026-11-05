@@ -113,6 +113,13 @@ export async function fetchApi(endpoint: string, options: RequestInit = {}) {
     }
   }
 
+  // Attach correlation ID (X-Request-ID) for end-to-end request tracing and security audit logging
+  if (!headers["X-Request-ID"]) {
+    headers["X-Request-ID"] = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  }
+
   // Set default content type if not FormData
   if (!(options.body instanceof FormData) && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";

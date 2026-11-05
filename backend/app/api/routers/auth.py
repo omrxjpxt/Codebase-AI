@@ -18,16 +18,36 @@ from app.auth.security import verify_password, get_password_hash, create_access_
 from app.core.config import settings
 from app.api.dependencies import get_current_user
 from app.core.credential_crypto import encrypt_credential
-from app.core.rate_limiter import oauth_confirm_limiter
+from app.core.rate_limiter import (
+    oauth_confirm_limiter,
+    auth_login_limiter,
+    auth_register_limiter,
+    extract_client_ip,
+)
+from app.core.audit_logger import log_security_event
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
+async def register(request: Request, user_in: UserCreate, db: AsyncSession = Depends(get_db)):
+    client_ip = extract_client_ip(request)
+    req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id")
+    await auth_register_limiter.check_async(client_ip, db=db)
+
     # Check if user exists
     stmt = select(User).where(User.email == user_in.email)
     result = await db.execute(stmt)
     if result.scalar_one_or_none():
+        await log_security_event(
+            event_type="auth.register.failure",
+            outcome="failure",
+            actor_id=user_in.email,
+            actor_ip=client_ip,
+            request_id=req_id,
+            resource_type="user",
+            reason="Email already registered",
+            db=db,
+        )
         raise HTTPException(status_code=400, detail="Email already registered")
     
     hashed_password = get_password_hash(user_in.password)
@@ -35,20 +55,80 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
     db.add(new_user)
     await db.commit()
     await db.refresh(new_user)
+
+    await log_security_event(
+        event_type="auth.register.success",
+        outcome="success",
+        actor_id=str(new_user.id),
+        actor_ip=client_ip,
+        request_id=req_id,
+        resource_type="user",
+        resource_id=str(new_user.id),
+        metadata={"email": new_user.email},
+        db=db,
+    )
     return new_user
 
 @router.post("/login", response_model=Token)
-async def login(response: Response, form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)):
+async def login(
+    request: Request,
+    response: Response,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(get_db)
+):
+    client_ip = extract_client_ip(request)
+    req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id")
+    await auth_login_limiter.check_async(client_ip, db=db)
+
     stmt = select(User).where(User.email == form_data.username)
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
     
     if not user or not verify_password(form_data.password, user.password_hash):
+        await log_security_event(
+            event_type="auth.login.failure",
+            outcome="failure",
+            actor_id=form_data.username,
+            actor_ip=client_ip,
+            request_id=req_id,
+            resource_type="user",
+            reason="Incorrect email or password",
+            db=db,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    
+    if not user.is_verified:
+        await log_security_event(
+            event_type="auth.login.failure",
+            outcome="failure",
+            actor_id=str(user.id),
+            actor_ip=client_ip,
+            request_id=req_id,
+            resource_type="user",
+            resource_id=str(user.id),
+            reason="Unverified user account",
+            db=db,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is not verified. Please check your email to verify your account."
+        )
+
+    await log_security_event(
+        event_type="auth.login.success",
+        outcome="success",
+        actor_id=str(user.id),
+        actor_ip=client_ip,
+        request_id=req_id,
+        resource_type="user",
+        resource_id=str(user.id),
+        metadata={"email": user.email, "is_superuser": user.is_superuser},
+        db=db,
+    )
     
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
@@ -85,7 +165,15 @@ async def delete_user_me(current_user: User = Depends(get_current_user), db: Asy
     await db.commit()
 
 @router.post("/logout")
-async def logout(response: Response):
+async def logout(request: Request, response: Response):
+    client_ip = extract_client_ip(request)
+    req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id")
+    await log_security_event(
+        event_type="auth.logout",
+        outcome="success",
+        actor_ip=client_ip,
+        request_id=req_id,
+    )
     response.delete_cookie(
         key="access_token",
         httponly=True,
@@ -329,9 +417,10 @@ async def confirm_account_link(
     Enforces server-side challenge verification, single-use atomic consumption (DL-02),
     and sliding-window rate limiting (DL-03).
     """
-    # DL-03: Rate limiting per IP
-    client_ip = request.client.host if request.client else "unknown"
-    oauth_confirm_limiter.check(client_ip)
+    # DL-03: Distributed Rate limiting per IP
+    client_ip = extract_client_ip(request)
+    req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id")
+    await oauth_confirm_limiter.check_async(client_ip, db=db)
 
     session_id = request.cookies.get("oauth_link_session")
     challenge: Optional[OAuthLinkChallenge] = None
@@ -390,12 +479,32 @@ async def confirm_account_link(
         raise HTTPException(status_code=404, detail="User account not found")
 
     if not verify_password(payload.password, user.password_hash):
+        await log_security_event(
+            event_type="auth.oauth.link_failure",
+            outcome="failure",
+            actor_id=str(user.id),
+            actor_ip=client_ip,
+            request_id=req_id,
+            resource_type="oauth_link_challenge",
+            reason="Invalid password for account linking",
+            db=db,
+        )
         raise HTTPException(status_code=401, detail="Invalid password for account linking")
 
     # Reject identity collision: check if this github_user_id is already linked to another account
     collision_stmt = select(User).where(User.github_user_id == github_user_id, User.id != user.id)
     collision = (await db.execute(collision_stmt)).scalar_one_or_none()
     if collision:
+        await log_security_event(
+            event_type="auth.oauth.link_failure",
+            outcome="failure",
+            actor_id=str(user.id),
+            actor_ip=client_ip,
+            request_id=req_id,
+            resource_type="user",
+            reason="Identity collision: GitHub account already linked",
+            db=db,
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This GitHub account is already linked to another user profile."
@@ -408,6 +517,18 @@ async def confirm_account_link(
         challenge.consumed_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(user)
+
+    await log_security_event(
+        event_type="auth.oauth.link_success",
+        outcome="success",
+        actor_id=str(user.id),
+        actor_ip=client_ip,
+        request_id=req_id,
+        resource_type="user",
+        resource_id=str(user.id),
+        metadata={"email": user.email, "github_user_id": github_user_id},
+        db=db,
+    )
 
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     session_token = create_access_token(

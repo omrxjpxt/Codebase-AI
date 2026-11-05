@@ -7,6 +7,8 @@ from app.models.chat import ChatSession, Message
 from app.models.policy import RepositoryPolicy
 from app.models.budget import ApiUsageLedger
 from app.models.oauth import OAuthLinkChallenge
+from app.models.rate_limit import RateLimitEvent
+from app.models.audit import SecurityAuditLog
 
 # This file helps Alembic find all models in one place
 

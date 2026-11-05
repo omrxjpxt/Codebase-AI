@@ -22,15 +22,21 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 15
 
 async def generate_repository_summary(repo_id: uuid.UUID, user_id: uuid.UUID | None = None):
+    from app.db.database import set_tenant_context
     async with AsyncSessionLocal() as db:
+        if user_id:
+            await set_tenant_context(db, user_id)
+        else:
+            await set_tenant_context(db, "system")
+
         stmt = select(Repository).where(Repository.id == repo_id)
         repo = (await db.execute(stmt)).scalar_one_or_none()
         if not repo or not settings.GEMINI_API_KEY:
             return
             
         effective_user_id = user_id or repo.user_id
-        from app.db.database import set_tenant_context
-        await set_tenant_context(db, effective_user_id)
+        if not user_id:
+            await set_tenant_context(db, effective_user_id)
             
         # Get file paths to understand project structure
         file_stmt = select(File.path, File.content).where(File.repository_id == repo_id)
@@ -173,8 +179,13 @@ async def generate_embeddings_for_repo(
         logger.info(f"max_chunks={max_chunks} <= 0; skipping embedding generation.")
         return
 
+    from app.db.database import set_tenant_context
     async with AsyncSessionLocal() as db:
         start_time = time.time()
+        if user_id:
+            await set_tenant_context(db, user_id)
+        else:
+            await set_tenant_context(db, "system")
         
         # 1. Fetch repo
         stmt = select(Repository).where(Repository.id == repo_id)
@@ -186,10 +197,8 @@ async def generate_embeddings_for_repo(
             return
             
         effective_user_id = user_id or repo.user_id
-        from app.db.database import set_tenant_context
-        await set_tenant_context(db, effective_user_id)
-        from app.db.database import set_tenant_context
-        await set_tenant_context(db, effective_user_id)
+        if not user_id:
+            await set_tenant_context(db, effective_user_id)
 
         previous_status = repo.status
         if max_chunks is None:

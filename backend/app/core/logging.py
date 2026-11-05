@@ -48,10 +48,14 @@ def setup_logging():
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        req_id = str(uuid.uuid4())
+        incoming_req_id = request.headers.get("x-request-id")
+        if incoming_req_id and len(incoming_req_id.strip()) <= 128:
+            req_id = incoming_req_id.strip()
+        else:
+            req_id = str(uuid.uuid4())
+
         request_id_ctx_var.set(req_id)
-        
-        # We could also add user_id or repository_id if we parse the path or auth token
+        request.state.request_id = req_id
         
         response = await call_next(request)
         response.headers["X-Request-ID"] = req_id
