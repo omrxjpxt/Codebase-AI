@@ -1,5 +1,7 @@
 # dependencies
 /node_modules
+/node_modules_backup
+/.next_old_trash
 /.pnp
 .pnp.js
 

@@ -181,8 +181,14 @@ The following branch protection settings must be configured on the GitHub remote
 - Zero schema drift.
 
 ### 7.3 Frontend Compilation & Security Checks
-- Command: `npm run lint && npm run build`
-- Result: `Compiled successfully`, 11/11 static pages generated, zero TypeScript or ESLint errors.
+- **Linting:** `npm run lint` (`next lint`) completed with **0 errors**.
+- **Workspace Tracing Root:** Pinned via `outputFileTracingRoot: path.resolve(__dirname)` in `next.config.ts`, eliminating stray monorepo root traversal.
+- **Dependency Reconstruction:** Clean `npm ci` from committed `package-lock.json` purged 342 duplicate directories in `node_modules`.
+- **Production Build:**
+  - Command: `CI=1 NEXT_TELEMETRY_DISABLED=1 npm run build` (Node.js v24.13.1 / npm 11.8.0).
+  - Duration: **12.056 seconds** (compiled successfully in 5.4s).
+  - Exit Code: **0**.
+  - Output: **11/11 static pages successfully generated** (`/`, `/_not-found`, `/dashboard`, `/dashboard/chats`, `/dashboard/files`, `/docs`, `/login`, `/repository/[id]`, `/settings`, `/signup`). Zero TypeScript or compilation errors.
 
 ### 7.4 Secret Scanning & Gitleaks
 - Command: `python3 scripts/secret_scan.py --check-repo`
