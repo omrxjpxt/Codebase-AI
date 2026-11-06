@@ -7,6 +7,14 @@
 
 # testing
 /coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.cover
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
 
 # next.js
 /.next/
