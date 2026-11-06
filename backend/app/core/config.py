@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 30
     TRUSTED_PROXIES: str = "127.0.0.1,::1"
+    POSTGRES_SSL_MODE: Optional[str] = None  # None, "disable", "require", "verify-ca", "verify-full"
+    POSTGRES_CA_CERT_PATH: Optional[str] = None
+    POSTGRES_CLIENT_CERT_PATH: Optional[str] = None
+    POSTGRES_CLIENT_KEY_PATH: Optional[str] = None
+    ACCOUNT_RATE_LIMIT_KEY: Optional[str] = None
     JWT_SECRET: str
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
@@ -104,7 +109,7 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
     """
     cfg = s or settings
     env = getattr(cfg, "ENVIRONMENT", "").lower()
-    if env not in ("production", "prod", "audit"):
+    if env not in ("production", "prod", "staging", "audit"):
         return
 
     errors = []
@@ -152,6 +157,29 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
         errors.append("DATABASE_URL must be configured in production.")
     elif "postgres:postgres@localhost" in db_url:
         errors.append("DATABASE_URL is using default postgres:postgres localhost credentials in production.")
+
+    # 4b. PostgreSQL TLS & Server Certificate Verification checks
+    if env in ("production", "prod", "staging"):
+        ssl_mode = getattr(cfg, "POSTGRES_SSL_MODE", None)
+        ca_cert = getattr(cfg, "POSTGRES_CA_CERT_PATH", None)
+
+        from urllib.parse import urlparse, parse_qs
+        parsed_url = urlparse(db_url)
+        query_params = parse_qs(parsed_url.query)
+        url_sslmode = query_params.get("sslmode", [None])[0] or query_params.get("ssl", [None])[0]
+        effective_sslmode = (ssl_mode or url_sslmode or "").strip().lower()
+
+        if not effective_sslmode:
+            errors.append("PostgreSQL TLS enforcement required in staging and production. Missing TLS configuration ('verify-full' required).")
+        elif effective_sslmode in ("disable", "none", "off", "allow", "prefer"):
+            errors.append(f"PostgreSQL TLS cannot be '{effective_sslmode}' in staging and production. Encrypted TLS with certificate verification ('verify-full') is mandatory.")
+        elif effective_sslmode == "require":
+            errors.append("PostgreSQL TLS in staging and production requires full certificate and hostname verification ('verify-full'). 'ssl=require' is not equivalent to certificate verification.")
+        elif effective_sslmode not in ("verify-full", "verify-ca"):
+            errors.append(f"Invalid POSTGRES_SSL_MODE '{effective_sslmode}'. Must be 'verify-full' in production and staging.")
+
+        if ca_cert and not os.path.isfile(ca_cert):
+            errors.append("Configured POSTGRES_CA_CERT_PATH does not exist or is not a readable file.")
 
     # 5. AI Budget limits check
     daily_budget = getattr(cfg, "DAILY_AI_BUDGET_USD", 0.0)

@@ -187,14 +187,31 @@ def default_test_settings(monkeypatch):
 @pytest_asyncio.fixture(autouse=True)
 async def clean_test_ledger():
     """
-    Ensures tests do not accumulate financial ledger entries that trip global/user
-    spending caps in subsequent tests. Runs after each test completes using the administrative connection.
+    Ensures tests do not accumulate financial ledger entries or rate limit events that trip
+    global/user spending caps or rate limits in subsequent tests. Runs after each test completes using the administrative connection.
     """
     yield
+    from app.core.rate_limiter import (
+        oauth_confirm_limiter,
+        auth_login_limiter,
+        auth_account_login_limiter,
+        auth_register_limiter,
+        api_chat_limiter,
+    )
+    for limiter in (
+        oauth_confirm_limiter,
+        auth_login_limiter,
+        auth_account_login_limiter,
+        auth_register_limiter,
+        api_chat_limiter,
+    ):
+        limiter.history.clear()
+
     async with AdminSessionLocal() as session:
         if session.bind and session.bind.dialect.name == "postgresql":
             async with session.begin():
                 await session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true), set_config('app.is_superuser', 'on', true)"))
                 await session.execute(text("DELETE FROM api_usage_ledger"))
+                await session.execute(text("DELETE FROM rate_limit_events"))
 
 

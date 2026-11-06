@@ -186,6 +186,72 @@ def downgrade() -> None:
     is_postgres = bind.dialect.name == 'postgresql'
 
     if is_postgres:
+        # Revert RLS policies back to predecessor Wave 2 definitions
+        direct_tables = ["repositories", "chat_sessions", "api_usage_ledger"]
+        for tbl in direct_tables:
+            op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_isolation ON {tbl};")
+            op.execute(f"""
+                CREATE POLICY {tbl}_tenant_isolation ON {tbl}
+                FOR ALL
+                USING (
+                    user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
+                    OR current_setting('app.current_user_id', true) = 'system'
+                    OR current_setting('app.is_superuser', true) = 'on'
+                )
+                WITH CHECK (
+                    user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
+                    OR current_setting('app.current_user_id', true) = 'system'
+                    OR current_setting('app.is_superuser', true) = 'on'
+                );
+            """)
+
+        repo_joined_tables = ["files", "chunks", "repository_policies"]
+        for tbl in repo_joined_tables:
+            op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_isolation ON {tbl};")
+            op.execute(f"""
+                CREATE POLICY {tbl}_tenant_isolation ON {tbl}
+                FOR ALL
+                USING (
+                    repository_id IN (
+                        SELECT id FROM repositories
+                        WHERE user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
+                           OR current_setting('app.current_user_id', true) = 'system'
+                           OR current_setting('app.is_superuser', true) = 'on'
+                    )
+                )
+                WITH CHECK (
+                    repository_id IN (
+                        SELECT id FROM repositories
+                        WHERE user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
+                           OR current_setting('app.current_user_id', true) = 'system'
+                           OR current_setting('app.is_superuser', true) = 'on'
+                    )
+                );
+            """)
+
+        op.execute("DROP POLICY IF EXISTS messages_tenant_isolation ON messages;")
+        op.execute("""
+            CREATE POLICY messages_tenant_isolation ON messages
+            FOR ALL
+            USING (
+                chat_session_id IN (
+                    SELECT id FROM chat_sessions
+                    WHERE user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
+                       OR current_setting('app.current_user_id', true) = 'system'
+                       OR current_setting('app.is_superuser', true) = 'on'
+                )
+            )
+            WITH CHECK (
+                chat_session_id IN (
+                    SELECT id FROM chat_sessions
+                    WHERE user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
+                       OR current_setting('app.current_user_id', true) = 'system'
+                       OR current_setting('app.is_superuser', true) = 'on'
+                )
+            );
+        """)
+
+        op.execute("DROP FUNCTION IF EXISTS codebase_ai_current_user_uuid();")
         op.execute("REVOKE SELECT, INSERT, UPDATE, DELETE ON rate_limit_events FROM codebase_app_role;")
         op.execute("REVOKE SELECT, INSERT ON security_audit_logs FROM codebase_app_role;")
         op.execute("DROP TRIGGER IF EXISTS trg_protect_security_audit_logs ON security_audit_logs;")

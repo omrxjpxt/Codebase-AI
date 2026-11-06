@@ -1,11 +1,49 @@
 import os
 import sys
 import uuid
+import ssl
 from typing import Optional
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.pool import NullPool
 from app.core.config import settings
+
+def build_postgres_ssl_context(cfg=None) -> Optional[ssl.SSLContext]:
+    """
+    Builds an environment-aware, hardened SSLContext for asyncpg PostgreSQL connections.
+    Enforces server certificate validation and hostname verification in staging and production.
+    Never silently downgrades to plaintext TCP when TLS fails.
+    """
+    c = cfg or settings
+    ssl_mode = getattr(c, "POSTGRES_SSL_MODE", None)
+    ca_path = getattr(c, "POSTGRES_CA_CERT_PATH", None)
+    client_cert = getattr(c, "POSTGRES_CLIENT_CERT_PATH", None)
+    client_key = getattr(c, "POSTGRES_CLIENT_KEY_PATH", None)
+    env = getattr(c, "ENVIRONMENT", "development").lower()
+
+    # In production and staging, default to verify-full if not explicitly configured
+    if env in ("production", "prod", "staging") and not ssl_mode:
+        ssl_mode = "verify-full"
+
+    if not ssl_mode or ssl_mode.lower() in ("disable", "none", "off"):
+        return None
+
+    mode = ssl_mode.lower()
+    if mode in ("verify-full", "verify-ca"):
+        ctx = ssl.create_default_context(cafile=ca_path if ca_path else None)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = (mode == "verify-full")
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if client_cert and client_key:
+            ctx.load_cert_chain(certfile=client_cert, keyfile=client_key)
+        return ctx
+    elif mode == "require":
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+    return None
 
 # Create async engine for SQLAlchemy
 # Enforce connection pool hardening, statement timeout, and idle transaction timeout
@@ -15,6 +53,10 @@ connect_args = {
         "idle_in_transaction_session_timeout": str(getattr(settings, "IDLE_IN_TRANSACTION_TIMEOUT_MS", 60000)),
     }
 }
+
+ssl_ctx = build_postgres_ssl_context(settings)
+if ssl_ctx is not None:
+    connect_args["ssl"] = ssl_ctx
 
 engine_kwargs = {
     "echo": False,

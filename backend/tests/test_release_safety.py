@@ -29,7 +29,8 @@ def test_production_config_validation_success():
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
         CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
         CORS_ORIGINS="https://codebase.ai,https://app.codebase.ai",
-        ENVIRONMENT="production"
+        ENVIRONMENT="production",
+        POSTGRES_SSL_MODE="verify-full"
     )
     # Should not raise any exception
     validate_production_configuration(valid_settings)

@@ -1,3 +1,4 @@
+import asyncio
 from typing import Optional
 from pydantic import BaseModel
 from datetime import timedelta, datetime, timezone
@@ -14,14 +15,16 @@ from app.models.user import User
 from app.models.oauth import OAuthLinkChallenge
 from app.schemas.user import UserCreate, UserResponse
 from app.schemas.token import Token
-from app.auth.security import verify_password, get_password_hash, create_access_token
+from app.auth.security import verify_password, verify_password_async, get_password_hash, create_access_token
 from app.core.config import settings
 from app.api.dependencies import get_current_user
 from app.core.credential_crypto import encrypt_credential
 from app.core.rate_limiter import (
     oauth_confirm_limiter,
     auth_login_limiter,
+    auth_account_login_limiter,
     auth_register_limiter,
+    compute_account_rate_limit_key,
     extract_client_ip,
 )
 from app.core.audit_logger import log_security_event
@@ -78,17 +81,33 @@ async def login(
 ):
     client_ip = extract_client_ip(request)
     req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id")
+    
+    # 1. Enforce IP-level distributed rate limit (10 attempts / 10 min)
     await auth_login_limiter.check_async(client_ip, db=db)
+
+    # 2. Enforce Account-level distributed rate limit via keyed HMAC of normalized username (5 attempts / 10 min)
+    # Raw username or email is never stored in rate_limit_events or logs
+    account_key = compute_account_rate_limit_key(form_data.username)
+    await auth_account_login_limiter.check_async(account_key, db=db)
 
     stmt = select(User).where(User.email == form_data.username)
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
     
-    if not user or not verify_password(form_data.password, user.password_hash):
+    is_valid_pw = False
+    if user:
+        is_valid_pw = await verify_password_async(form_data.password, user.password_hash)
+    else:
+        # Dummy verification to balance execution time and mitigate user enumeration timing attacks
+        dummy_hash = "$2b$12$e80MvQk2o0r9eK7v0k2o0e80MvQk2o0r9eK7v0k2o0e80MvQk2o0."
+        await verify_password_async(form_data.password, dummy_hash)
+
+    if not user or not is_valid_pw:
+        await asyncio.sleep(0.1)  # Progressive delay
         await log_security_event(
             event_type="auth.login.failure",
             outcome="failure",
-            actor_id=form_data.username,
+            actor_id=account_key[:16],
             actor_ip=client_ip,
             request_id=req_id,
             resource_type="user",

@@ -82,6 +82,7 @@ def test_production_and_audit_kill_switch_startup_validation():
         "CREDENTIAL_ENCRYPTION_KEY": fernet_key,
         "CORS_ORIGINS": "https://codebase.ai",
         "ENVIRONMENT": "production",
+        "POSTGRES_SSL_MODE": "verify-full",
     }
 
     # 1. Missing in production (env_file=None, not in os.environ)

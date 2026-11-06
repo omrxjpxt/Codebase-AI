@@ -1,6 +1,8 @@
 import time
 import uuid
 import logging
+import hmac
+import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Optional, List
 from fastapi import HTTPException, status, Request
@@ -31,6 +33,17 @@ def extract_client_ip(request: Request) -> str:
             if client_ip:
                 return client_ip
     return peer_ip
+
+
+def compute_account_rate_limit_key(identifier: str) -> str:
+    """
+    Computes a deterministic keyed HMAC-SHA256 of the normalized account identifier.
+    Guarantees that raw emails or usernames are NEVER stored in rate_limit_events
+    or exposed in logs, preventing account enumeration or information leakage.
+    """
+    normalized = identifier.strip().lower()
+    secret = getattr(settings, "ACCOUNT_RATE_LIMIT_KEY", None) or settings.JWT_SECRET
+    return hmac.new(secret.encode("utf-8"), normalized.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class DistributedRateLimiter:
@@ -75,6 +88,7 @@ class DistributedRateLimiter:
         try:
             if db is not None:
                 await self._execute_db_check(db, scoped_key, now, cutoff)
+                await db.commit()
             else:
                 async with AsyncSessionLocal() as session:
                     async with session.begin():
@@ -99,7 +113,12 @@ class DistributedRateLimiter:
         now: datetime,
         cutoff: datetime
     ) -> None:
-        # Atomic lock on key hash to serialize concurrent workers on the same rate limit key
+        # Atomic lock on key hash to serialize concurrent workers on the same rate limit key.
+        # Note on 32-bit advisory locks: PostgreSQL hashtext(:key) maps strings to signed 32-bit integers.
+        # In the rare event of a hash collision between two distinct keys, requests temporarily serialize
+        # behind the same lock (a contention factor). However, rate limiting correctness and event isolation
+        # are fully preserved because the subsequent queries filter strictly by RateLimitEvent.key == scoped_key.
+        # Thus, a collision never causes an unauthorized bypass or cross-tenant rate limit leakage.
         if session.bind and session.bind.dialect.name == "postgresql":
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
@@ -167,5 +186,6 @@ class DistributedRateLimiter:
 # Distributed rate limiter singletons for production endpoints
 oauth_confirm_limiter = DistributedRateLimiter(max_requests=5, window_seconds=600, scope="oauth_confirm")
 auth_login_limiter = DistributedRateLimiter(max_requests=10, window_seconds=600, scope="auth_login")
+auth_account_login_limiter = DistributedRateLimiter(max_requests=5, window_seconds=600, scope="auth_account_login")
 auth_register_limiter = DistributedRateLimiter(max_requests=5, window_seconds=3600, scope="auth_register")
 api_chat_limiter = DistributedRateLimiter(max_requests=60, window_seconds=60, scope="api_chat")

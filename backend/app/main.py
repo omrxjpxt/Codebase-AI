@@ -13,9 +13,10 @@ if env_name not in ("production", "prod"):
         shutil.copy(env_example_path, env_path)
         print("Created .env from .env.example")
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from app.core.logging import setup_logging, RequestIDMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.core.config import settings, validate_production_configuration
@@ -111,6 +112,18 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+@app.exception_handler(SATimeoutError)
+async def db_pool_timeout_exception_handler(request: Request, exc: SATimeoutError):
+    req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id", "unknown")
+    logger.error("Database connection pool capacity exceeded (TimeoutError). Request ID: %s", req_id)
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "5"},
+        content={
+            "detail": "Service Temporarily Unavailable: database connection pool capacity exceeded. Please retry shortly."
+        }
+    )
 
 # CORS middleware
 app.add_middleware(
