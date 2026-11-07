@@ -1,3 +1,4 @@
+import secrets
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
@@ -29,23 +30,36 @@ async def get_current_user(request: Request, token: str = Depends(oauth2_scheme)
 
     # Explicit CSRF protection on state-changing cookie-authenticated requests
     if is_cookie_auth and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        # 1. Require Origin header and validate against explicit allowlist
         origin = request.headers.get("origin")
-        if origin:
-            allowed_origins = [o.strip() for o in settings.CORS_ORIGINS.split(',')]
-            server_origin = str(request.base_url).rstrip('/')
-            if origin not in allowed_origins and origin != server_origin:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="CSRF validation failed: untrusted request origin"
-                )
+        if not origin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF validation failed: missing Origin header"
+            )
+        allowed_origins = [o.strip() for o in settings.CORS_ORIGINS.split(',') if o.strip()]
+        server_origin = str(request.base_url).rstrip('/')
+        if origin not in allowed_origins and origin != server_origin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF validation failed: untrusted request origin"
+            )
+
+        # 2. Require CSRF cookie
         csrf_cookie = request.cookies.get("csrf_token")
-        if csrf_cookie:
-            csrf_header = request.headers.get("x-csrf-token")
-            if not csrf_header or csrf_header != csrf_cookie:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="CSRF validation failed: missing or invalid anti-CSRF token"
-                )
+        if not csrf_cookie:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF validation failed: missing CSRF cookie"
+            )
+
+        # 3. Require matching x-csrf-token header
+        csrf_header = request.headers.get("x-csrf-token")
+        if not csrf_header or not secrets.compare_digest(csrf_cookie, csrf_header):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF validation failed: missing or invalid anti-CSRF token"
+            )
 
     try:
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])

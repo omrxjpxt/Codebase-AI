@@ -62,9 +62,9 @@ CodeBase AI strictly separates database administrative privileges from runtime a
 
 ### 2.2 PostgreSQL Row-Level Security (RLS)
 All tenant-isolated tables (`repositories`, `files`, `chunks`, `chat_sessions`, `messages`, `policies`, `change_sets`, `architecture_comparisons`) enforce Row Level Security via `FORCE ROW LEVEL SECURITY`.
-- **Tenant Context Setting:** At connection checkout from the SQLAlchemy `AsyncAdaptedQueuePool`, the application executes `SET LOCAL app.current_tenant_id = '<user_uuid>'`.
-- **Policy Enforcement:** RLS policies evaluate `user_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid`.
-- **Reset on Connection Release:** Session checkin hooks execute `DISCARD ALL` or explicitly reset `app.current_tenant_id` to prevent connection-pool context leakage across concurrent requests.
+- **Tenant Context Setting:** At connection checkout from the SQLAlchemy `AsyncAdaptedQueuePool`, the application executes `SELECT set_config('app.current_user_id', :uid, true), set_config('app.is_superuser', :is_super, true)` within the transaction boundary.
+- **Policy Enforcement:** RLS policies evaluate `user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid OR current_setting('app.is_superuser', true) = 'on'`.
+- **Reset on Connection Release:** Session checkin hooks and `get_db` finally blocks explicitly reset `app.current_user_id` to `''` and `app.is_superuser` to `'off'` to prevent connection-pool context leakage across concurrent requests.
 
 ### 2.3 Immutable Triggers & Append-Only Tables
 - **Financial Ledger (`api_usage_ledger`):** Protected by a PostgreSQL trigger (`trg_api_usage_ledger_immutable`) that raises an exception on `UPDATE` or `DELETE`. Records can only be inserted.

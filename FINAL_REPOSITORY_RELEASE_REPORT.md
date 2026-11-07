@@ -184,7 +184,7 @@ VERIFICATION GATE RESULTS
 
 | Area | Implemented Security Mechanism | Residual Risk / Operational Note |
 | :--- | :--- | :--- |
-| **Tenant Isolation** | PostgreSQL `FORCE ROW LEVEL SECURITY` with `app.current_tenant_id` session binding. Queries executed via unprivileged `codebase_app_role`. | Down-migrations cannot disable RLS without superuser access. Prioritize backup restoration over schema downgrades. |
+| **Tenant Isolation** | PostgreSQL `FORCE ROW LEVEL SECURITY` with `app.current_user_id` session binding. Queries executed via unprivileged `codebase_app_role`. | Down-migrations cannot disable RLS without superuser access. Prioritize backup restoration over schema downgrades. |
 | **AI Financial Budgeting** | Authoritative preflight token counting, advisory transaction locks (`pg_advisory_xact_lock`), immutable trigger on `api_usage_ledger`. | Google API downtime on `count_tokens` causes fail-closed HTTP 503 rather than unmetered execution. |
 | **Emergency Kill Switch** | `AI_SPENDING_KILL_SWITCH=true` continuously halts paid generation and embeddings before provider socket creation. | Must be explicitly changed to `false` in production secrets when live provider operations are desired. |
 | **Database Transport** | TLS `verify-full` required in staging and production with CA certificate validation. Local development exception explicit. | Staging/production deployments must supply valid CA bundles via `DATABASE_SSL_CERT_PATH`. |

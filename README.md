@@ -162,7 +162,7 @@ sequenceDiagram
     User->>API: POST /api/chat (Query + Repository IDs)
     Note over API: Check AI_SPENDING_KILL_SWITCH (true/false)
     API->>API: Distributed Rate Limit Check (IP & Account Hash)
-    API->>RLS: SET LOCAL app.current_tenant_id = user_id
+    API->>RLS: SET LOCAL app.current_user_id = user_id
     API->>Gemini: Embed Query (text-embedding-004)
     Gemini-->>API: 768-dim Query Vector
 

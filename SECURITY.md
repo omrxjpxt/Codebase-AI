@@ -44,7 +44,7 @@ Alternatively, if private advisory reporting is unavailable, contact the project
 CodeBase AI provides explicit architectural security guarantees:
 
 1. **Multi-Tenant Row-Level Security (RLS):**
-   - Tenant isolation is enforced at the database level (`FORCE ROW LEVEL SECURITY`) using transaction-scoped `app.current_tenant_id`.
+   - Tenant isolation is enforced at the database level (`FORCE ROW LEVEL SECURITY`) using transaction-scoped `app.current_user_id`.
    - The application executes queries under the unprivileged role `codebase_app_role` (`NOBYPASSRLS`, `NOSUPERUSER`).
 2. **Immutable Financial Governance:**
    - AI token expenditure is bounded by preflight token preflight counting, advisory transaction locks (`pg_advisory_xact_lock`), and strict hard daily/monthly caps.
