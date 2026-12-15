@@ -125,20 +125,18 @@ async def db_pool_timeout_exception_handler(request: Request, exc: SATimeoutErro
         }
     )
 
-# CORS middleware
+from app.api.routers import auth, repositories, chat, chat_sessions, search, budget
+
+# Inner middlewares first, CORSMiddleware last (outermost) so error responses preserve CORS headers
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in settings.CORS_ORIGINS.split(',')],
+    allow_origins=[origin.strip() for origin in settings.CORS_ORIGINS.split(',') if origin.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-from app.api.routers import auth, repositories, chat, chat_sessions, search, budget
-
-# Include routers
-app.add_middleware(RequestIDMiddleware)
-app.add_middleware(SecurityHeadersMiddleware)
 app.include_router(auth.router)
 app.include_router(repositories.router)
 app.include_router(chat.router)

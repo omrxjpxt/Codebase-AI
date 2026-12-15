@@ -19,6 +19,12 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
     curl \
+    nodejs \
+    npm \
+    && mkdir -p /opt/ts-ast \
+    && npm install --no-save --prefix /opt/ts-ast typescript@5 \
+    && npm cache clean --force \
+    && chmod -R a+rX /opt/ts-ast \
     && rm -rf /var/lib/apt/lists/*
 
 # Security: Create non-privileged system user and group
@@ -41,6 +47,7 @@ RUN mkdir -p /app/uploads && \
 USER appuser
 
 ENV PATH=/home/appuser/.local/bin:$PATH \
+    NODE_PATH=/opt/ts-ast/node_modules \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     ENVIRONMENT=production

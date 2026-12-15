@@ -20,8 +20,22 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 15
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def schedule_background_task(coro) -> asyncio.Task:
+    """Spawns an asyncio Task and retains a strong reference until completion."""
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
 
 async def generate_repository_summary(repo_id: uuid.UUID, user_id: uuid.UUID | None = None):
+    if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+        logger.info("Skipping summary generation for repo %s: AI_SPENDING_KILL_SWITCH is active.", repo_id)
+        return
+
     from app.db.database import set_tenant_context
     async with AsyncSessionLocal() as db:
         if user_id:
@@ -85,26 +99,94 @@ Please output a comprehensive Markdown summary including:
             logger.error(f"Failed to generate summary for repo {repo_id}: {e}")
             await db.rollback()
 
+def compute_readiness_from_counts(
+    repo_status: str,
+    total_chunks: int,
+    valid_chunks: int,
+    stale_chunks: int,
+) -> dict:
+    """Computes complete-index readiness metrics and effective repository status."""
+    missing_chunks = total_chunks - valid_chunks
+    is_indexed = (total_chunks > 0 and missing_chunks == 0 and stale_chunks == 0)
+
+    if repo_status == "failed":
+        effective_status = "failed"
+    elif repo_status == "indexing":
+        effective_status = "indexing"
+    elif is_indexed:
+        effective_status = "indexed"
+    elif valid_chunks > 0:
+        effective_status = "partially_indexed"
+    elif repo_status == "ingested":
+        effective_status = "ingested"
+    elif repo_status in ("completed", "pending", "processing"):
+        effective_status = "completed"
+    else:
+        effective_status = repo_status
+
+    return {
+        "total_chunks": total_chunks,
+        "indexed_chunks": valid_chunks,
+        "missing_chunks": missing_chunks,
+        "stale_chunks": stale_chunks,
+        "is_indexed": is_indexed,
+        "status": effective_status,
+        "active_model": settings.EMBEDDING_MODEL,
+    }
+
+
+async def ensure_repository_chat_ready(db: AsyncSession, repo: Repository) -> dict:
+    """
+    Validates repository readiness and AI kill-switch status for chat endpoints.
+    Raises HTTP 400/503 with clear guidance if repository is unready or kill switch is active.
+    """
+    if repo.status in ("pending", "processing", "indexing"):
+        raise HTTPException(
+            status_code=400,
+            detail="Repository is currently indexing. Please wait until indexing completes.",
+        )
+    if repo.status == "failed":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Repository indexing failed: {repo.error_message or 'Unknown error'}. Please re-index.",
+        )
+
+    readiness = await get_repository_readiness(db, repo)
+
+    if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "AI spending kill switch is active. AI chat and embeddings are temporarily paused; "
+                "File Explorer, Search, AST Impact Analysis, Change-Set, PR reviews, and Policies remain available."
+            ),
+        )
+
+    if readiness["indexed_chunks"] == 0:
+        if repo.status == "ingested":
+            if not (settings.GEMINI_API_KEY and settings.GEMINI_API_KEY.strip()):
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "AI services are not configured (GEMINI_API_KEY missing). "
+                        "Repository is ingested for static code analysis; configure GEMINI_API_KEY and re-index for AI chat."
+                    ),
+                )
+            raise HTTPException(
+                status_code=400,
+                detail="Repository has been ingested for static analysis, but has not been indexed yet. Please trigger re-indexing before asking AI questions.",
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="Repository has not been indexed yet. Please trigger indexing before asking questions.",
+        )
+
+    return readiness
+
+
 async def get_repository_readiness(db: AsyncSession, repo: Repository) -> dict:
     """
     Evaluate and verify the complete-index invariant for a repository.
-    
-    Verifies:
-    1. Total chunk count
-    2. Valid embeddings: non-null vector, matching settings.EMBEDDING_MODEL, and length == 768
-    3. Stale model embeddings: non-null vector, but embedding_model != settings.EMBEDDING_MODEL
-    4. Missing embeddings: embedding is None
-    
-    Complete-Index Invariant:
-    A repository is 'indexed' (is_indexed=True) if and only if:
-      total_chunks > 0 and missing_chunks == 0 and stale_chunks == 0
-      
-    If valid_chunks > 0 but valid_chunks < total_chunks:
-      status is 'partially_indexed'
-    If valid_chunks == 0 and repo was 'completed':
-      status is 'completed' (ingestion completed, indexing pending)
-      
-    Synchronizes repo.status in the database if necessary (when not actively 'indexing' or 'failed').
     """
     total_stmt = select(func.count()).select_from(Chunk).where(Chunk.repository_id == repo.id)
     total_chunks = (await db.execute(total_stmt)).scalar() or 0
@@ -123,37 +205,15 @@ async def get_repository_readiness(db: AsyncSession, repo: Repository) -> dict:
     )
     stale_chunks = (await db.execute(stale_stmt)).scalar() or 0
 
-    missing_chunks = total_chunks - valid_chunks
-    is_indexed = (total_chunks > 0 and missing_chunks == 0 and stale_chunks == 0)
-
-    # Determine effective status
-    if repo.status == "failed":
-        effective_status = "failed"
-    elif repo.status == "indexing":
-        effective_status = "indexing"
-    elif is_indexed:
-        effective_status = "indexed"
-    elif valid_chunks > 0:
-        effective_status = "partially_indexed"
-    elif repo.status in ("completed", "pending", "processing"):
-        effective_status = "completed"
-    else:
-        effective_status = repo.status
+    readiness = compute_readiness_from_counts(repo.status, total_chunks, valid_chunks, stale_chunks)
+    effective_status = readiness["status"]
 
     # Synchronize if repo.status in DB does not match effective_status
     if repo.status not in ("indexing", "failed") and repo.status != effective_status:
         repo.status = effective_status
         await db.commit()
 
-    return {
-        "total_chunks": total_chunks,
-        "indexed_chunks": valid_chunks,
-        "missing_chunks": missing_chunks,
-        "stale_chunks": stale_chunks,
-        "is_indexed": is_indexed,
-        "status": effective_status,
-        "active_model": settings.EMBEDDING_MODEL,
-    }
+    return readiness
 
 
 async def generate_embeddings_for_repo(
@@ -200,7 +260,17 @@ async def generate_embeddings_for_repo(
         if not user_id:
             await set_tenant_context(db, effective_user_id)
 
-        previous_status = repo.status
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            readiness = await get_repository_readiness(db, repo)
+            repo.status = "partially_indexed" if readiness["indexed_chunks"] > 0 else "ingested"
+            repo.error_message = (
+                "AI spending kill switch is active. Embeddings and AI chat are paused; "
+                "File Explorer, Search, AST Impact Analysis, Change-Set, PR reviews, and Policies remain available."
+            )
+            await db.commit()
+            logger.info("Embedding generation paused for repo %s due to AI_SPENDING_KILL_SWITCH; status=%s.", repo_id, repo.status)
+            return
+
         if max_chunks is None:
             repo.status = "indexing"
             repo.error_message = None
@@ -325,9 +395,9 @@ async def generate_embeddings_for_repo(
                 repo.status = "indexed"
                 repo.error_message = None
                 await db.commit()
-                # Fire and forget summary generation if API key is present
-                if settings.GEMINI_API_KEY:
-                    asyncio.create_task(generate_repository_summary(repo_id, user_id=effective_user_id))
+                # Fire and forget summary generation if API key is present and kill switch inactive
+                if settings.GEMINI_API_KEY and not getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+                    schedule_background_task(generate_repository_summary(repo_id, user_id=effective_user_id))
             elif max_chunks is not None:
                 # Bounded run: set to partially_indexed (or completed if 0 indexed)
                 repo.status = readiness["status"]
@@ -340,14 +410,18 @@ async def generate_embeddings_for_repo(
             error_msg = str(e.detail if isinstance(e, HTTPException) else str(e))
             logger.error(f"Failed to generate embeddings for repo {repo_id}: {error_msg}")
             await db.rollback()
-            
-            # Reload repo and set to failed with clear error message
+
             stmt = select(Repository).where(Repository.id == repo_id)
             result = await db.execute(stmt)
             repo = result.scalar_one_or_none()
             if repo:
-                repo.status = "failed"
-                repo.error_message = error_msg
+                if getattr(settings, "AI_SPENDING_KILL_SWITCH", False) or "kill switch" in error_msg.lower():
+                    readiness = await get_repository_readiness(db, repo)
+                    repo.status = "partially_indexed" if readiness["indexed_chunks"] > 0 else "ingested"
+                    repo.error_message = error_msg
+                else:
+                    repo.status = "failed"
+                    repo.error_message = error_msg
                 await db.commit()
 
 async def process_and_store_repository(
@@ -355,7 +429,9 @@ async def process_and_store_repository(
     user_id: uuid.UUID, 
     repo_name: str, 
     zip_filepath: str,
-    repo_id: Optional[uuid.UUID] = None
+    repo_id: Optional[uuid.UUID] = None,
+    github_url: Optional[str] = None,
+    commit_sha: Optional[str] = None,
 ) -> Repository:
     from sqlalchemy import delete
     from app.db.database import set_tenant_context
@@ -368,8 +444,18 @@ async def process_and_store_repository(
             raise HTTPException(status_code=404, detail="Repository not found.")
         repo.status = "pending"
         repo.error_message = None
+        if github_url is not None:
+            repo.github_url = github_url
+        if commit_sha is not None:
+            repo.commit_sha = commit_sha
     else:
-        repo = Repository(user_id=user_id, name=repo_name, status="pending")
+        repo = Repository(
+            user_id=user_id,
+            name=repo_name,
+            status="pending",
+            github_url=github_url,
+            commit_sha=commit_sha,
+        )
         db.add(repo)
         await db.commit()
         await db.refresh(repo)
@@ -417,10 +503,26 @@ async def process_and_store_repository(
                     db.add(db_chunk)
                 
         await db.commit()
-        
-        # 4. Generate embeddings in background
-        asyncio.create_task(generate_embeddings_for_repo(repo_id, user_id=user_id))
-        
+
+        # 4. Generate embeddings only when kill switch is inactive and API key is configured;
+        # otherwise keep repository usable in 'ingested' status for static AST tools and search.
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            repo.status = "ingested"
+            repo.error_message = (
+                "Repository ingested successfully. Embeddings and AI chat are paused because the AI spending kill switch is active; "
+                "File Explorer, Search, AST Impact Analysis, Change-Set, PR reviews, and Policies remain available."
+            )
+            await db.commit()
+        elif not (settings.GEMINI_API_KEY and settings.GEMINI_API_KEY.strip()):
+            repo.status = "ingested"
+            repo.error_message = (
+                "Repository ingested successfully. Embeddings and AI chat require GEMINI_API_KEY; "
+                "File Explorer, Search, AST Impact Analysis, Change-Set, PR reviews, and Policies remain available."
+            )
+            await db.commit()
+        else:
+            schedule_background_task(generate_embeddings_for_repo(repo_id, user_id=user_id))
+
         await db.refresh(repo)
         return repo
         

@@ -57,13 +57,29 @@ class DistributedRateLimiter:
         max_requests: int = 5,
         window_seconds: int = 600,
         scope: str = "default",
-        fail_closed: bool = True
+        fail_closed: bool = True,
+        max_history_keys: int = 10000,
     ):
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self.scope = scope
         self.fail_closed = fail_closed
+        self.max_history_keys = max_history_keys
         self.history: Dict[str, list[float]] = {}  # In-memory sync fallback / test cache
+
+    def _prune_history(self, now_ts: float) -> None:
+        """Evicts expired in-memory rate-limit buckets and bounds total key count."""
+        cutoff_ts = now_ts - self.window_seconds
+        expired_keys = [
+            k for k, ts_list in self.history.items()
+            if not any(t > cutoff_ts for t in ts_list)
+        ]
+        for k in expired_keys:
+            self.history.pop(k, None)
+
+        while len(self.history) > self.max_history_keys:
+            oldest_key = next(iter(self.history))
+            self.history.pop(oldest_key, None)
 
     async def check_async(self, key: str, db: Optional[AsyncSession] = None) -> None:
         """
@@ -75,8 +91,10 @@ class DistributedRateLimiter:
         now_ts = time.time()
         cutoff = now - timedelta(seconds=self.window_seconds)
 
-        # Sync in-memory tracking for tests
+        # Sync in-memory tracking for tests (bounded with TTL pruning)
         timestamps = [t for t in self.history.get(scoped_key, []) if now_ts - t < self.window_seconds]
+        if not timestamps:
+            self.history.pop(scoped_key, None)
         if len(timestamps) >= self.max_requests:
             retry_after = max(1, int(self.window_seconds - (now_ts - timestamps[0])))
             raise HTTPException(
@@ -96,6 +114,8 @@ class DistributedRateLimiter:
 
             timestamps.append(now_ts)
             self.history[scoped_key] = timestamps
+            if len(self.history) > 512:
+                self._prune_history(now_ts)
         except HTTPException:
             raise
         except Exception as e:
@@ -172,6 +192,8 @@ class DistributedRateLimiter:
         scoped_key = f"{self.scope}:{key}"
         now = time.time()
         timestamps = [t for t in self.history.get(scoped_key, []) if now - t < self.window_seconds]
+        if not timestamps:
+            self.history.pop(scoped_key, None)
         if len(timestamps) >= self.max_requests:
             retry_after = max(1, int(self.window_seconds - (now - timestamps[0])))
             raise HTTPException(
@@ -181,6 +203,8 @@ class DistributedRateLimiter:
             )
         timestamps.append(now)
         self.history[scoped_key] = timestamps
+        if len(self.history) > 512:
+            self._prune_history(now)
 
 
 # Distributed rate limiter singletons for production endpoints
@@ -188,4 +212,9 @@ oauth_confirm_limiter = DistributedRateLimiter(max_requests=5, window_seconds=60
 auth_login_limiter = DistributedRateLimiter(max_requests=10, window_seconds=600, scope="auth_login")
 auth_account_login_limiter = DistributedRateLimiter(max_requests=5, window_seconds=600, scope="auth_account_login")
 auth_register_limiter = DistributedRateLimiter(max_requests=5, window_seconds=3600, scope="auth_register")
+auth_verify_limiter = DistributedRateLimiter(max_requests=10, window_seconds=900, scope="auth_verify")
+auth_resend_verification_limiter = DistributedRateLimiter(max_requests=5, window_seconds=3600, scope="auth_resend_verification")
+auth_forgot_password_limiter = DistributedRateLimiter(max_requests=5, window_seconds=3600, scope="auth_forgot_password")
+auth_reset_password_limiter = DistributedRateLimiter(max_requests=10, window_seconds=900, scope="auth_reset_password")
+auth_account_action_limiter = DistributedRateLimiter(max_requests=5, window_seconds=900, scope="auth_account_action")
 api_chat_limiter = DistributedRateLimiter(max_requests=60, window_seconds=60, scope="api_chat")

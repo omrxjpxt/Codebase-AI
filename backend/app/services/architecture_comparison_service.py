@@ -110,11 +110,16 @@ async def generate_architecture_ai_explanation(
     dependency_shifts: List[Dict[str, Any]],
     api_changes: Dict[str, Any],
     infra_changes: List[Dict[str, Any]],
+    user_id: Optional[uuid.UUID] = None,
+    repository_id: Optional[uuid.UUID] = None,
 ) -> Optional[ArchitectureComparisonAiExplanation]:
     """
     Generates a grounded architecture drift summary using Gemini.
     Falls back gracefully if Gemini is unavailable or not configured.
     """
+    if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+        logger.info("AI_SPENDING_KILL_SWITCH is active; providing static architectural explanation.")
+        return None
     if not settings.GEMINI_API_KEY:
         logger.info("GEMINI_API_KEY not configured; providing static architectural explanation.")
         return None
@@ -184,6 +189,8 @@ Return ONLY valid JSON.
         raw_response = await gemini_service.generate_content(
             model=settings.CHAT_MODEL,
             contents=prompt,
+            user_id=user_id,
+            repository_id=repository_id,
         )
         cleaned = raw_response.strip()
         if cleaned.startswith("```json"):
@@ -211,6 +218,7 @@ async def compare_repository_architectures(
     baseline_repo: Repository,
     candidate_repo: Repository,
     include_ai_explanation: bool = False,
+    user_id: Optional[uuid.UUID] = None,
 ) -> ArchitectureComparisonResponse:
     """
     Evidence-based architecture comparison and drift analysis between two repository snapshots.
@@ -410,8 +418,14 @@ async def compare_repository_architectures(
 
     all_analyzed_paths = sorted(list(baseline_paths | candidate_paths))
     for p in all_analyzed_paths:
-        b_exports = {e["name"]: e for e in norm_baseline_ast.get(p, {}).get("exports", [])}
-        c_exports = {e["name"]: e for e in norm_candidate_ast.get(p, {}).get("exports", [])}
+        b_exports = {
+            (e["name"] if isinstance(e, dict) else str(e)): (e if isinstance(e, dict) else {"name": str(e), "kind": "symbol"})
+            for e in norm_baseline_ast.get(p, {}).get("exports", [])
+        }
+        c_exports = {
+            (e["name"] if isinstance(e, dict) else str(e)): (e if isinstance(e, dict) else {"name": str(e), "kind": "symbol"})
+            for e in norm_candidate_ast.get(p, {}).get("exports", [])
+        }
 
         b_syms = set(b_exports.keys())
         c_syms = set(c_exports.keys())
@@ -781,6 +795,10 @@ async def compare_repository_architectures(
     # 13. Optional Grounded AI Explanation
     ai_explanation = None
     if include_ai_explanation:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            limitations.append("AI explanation was skipped because the AI spending kill switch is active.")
+        elif not settings.GEMINI_API_KEY:
+            limitations.append("AI explanation was skipped because GEMINI_API_KEY is not configured.")
         ai_explanation = await generate_architecture_ai_explanation(
             comparison_mode=comparison_mode.value,
             verdict=coverage_verdict,
@@ -791,6 +809,8 @@ async def compare_repository_architectures(
             dependency_shifts=[d.model_dump() for d in dependency_edge_changes],
             api_changes=api_route_changes,
             infra_changes=infrastructure_changes,
+            user_id=user_id or baseline_repo.user_id,
+            repository_id=baseline_repo.id,
         )
 
     return ArchitectureComparisonResponse(

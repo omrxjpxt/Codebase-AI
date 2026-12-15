@@ -15,11 +15,10 @@ import json
 from fastapi.responses import StreamingResponse
 from app.schemas.chat import AskRequest
 from app.services.retrieval_service import retrieve_relevant_chunks
-from google import genai
 from app.core.config import settings
 from app.core.rate_limiter import api_chat_limiter
 
-from app.services.repository_service import get_repository_readiness
+from app.services.repository_service import ensure_repository_chat_ready
 
 router = APIRouter(prefix="/repositories", tags=["chat"])
 
@@ -180,31 +179,15 @@ async def ask_chat_session(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
         
-    if repo.status in ("pending", "processing", "indexing"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Repository is currently indexing. Please wait until indexing completes before asking questions."
-        )
-    if repo.status == "failed":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Repository indexing failed: {repo.error_message or 'Unknown error'}. Please re-index the repository."
-        )
-        
-    readiness = await get_repository_readiness(db, repo)
-    if readiness["indexed_chunks"] == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Repository has not been indexed yet. Please trigger indexing before asking questions."
-        )
-    
-    # Save user message
+    readiness = await ensure_repository_chat_ready(db, repo)
+
+    # Retrieve context BEFORE saving user message so AI/kill-switch failures don't leave orphan user messages
+    sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8, user_id=current_user.id)
+
+    # Save user message once retrieval/preflight checks succeed
     user_msg = Message(chat_session_id=session.id, role="user", content=request.question)
     db.add(user_msg)
     await db.commit()
-    
-    # Retrieve
-    sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8, user_id=current_user.id)
     file_paths = list(set([s['path'] for s in sources_data]))
     chunks_text = "\n\n".join([f"--- File: {s['path']} ---\n{s['content']}" for s in sources_data])
     

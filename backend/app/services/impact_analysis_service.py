@@ -160,10 +160,21 @@ def parse_js_ts_fallback(path: str, content: str) -> dict:
         exp_match = export_re.search(line)
         if exp_match:
             exp_name = exp_match.group(1)
-            if exp_name not in exports:
-                exports.append(exp_name)
-            if exp_name not in declarations:
-                declarations.append(exp_name)
+            if not any(e["name"] == exp_name for e in exports):
+                exports.append({
+                    "name": exp_name,
+                    "line": idx,
+                    "kind": "symbol",
+                    "is_default": "export default " in line,
+                })
+            if not any(d["name"] == exp_name for d in declarations):
+                declarations.append({
+                    "name": exp_name,
+                    "start_line": idx,
+                    "end_line": idx,
+                    "kind": "symbol",
+                    "is_exported": True,
+                })
 
         match = import_re.search(line)
         if match:
@@ -340,11 +351,16 @@ async def generate_impact_explanation(
     symbol_name: Optional[str],
     direct_dependents: List[dict],
     transitive_dependents: List[dict],
-    suggested_tests: List[str]
+    suggested_tests: List[str],
+    user_id: Optional[uuid.UUID] = None,
+    repository_id: Optional[uuid.UUID] = None,
 ) -> Optional[dict]:
     """
     Generates a grounded explanation using Gemini-3.8-Flash based STRICTLY on the static dependency graph.
     """
+    if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+        logger.info("AI_SPENDING_KILL_SWITCH is active; omitting AI impact explanation.")
+        return None
     if not settings.GEMINI_API_KEY:
         logger.info("GEMINI_API_KEY not configured; omitting AI explanation.")
         return None
@@ -413,7 +429,9 @@ Return ONLY valid JSON.
     try:
         raw_response = await gemini_service.generate_content(
             model=settings.CHAT_MODEL,
-            contents=prompt
+            contents=prompt,
+            user_id=user_id,
+            repository_id=repository_id,
         )
         # Clean markdown code blocks if any
         cleaned = raw_response.strip()
@@ -628,7 +646,9 @@ async def analyze_change_impact(
             symbol_name=symbol_name,
             direct_dependents=direct_dependents,
             transitive_dependents=transitive_dependents,
-            suggested_tests=suggested_tests
+            suggested_tests=suggested_tests,
+            user_id=user_id,
+            repository_id=repo_id,
         )
 
     # 10. Compile Limitations
@@ -641,8 +661,11 @@ async def analyze_change_impact(
         limitations.append(
             f"Symbol '{symbol_name}' was not found in top-level static exports of '{matched_target_path}'. Dependents shown import the module."
         )
-    if not settings.GEMINI_API_KEY and include_ai_explanation:
-        limitations.append("AI explanation was skipped because GEMINI_API_KEY is not configured.")
+    if include_ai_explanation:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            limitations.append("AI explanation was skipped because the AI spending kill switch is active.")
+        elif not settings.GEMINI_API_KEY:
+            limitations.append("AI explanation was skipped because GEMINI_API_KEY is not configured.")
 
     return {
         "target": {

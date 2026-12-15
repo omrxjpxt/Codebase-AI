@@ -44,6 +44,15 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     ENVIRONMENT: str = "development"
 
+    # Email Verification & Password Reset (Dev-only auto-verification disabled by default)
+    DEV_AUTO_VERIFY_USERS: bool = False
+    SMTP_HOST: Optional[str] = None
+    SMTP_PORT: int = 1025
+    SMTP_USER: Optional[str] = None
+    SMTP_PASSWORD: Optional[str] = None
+    SMTP_FROM: str = "no-reply@codebase-ai.local"
+    SMTP_USE_TLS: bool = False
+
     # Centralized AI Spending & Budget Controls
     # Defaults to True (kill switch active / fail-safe). Paid operations are blocked
     # unless AI_SPENDING_KILL_SWITCH is explicitly set to False in environment configuration.
@@ -113,6 +122,10 @@ def validate_production_configuration(s: Optional[Settings] = None) -> None:
         return
 
     errors = []
+
+    # 0. Dev auto-verification is strictly forbidden outside local development
+    if getattr(cfg, "DEV_AUTO_VERIFY_USERS", False):
+        errors.append("DEV_AUTO_VERIFY_USERS cannot be True in production, staging, or audit environments.")
 
     # In audit environments, spending must be disabled (kill switch active)
     # Check explicit configuration of AI_SPENDING_KILL_SWITCH

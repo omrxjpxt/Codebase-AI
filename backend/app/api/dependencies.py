@@ -3,10 +3,11 @@ from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 
 from app.db.database import get_db, set_tenant_context
 from app.core.config import settings
+from app.auth.security import normalize_email
 from app.schemas.token import TokenData
 from app.models.user import User
 
@@ -66,13 +67,16 @@ async def get_current_user(request: Request, token: str = Depends(oauth2_scheme)
         email: str = payload.get("sub")
         if email is None:
             raise credentials_exception
-        token_data = TokenData(email=email)
+        token_data = TokenData(email=normalize_email(email))
     except JWTError:
         raise credentials_exception
 
     stmt = select(User).where(User.email == token_data.email)
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
+    if user is None:
+        stmt_ci = select(User).where(func.lower(User.email) == token_data.email)
+        user = (await db.execute(stmt_ci)).scalars().first()
     
     if user is None:
         raise credentials_exception

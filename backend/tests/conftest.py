@@ -196,6 +196,11 @@ async def clean_test_ledger():
         auth_login_limiter,
         auth_account_login_limiter,
         auth_register_limiter,
+        auth_verify_limiter,
+        auth_resend_verification_limiter,
+        auth_forgot_password_limiter,
+        auth_reset_password_limiter,
+        auth_account_action_limiter,
         api_chat_limiter,
     )
     for limiter in (
@@ -203,6 +208,11 @@ async def clean_test_ledger():
         auth_login_limiter,
         auth_account_login_limiter,
         auth_register_limiter,
+        auth_verify_limiter,
+        auth_resend_verification_limiter,
+        auth_forgot_password_limiter,
+        auth_reset_password_limiter,
+        auth_account_action_limiter,
         api_chat_limiter,
     ):
         limiter.history.clear()
