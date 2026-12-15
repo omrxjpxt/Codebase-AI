@@ -23,7 +23,7 @@ const REPO_STATUSES = [
     desc: "Archive or GitHub clone is being extracted and parsed into files and code chunks.",
   },
   {
-    name: "Ingested (completed)",
+    name: "Ingested",
     desc: "Files and chunks are saved, so File Explorer, lexical search, AST impact, PR blast radius, policies, and architecture comparison all work. Vector embeddings have not generated yet.",
   },
   {
@@ -494,13 +494,13 @@ export default function DocsPage() {
                     <li>
                       <strong className="text-[var(--primary-text)]">Re-index Confirmation Guard:</strong> Re-indexing
                       up to <strong>150 chunks</strong> runs immediately; repositories above 150 chunks (up to the{" "}
-                      <code>5,000</code>-chunk run limit) require explicit confirmation (<code>confirm=true</code>).
+                      <code>500</code>-chunk run limit) require explicit confirmation (<code>confirm=true</code>).
                     </li>
                     <li>
                       <strong className="text-[var(--primary-text)]">Emergency Kill Switch:</strong> When{" "}
                       <code>AI_SPENDING_KILL_SWITCH</code> is enabled, paid embedding and Gemini generation requests
                       fail closed with HTTP <code>503</code>. Repositories stay safely in{" "}
-                      <strong>Ingested</strong> (<code>completed</code>) state, and all deterministic features
+                      <strong>Ingested</strong> (<code>ingested</code>) state, and all deterministic features
                       (File Explorer, lexical search, AST Impact Analysis, Change-Set Blast Radius, Pull Requests,
                       Review Policies, and Architecture Comparison) remain available.
                     </li>
