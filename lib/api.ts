@@ -1,25 +1,142 @@
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+export const PUBLIC_AUTH_ROUTES = [
+  "/",
+  "/login",
+  "/signup",
+  "/docs",
+  "/privacy",
+  "/terms",
+  "/forgot-password",
+  "/verify-email",
+  "/auth/link-account",
+];
+
 export class ApiError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  isNetworkError: boolean;
+  constructor(message: string, status?: number, isNetworkError = false) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.isNetworkError = isNetworkError;
   }
+}
+
+export interface FetchApiOptions extends RequestInit {
+  silent?: boolean;
+}
+
+export function getUtf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+export function getCsrfToken(): string | null {
+  if (typeof document === "undefined") return null;
+  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/);
+  return match && match[1] ? decodeURIComponent(match[1]) : null;
+}
+
+export function clearLegacyAuthToken(): void {
+  if (typeof window !== "undefined") {
+    try {
+      localStorage.removeItem("token");
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+}
+
+export function isPublicAuthRoute(pathname: string): boolean {
+  return PUBLIC_AUTH_ROUTES.includes(pathname) || pathname.startsWith("/auth/");
+}
+
+export function getAuthHeaders(
+  extraHeaders: Record<string, string> = {},
+  includeContentTypeJson = true
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...extraHeaders,
+  };
+
+  const csrfToken = getCsrfToken();
+  if (csrfToken) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
+
+  if (!headers["X-Request-ID"]) {
+    headers["X-Request-ID"] =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  }
+
+  if (includeContentTypeJson && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  return headers;
 }
 
 export interface User {
   id: string;
   email: string;
+  name?: string | null;
+  is_verified?: boolean;
+  is_superuser?: boolean;
+  auth_provider?: string;
+  has_github_token?: boolean;
   created_at: string;
+}
+
+export interface RegisterResponse extends User {
+  verification_required: boolean;
+  message: string;
+}
+
+export interface BudgetSummary {
+  daily_spend_usd?: number;
+  daily_limit_usd?: number;
+  monthly_spend_usd?: number;
+  monthly_limit_usd?: number;
+  user_daily_spend_usd?: number;
+  user_daily_limit_usd?: number;
+  kill_switch_active?: boolean;
+  emergency_kill_switch?: boolean;
+  alert_tier?: string;
+  [key: string]: any;
+}
+
+export interface BudgetPricing {
+  provider: string;
+  active_models: {
+    chat: string;
+    embedding: string;
+  };
+  pricing: Record<
+    string,
+    {
+      input_cost_per_million_usd: number;
+      output_cost_per_million_usd: number;
+      pricing_version?: string;
+      currency: string;
+    }
+  >;
+  limits: {
+    daily_budget_usd: number;
+    monthly_budget_usd: number;
+    user_daily_budget_usd: number;
+    max_request_cost_usd: number;
+    max_free_reindex_chunks: number;
+    max_indexing_chunks_per_run: number;
+  };
 }
 
 export interface Repository {
   id: string;
   user_id: string;
   name: string;
-  status: string; // "pending", "processing", "completed", "indexing", "partially_indexed", "indexed", "failed"
+  status: string; // "pending", "processing", "ingested", "completed", "indexing", "partially_indexed", "indexed", "failed"
   error_message?: string;
   summary?: string | null;
   upload_date: string;
@@ -94,72 +211,212 @@ export interface ChatMessageType {
   sources?: any[];
 }
 
-export async function fetchApi(endpoint: string, options: RequestInit = {}) {
-  const token = typeof window !== 'undefined' ? localStorage.getItem("token") : null;
-  
-  const headers: Record<string, string> = {
-    ...((options.headers as Record<string, string>) || {}),
-  };
-
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-
-  // Read csrf_token cookie if available for state-changing CSRF protection (Task 4)
-  if (typeof document !== 'undefined') {
-    const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/);
-    if (match && match[1]) {
-      headers["X-CSRF-Token"] = decodeURIComponent(match[1]);
-    }
-  }
-
-  // Attach correlation ID (X-Request-ID) for end-to-end request tracing and security audit logging
-  if (!headers["X-Request-ID"]) {
-    headers["X-Request-ID"] = typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-  }
-
-  // Set default content type if not FormData
-  if (!(options.body instanceof FormData) && !headers["Content-Type"]) {
-    headers["Content-Type"] = "application/json";
-  }
+export async function fetchApi(endpoint: string, options: FetchApiOptions = {}) {
+  const { silent = false, ...fetchOptions } = options;
+  const headers = getAuthHeaders(
+    (fetchOptions.headers as Record<string, string>) || {},
+    !(fetchOptions.body instanceof FormData) && !(fetchOptions.body instanceof URLSearchParams)
+  );
 
   try {
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-      ...options,
+      ...fetchOptions,
       headers,
       credentials: "include",
     });
 
     if (!response.ok) {
-      if (response.status === 401) {
-        if (typeof window !== 'undefined' && !['/login', '/signup', '/'].includes(window.location.pathname)) {
-            localStorage.removeItem("token");
-            window.location.href = "/login";
+      if (response.status === 401 && !silent) {
+        if (typeof window !== "undefined" && !isPublicAuthRoute(window.location.pathname)) {
+          clearLegacyAuthToken();
+          window.location.replace("/login");
         }
       }
-      
+
       const errorData = await response.json().catch(() => ({}));
-      const detailStr = errorData.detail 
-        ? (typeof errorData.detail === 'string' ? errorData.detail : JSON.stringify(errorData.detail))
+      const detailStr = errorData.detail
+        ? typeof errorData.detail === "string"
+          ? errorData.detail
+          : JSON.stringify(errorData.detail)
         : `API Error: ${response.status}`;
       throw new ApiError(detailStr, response.status);
     }
 
-    // Some endpoints might return 204 No Content
     if (response.status === 204) {
-        return null;
+      return null;
     }
 
     return await response.json();
   } catch (error: any) {
-    // Only log actual unexpected errors, avoid logging expected 401s which trigger Next.js error overlays in dev
-    if (!(error instanceof ApiError && error.status === 401)) {
+    if (error instanceof TypeError) {
+      // Network/connection failure: wrap cleanly and never trigger Next.js console.error overlay
+      throw new ApiError("Cannot connect to server. Please ensure the backend is running.", 0, true);
+    }
+    if (!silent && !(error instanceof ApiError && (error.status === 401 || error.isNetworkError))) {
       console.error(`API Request failed for ${endpoint}:`, error);
     }
     throw error;
   }
+}
+
+export async function probeAuthMe(): Promise<User | null> {
+  clearLegacyAuthToken();
+  try {
+    return await fetchApi("/auth/me", { silent: true });
+  } catch (error: any) {
+    if (error instanceof ApiError && error.status === 401) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+export async function registerUser(payload: {
+  email: string;
+  password: string;
+  name?: string;
+}): Promise<RegisterResponse> {
+  return await fetchApi("/auth/register", {
+    method: "POST",
+    silent: true,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function loginUser(payload: {
+  email: string;
+  password: string;
+  remember_me?: boolean;
+}): Promise<{ access_token?: string; token_type?: string }> {
+  clearLegacyAuthToken();
+  const formData = new URLSearchParams();
+  formData.append("username", payload.email);
+  formData.append("password", payload.password);
+  if (payload.remember_me !== undefined) {
+    formData.append("remember_me", payload.remember_me ? "true" : "false");
+  }
+
+  return await fetchApi("/auth/login", {
+    method: "POST",
+    silent: true,
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: formData,
+  });
+}
+
+export async function logoutUser(): Promise<void> {
+  try {
+    await fetchApi("/auth/logout", { method: "POST", silent: true });
+  } finally {
+    clearLegacyAuthToken();
+  }
+}
+
+export async function verifyEmail(token: string): Promise<{ message?: string; detail?: string }> {
+  return await fetchApi("/auth/verify-email", {
+    method: "POST",
+    silent: true,
+    body: JSON.stringify({ token }),
+  });
+}
+
+export async function resendVerification(email: string): Promise<{ message?: string; detail?: string }> {
+  return await fetchApi("/auth/resend-verification", {
+    method: "POST",
+    silent: true,
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function forgotPassword(email: string): Promise<{ message?: string; detail?: string }> {
+  return await fetchApi("/auth/forgot-password", {
+    method: "POST",
+    silent: true,
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function resetPassword(
+  token: string,
+  newPassword: string
+): Promise<{ message?: string; detail?: string }> {
+  return await fetchApi("/auth/reset-password", {
+    method: "POST",
+    silent: true,
+    body: JSON.stringify({ token, new_password: newPassword }),
+  });
+}
+
+export async function updateUserProfile(payload: { name: string }): Promise<User> {
+  return await fetchApi("/auth/me", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ message?: string; detail?: string }> {
+  return await fetchApi("/auth/change-password", {
+    method: "POST",
+    silent: true,
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  });
+}
+
+export async function getChallengeStatus(): Promise<{ status: string; email: string }> {
+  return await fetchApi("/auth/challenge-status", {
+    method: "GET",
+    silent: true,
+  });
+}
+
+export async function confirmAccountLink(
+  password: string,
+  challengeToken?: string
+): Promise<{ access_token?: string; token_type?: string }> {
+  clearLegacyAuthToken();
+  return await fetchApi("/auth/confirm-link", {
+    method: "POST",
+    silent: true,
+    body: JSON.stringify({
+      password,
+      ...(challengeToken ? { challenge_token: challengeToken } : {}),
+    }),
+  });
+}
+
+export async function getGithubTokenStatus(): Promise<{ configured: boolean; has_token?: boolean }> {
+  return await fetchApi("/auth/github-token", { method: "GET", silent: true });
+}
+
+export async function saveGithubToken(
+  token: string
+): Promise<{ message: string; has_token: boolean; configured?: boolean }> {
+  return await fetchApi("/auth/github-token", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export async function deleteGithubToken(): Promise<{ message?: string; configured?: boolean; has_token?: boolean }> {
+  return await fetchApi("/auth/github-token", {
+    method: "DELETE",
+  });
+}
+
+export async function getBudgetSummary(): Promise<BudgetSummary> {
+  return await fetchApi("/budget/summary", { method: "GET", silent: true });
+}
+
+export async function getBudgetPricing(): Promise<BudgetPricing> {
+  return await fetchApi("/budget/pricing", { method: "GET", silent: true });
 }
 
 export async function askRepositoryQuestion(id: string, question: string): Promise<{ answer: string; sources?: any[] }> {
@@ -173,9 +430,46 @@ export async function getRepository(id: string): Promise<RepositoryDetail> {
   return await fetchApi(`/repositories/${id}`);
 }
 
-export async function reindexRepository(id: string): Promise<Repository> {
-  return await fetchApi(`/repositories/${id}/reindex`, {
+export async function reindexRepository(id: string, confirm = false): Promise<Repository> {
+  const query = confirm ? "?confirm=true" : "";
+  return await fetchApi(`/repositories/${id}/reindex${query}`, {
     method: "POST",
+  });
+}
+
+export async function generateRepositorySummary(id: string): Promise<Repository> {
+  return await fetchApi(`/repositories/${id}/generate-summary`, {
+    method: "POST",
+  });
+}
+
+export async function importGithubRepository(
+  githubUrl: string,
+  githubToken?: string
+): Promise<Repository> {
+  const headers: Record<string, string> = {};
+  if (githubToken) {
+    headers["X-GitHub-Token"] = githubToken;
+  }
+  return await fetchApi("/repositories/github-import", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ github_url: githubUrl }),
+  });
+}
+
+export async function importRepositoryAtCommit(
+  payload: { github_url: string; commit_sha: string; name?: string },
+  githubToken?: string
+): Promise<Repository> {
+  const headers: Record<string, string> = {};
+  if (githubToken) {
+    headers["X-GitHub-Token"] = githubToken;
+  }
+  return await fetchApi("/repositories/import-commit", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
   });
 }
 
@@ -306,7 +600,7 @@ export interface ChangeSetSummary {
   transitive_dependents_count: number;
   total_blast_radius: number;
   suggested_tests_count: number;
-  unresolved_count: number;
+  max_depth_reached: number;
 }
 
 export interface ChangedFileDetail {
@@ -381,7 +675,11 @@ export interface AiChangeSetExplanation {
   }>;
   verification_checklist: string[];
   is_fallback?: boolean;
-  validation_status?: "validated" | "fallback_validation_failed" | "fallback_gemini_unavailable";
+  validation_status?:
+    | "validated"
+    | "fallback_validation_failed"
+    | "fallback_gemini_unavailable"
+    | "fallback_kill_switch_active";
   validation_notes?: string | null;
 }
 
@@ -442,7 +740,12 @@ export interface PullRequestAnalysisMetadata {
   head_ref: string;
   head_sha: string;
   snapshot_sha?: string | null;
-  snapshot_consistency_status: "verified_match" | "commit_mismatch" | "unknown_baseline";
+  snapshot_consistency_status:
+    | "verified_match"
+    | "partial_baseline"
+    | "commit_mismatch"
+    | "unknown_baseline"
+    | "content_mismatch";
   is_consistent: boolean;
   consistency_warning?: string | null;
   analysis_completeness: "complete" | "partial";
@@ -643,20 +946,24 @@ export interface PolicyEvaluationRuleResult {
   severity: PolicySeverity;
   is_enabled: boolean;
   outcome: PolicyOutcome;
-  threshold_or_condition: Record<string, any>;
+  configured_condition: string;
   observed_value?: any;
   explanation: string;
-  evidence: Array<Record<string, any>>;
+  actual_evidence: string[];
   recommended_action?: string | null;
 }
 
 export interface PolicyEvaluationSummary {
+  total_policies_count?: number;
   total_policies: number;
+  enabled_policies_count?: number;
+  disabled_policies_count?: number;
   evaluated_count: number;
   passed_count: number;
   triggered_count: number;
   unevaluable_count: number;
   disabled_count: number;
+  highest_triggered_severity?: string | null;
   has_blocking_violations: boolean;
 }
 
@@ -713,7 +1020,7 @@ export async function updateRepositoryPolicy(
 export async function deleteRepositoryPolicy(
   repositoryId: string,
   policyId: string
-): Promise<{ success: boolean; deleted_policy_id: string }> {
+): Promise<{ detail: string }> {
   return await fetchApi(`/repositories/${repositoryId}/policies/${policyId}`, {
     method: "DELETE",
   });
