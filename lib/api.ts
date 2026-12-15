@@ -94,17 +94,26 @@ export interface RegisterResponse extends User {
   message: string;
 }
 
+export interface BudgetBucket {
+  spent_usd: number;
+  budget_usd: number;
+  remaining_usd: number;
+  usage_percent: number;
+}
+
 export interface BudgetSummary {
-  daily_spend_usd?: number;
-  daily_limit_usd?: number;
-  monthly_spend_usd?: number;
-  monthly_limit_usd?: number;
-  user_daily_spend_usd?: number;
-  user_daily_limit_usd?: number;
+  daily?: BudgetBucket;
+  monthly?: BudgetBucket;
+  user_daily?: BudgetBucket;
+  uncertain_reservations?: {
+    count: number;
+    retained_cost_usd: number;
+    policy: string;
+  };
   kill_switch_active?: boolean;
-  emergency_kill_switch?: boolean;
+  kill_switch_status?: string;
   alert_tier?: string;
-  [key: string]: any;
+  disclaimer?: string;
 }
 
 export interface BudgetPricing {

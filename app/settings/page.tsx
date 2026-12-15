@@ -252,9 +252,7 @@ export default function SettingsPage() {
 
   const activeChatModel = budgetPricing?.active_models?.chat || "gemini-3.8-flash";
   const activeEmbedModel = budgetPricing?.active_models?.embedding || "gemini-embedding-2";
-  const killSwitchActive = Boolean(
-    budgetSummary?.kill_switch_active ?? budgetSummary?.emergency_kill_switch
-  );
+  const killSwitchActive = Boolean(budgetSummary?.kill_switch_active);
 
   return (
     <div className="flex min-h-screen bg-[var(--background)] text-[var(--primary-text)]">
@@ -603,9 +601,9 @@ export default function SettingsPage() {
                         Your Daily Spend
                       </p>
                       <p className="text-[15px] font-mono font-semibold text-[var(--primary-text)] mt-1">
-                        ${Number(budgetSummary.user_daily_spend_usd ?? 0).toFixed(4)} / $
+                        ${Number(budgetSummary.user_daily?.spent_usd ?? 0).toFixed(4)} / $
                         {Number(
-                          budgetSummary.user_daily_limit_usd ??
+                          budgetSummary.user_daily?.budget_usd ??
                             budgetPricing?.limits?.user_daily_budget_usd ??
                             2.0
                         ).toFixed(2)}
@@ -616,9 +614,9 @@ export default function SettingsPage() {
                         Platform Daily Spend
                       </p>
                       <p className="text-[15px] font-mono font-semibold text-[var(--primary-text)] mt-1">
-                        ${Number(budgetSummary.daily_spend_usd ?? 0).toFixed(4)} / $
+                        ${Number(budgetSummary.daily?.spent_usd ?? 0).toFixed(4)} / $
                         {Number(
-                          budgetSummary.daily_limit_usd ??
+                          budgetSummary.daily?.budget_usd ??
                             budgetPricing?.limits?.daily_budget_usd ??
                             10.0
                         ).toFixed(2)}
@@ -629,9 +627,9 @@ export default function SettingsPage() {
                         Monthly Spend
                       </p>
                       <p className="text-[15px] font-mono font-semibold text-[var(--primary-text)] mt-1">
-                        ${Number(budgetSummary.monthly_spend_usd ?? 0).toFixed(4)} / $
+                        ${Number(budgetSummary.monthly?.spent_usd ?? 0).toFixed(4)} / $
                         {Number(
-                          budgetSummary.monthly_limit_usd ??
+                          budgetSummary.monthly?.budget_usd ??
                             budgetPricing?.limits?.monthly_budget_usd ??
                             50.0
                         ).toFixed(2)}
