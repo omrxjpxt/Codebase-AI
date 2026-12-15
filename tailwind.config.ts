@@ -2,26 +2,39 @@
 module.exports = {
   darkMode: ["class"],
   content: [
-    "./pages/**/*.{ts,tsx}",
     "./components/**/*.{ts,tsx}",
     "./app/**/*.{ts,tsx}",
-    "./src/**/*.{ts,tsx}",
   ],
   theme: {
     extend: {
       colors: {
         background: "var(--background)",
         surface: "var(--surface)",
+        "surface-hover": "var(--surface-hover)",
+        "bg-translucent": "var(--bg-translucent)",
         border: "var(--border)",
         "primary-text": "var(--primary-text)",
         "secondary-text": "var(--secondary-text)",
         "muted-text": "var(--muted-text)",
         accent: "var(--primary-text)",
+        "btn-primary-bg": "var(--btn-primary-bg)",
+        "btn-primary-text": "var(--btn-primary-text)",
+        "btn-primary-hover": "var(--btn-primary-hover)",
+        "logo-bg": "var(--logo-bg)",
+        "logo-fill": "var(--logo-fill)",
       },
       fontFamily: {
-        sans: ["Inter", "system-ui", "sans-serif"],
-        geist: ["var(--font-geist-sans)", "sans-serif"],
-        mono: ["var(--font-geist-mono)", "monospace"],
+        sans: ["var(--font-inter)", "system-ui", "sans-serif"],
+        mono: [
+          "ui-monospace",
+          "SFMono-Regular",
+          "Menlo",
+          "Monaco",
+          "Consolas",
+          "Liberation Mono",
+          "Courier New",
+          "monospace",
+        ],
       },
       borderRadius: {
         DEFAULT: "12px",
