@@ -179,7 +179,9 @@ def default_test_settings(monkeypatch):
     Ensures unit/mock tests execute simulated operations unless explicitly testing
     circuit-breaker / kill-switch behavior. Effective runtime (.env) defaults to True.
     """
+    monkeypatch.delenv("DEV_AUTO_VERIFY_USERS", raising=False)
     monkeypatch.setattr(settings, "AI_SPENDING_KILL_SWITCH", False)
+    monkeypatch.setattr(settings, "DEV_AUTO_VERIFY_USERS", False)
     from app.services.gemini_service import gemini_service
     gemini_service._client = None
 

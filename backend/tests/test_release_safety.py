@@ -25,12 +25,14 @@ def _get_ephemeral_test_key() -> str:
 def test_production_config_validation_success():
     """Validates that a correctly configured production environment passes validation."""
     valid_settings = Settings(
+        _env_file=None,
         DATABASE_URL="postgresql+asyncpg://app_prod_user:StrongPassword987!@db-prod.internal:5432/codebase_prod",
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
         CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
         CORS_ORIGINS="https://codebase.ai,https://app.codebase.ai",
         ENVIRONMENT="production",
-        POSTGRES_SSL_MODE="verify-full"
+        POSTGRES_SSL_MODE="verify-full",
+        AI_SPENDING_KILL_SWITCH=True,
     )
     # Should not raise any exception
     validate_production_configuration(valid_settings)
@@ -40,6 +42,7 @@ def test_production_config_rejects_weak_jwt_secret():
     """Validates that weak or short JWT_SECRET values are rejected in production."""
     # Too short
     short_settings = Settings(
+        _env_file=None,
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET="short_secret",
         CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
@@ -50,6 +53,7 @@ def test_production_config_rejects_weak_jwt_secret():
 
     # Insecure placeholder
     placeholder_settings = Settings(
+        _env_file=None,
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET="your_super_secure_random_string",
         CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
@@ -63,6 +67,7 @@ def test_production_config_rejects_identical_keys():
     """Validates that CREDENTIAL_ENCRYPTION_KEY cannot be identical to JWT_SECRET."""
     shared_key = _get_ephemeral_test_key()
     bad_settings = Settings(
+        _env_file=None,
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET=shared_key,
         CREDENTIAL_ENCRYPTION_KEY=shared_key,
@@ -75,6 +80,7 @@ def test_production_config_rejects_identical_keys():
 def test_production_config_rejects_missing_encryption_key():
     """Validates that CREDENTIAL_ENCRYPTION_KEY is strictly required in production."""
     bad_settings = Settings(
+        _env_file=None,
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
         CREDENTIAL_ENCRYPTION_KEY="",
@@ -87,6 +93,7 @@ def test_production_config_rejects_missing_encryption_key():
 def test_production_config_rejects_wildcard_cors():
     """Validates that wildcard CORS is prohibited in production when credentials are enabled."""
     bad_settings = Settings(
+        _env_file=None,
         DATABASE_URL="postgresql+asyncpg://app_user:pwd@db.internal:5432/db",
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
         CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),
@@ -100,6 +107,7 @@ def test_production_config_rejects_wildcard_cors():
 def test_production_config_rejects_default_db_url():
     """Validates that default local credentials in DATABASE_URL are rejected in production."""
     bad_settings = Settings(
+        _env_file=None,
         DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost/codebase_ai",
         JWT_SECRET="a_very_strong_production_jwt_secret_with_more_than_32_characters",
         CREDENTIAL_ENCRYPTION_KEY=_get_ephemeral_test_key(),

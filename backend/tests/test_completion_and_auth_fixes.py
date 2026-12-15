@@ -613,6 +613,10 @@ async def test_kill_switch_ingestion_stays_ingested_and_chat_avoids_orphan_messa
     repo_id = uuid.UUID(repo_data["id"])
     assert repo_data["name"] == "demo-app"
     assert repo_data["status"] == "ingested"
+    assert repo_data["file_count"] == 1
+    assert repo_data["chunk_count"] >= 1
+    assert repo_data["indexed_chunk_count"] == 0
+    assert repo_data["is_indexed"] is False
 
     try:
         # 3. File explorer, search, and AST impact analysis all work on 'ingested' repo
@@ -629,9 +633,22 @@ async def test_kill_switch_ingestion_stays_ingested_and_chat_avoids_orphan_messa
         assert impact_res.json()["ai_explanation"] is None
         assert any("kill switch" in lim.lower() for lim in impact_res.json()["limitations"])
 
-        # 4. /generate-summary returns crisp 503 when kill switch is active
+        # 4. /generate-summary returns crisp 503 when kill switch is active,
+        # and returns full counts when kill switch is inactive & API key configured
         sum_res = await client.post(f"/repositories/{repo_id}/generate-summary", headers=auth_headers_a)
         assert sum_res.status_code == 503
+
+        monkeypatch.setattr(settings, "AI_SPENDING_KILL_SWITCH", False)
+        monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+        with patch("app.services.repository_service.generate_repository_summary", new_callable=AsyncMock):
+            sum_ok = await client.post(f"/repositories/{repo_id}/generate-summary", headers=auth_headers_a)
+        assert sum_ok.status_code == 200
+        sum_json = sum_ok.json()
+        assert sum_json["file_count"] == 1
+        assert sum_json["chunk_count"] >= 1
+        assert sum_json["indexed_chunk_count"] == 0
+        assert sum_json["is_indexed"] is False
+        monkeypatch.setattr(settings, "AI_SPENDING_KILL_SWITCH", True)
 
         # 5. /ask returns crisp 503 (not 400 'failed')
         ask_res = await client.post(

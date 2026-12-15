@@ -70,6 +70,13 @@ def _serialize_repository(repo: Repository, readiness: dict, file_count: int) ->
     }
 
 
+async def _load_and_serialize_repository(db: AsyncSession, repo: Repository) -> dict:
+    readiness = await get_repository_readiness(db, repo)
+    file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
+    file_count = (await db.execute(file_count_stmt)).scalar() or 0
+    return _serialize_repository(repo, readiness, file_count)
+
+
 @router.post("/upload", response_model=RepositoryResponse, status_code=status.HTTP_201_CREATED)
 async def upload_repository(
     file: UploadFile = File(...),
@@ -117,7 +124,7 @@ async def upload_repository(
         # Process and store
         try:
             repo = await process_and_store_repository(db, current_user.id, repo_name, temp_path)
-            return repo
+            return await _load_and_serialize_repository(db, repo)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
@@ -161,7 +168,7 @@ async def import_github_repository(
                 github_url=canonical_url,
                 commit_sha=commit_sha,
             )
-            return repo
+            return await _load_and_serialize_repository(db, repo)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
@@ -441,7 +448,7 @@ async def generate_repository_summary_endpoint(
     from app.services.repository_service import generate_repository_summary
     schedule_background_task(generate_repository_summary(repo.id, user_id=current_user.id))
 
-    return repo
+    return await _load_and_serialize_repository(db, repo)
 
 
 @router.post("/{id}/ask", response_model=AskResponse)
