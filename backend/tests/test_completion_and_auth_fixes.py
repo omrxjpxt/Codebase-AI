@@ -24,6 +24,7 @@ from app.core.rate_limiter import DistributedRateLimiter
 from app.main import app
 from app.models.budget import ApiUsageLedger
 from app.models.chat import ChatSession, Message
+from app.models.chunk import Chunk
 from app.models.file import File
 from app.models.oauth import OAuthLinkChallenge
 from app.models.policy import RepositoryPolicy
@@ -906,3 +907,156 @@ async def test_delete_me_succeeds_even_with_finalized_ledger_records(db_session)
     await db_session.execute(text("SELECT set_config('app.allow_test_ledger_cleanup', 'on', true)"))
     await db_session.execute(delete(ApiUsageLedger).where(ApiUsageLedger.id == lid))
     await db_session.commit()
+
+
+# ---------------------------------------------------------------------------
+# 9. Global Search Join Fix, Tenant RLS Isolation & Superuser Verification Guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_global_search_returns_all_resource_types_and_enforces_tenant_isolation(
+    client, test_user_a, auth_headers_a, test_user_b, auth_headers_b, db_session
+):
+    repo_a_id = uuid.uuid4()
+    repo_b_id = uuid.uuid4()
+    file_a_id = uuid.uuid4()
+    file_b_id = uuid.uuid4()
+
+    repo_a = Repository(id=repo_a_id, user_id=test_user_a.id, name="alpha-search-repo", status="ingested")
+    repo_b = Repository(id=repo_b_id, user_id=test_user_b.id, name="beta-search-repo", status="ingested")
+    db_session.add_all([repo_a, repo_b])
+    await db_session.flush()
+
+    file_a = File(
+        id=file_a_id,
+        repository_id=repo_a_id,
+        path="src/alpha_search_file.py",
+        language="Python",
+        size=42,
+        content="def alpha_search_fn():\n    return 'alpha_secret'\n",
+    )
+    file_b = File(
+        id=file_b_id,
+        repository_id=repo_b_id,
+        path="src/beta_search_file.py",
+        language="Python",
+        size=40,
+        content="def beta_search_fn():\n    return 'beta_secret'\n",
+    )
+    db_session.add_all([file_a, file_b])
+    await db_session.flush()
+
+    chunk_a = Chunk(
+        id=uuid.uuid4(),
+        repository_id=repo_a_id,
+        file_id=file_a_id,
+        content="def alpha_search_fn():\n    return 'alpha_secret'\n",
+        metadata_={"chunk_index": 0, "path": "src/alpha_search_file.py"},
+    )
+    chunk_b = Chunk(
+        id=uuid.uuid4(),
+        repository_id=repo_b_id,
+        file_id=file_b_id,
+        content="def beta_search_fn():\n    return 'beta_secret'\n",
+        metadata_={"chunk_index": 0, "path": "src/beta_search_file.py"},
+    )
+    chat_a = ChatSession(
+        id=uuid.uuid4(),
+        user_id=test_user_a.id,
+        repository_id=repo_a_id,
+        title="Alpha Search Chat",
+    )
+    chat_b = ChatSession(
+        id=uuid.uuid4(),
+        user_id=test_user_b.id,
+        repository_id=repo_b_id,
+        title="Beta Search Chat",
+    )
+    db_session.add_all([chunk_a, chunk_b, chat_a, chat_b])
+    await db_session.commit()
+
+    try:
+        # 1. User A gets matching repo, file, chunk, and chat with HTTP 200 + CORS headers
+        res_a = await client.get(
+            "/search?q=alpha",
+            headers={**auth_headers_a, "Origin": "http://localhost:3000"},
+        )
+        assert res_a.status_code == 200
+        assert res_a.headers.get("access-control-allow-origin") == "http://localhost:3000"
+        data_a = res_a.json()
+        assert [r["name"] for r in data_a["repositories"]] == ["alpha-search-repo"]
+        assert len(data_a["files"]) == 1
+        assert data_a["files"][0]["path"] == "src/alpha_search_file.py"
+        assert data_a["files"][0]["repository_name"] == "alpha-search-repo"
+        assert len(data_a["chunks"]) == 1
+        assert "alpha_search_fn" in data_a["chunks"][0]["content_preview"]
+        assert data_a["chunks"][0]["path"] == "src/alpha_search_file.py"
+        assert data_a["chunks"][0]["repository_name"] == "alpha-search-repo"
+        assert len(data_a["chats"]) == 1
+        assert data_a["chats"][0]["title"] == "Alpha Search Chat"
+        assert data_a["chats"][0]["repository_name"] == "alpha-search-repo"
+
+        # 2. User B (who owns repos so all 4 queries execute under RLS) sees ZERO of User A's data
+        res_b_cross = await client.get("/search?q=alpha", headers=auth_headers_b)
+        assert res_b_cross.status_code == 200
+        data_b_cross = res_b_cross.json()
+        assert data_b_cross == {"repositories": [], "files": [], "chunks": [], "chats": []}
+
+        # 3. User B sees ONLY User B's own resources
+        res_b_own = await client.get("/search?q=beta", headers=auth_headers_b)
+        assert res_b_own.status_code == 200
+        data_b_own = res_b_own.json()
+        assert [r["name"] for r in data_b_own["repositories"]] == ["beta-search-repo"]
+        assert [f["path"] for f in data_b_own["files"]] == ["src/beta_search_file.py"]
+        assert len(data_b_own["chunks"]) == 1
+        assert "beta_search_fn" in data_b_own["chunks"][0]["content_preview"]
+        assert [c["title"] for c in data_b_own["chats"]] == ["Beta Search Chat"]
+
+        # 4. Short query, LIKE wildcards, and NUL byte handled safely without 500
+        short_res = await client.get("/search?q=a", headers=auth_headers_a)
+        assert short_res.status_code == 200
+        assert short_res.json() == {"repositories": [], "files": [], "chunks": [], "chats": []}
+
+        wildcard_res = await client.get("/search?q=%25%25", headers=auth_headers_a)
+        assert wildcard_res.status_code == 200
+        assert wildcard_res.json() == {"repositories": [], "files": [], "chunks": [], "chats": []}
+
+        nul_res = await client.get(
+            "/search?q=foo%00bar",
+            headers={**auth_headers_a, "Origin": "http://localhost:3000"},
+        )
+        assert nul_res.status_code == 400
+        assert nul_res.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    finally:
+        await db_session.execute(delete(Repository).where(Repository.id.in_([repo_a_id, repo_b_id])))
+        await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_create_superuser_rejects_unverified_account_even_with_confirm_approval(db_session):
+    from scripts.create_superuser import promote_superuser
+
+    uid = uuid.uuid4()
+    email = f"unverified_cli_{uid.hex[:8]}@test.local"
+    db_session.add(
+        User(
+            id=uid,
+            email=email,
+            password_hash=get_password_hash("StrongPassword123!"),
+            is_verified=False,
+            is_superuser=False,
+        )
+    )
+    await db_session.commit()
+
+    try:
+        promoted = await promote_superuser(email, confirm_approval=True)
+        assert promoted is False
+
+        db_session.expire_all()
+        refreshed = (await db_session.execute(select(User).where(User.id == uid))).scalar_one()
+        assert refreshed.is_superuser is False
+    finally:
+        await db_session.execute(delete(User).where(User.id == uid))
+        await db_session.commit()

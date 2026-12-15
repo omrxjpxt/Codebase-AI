@@ -512,11 +512,15 @@ async def test_failure_before_dispatch_releases_reservation_at_zero_cost(db_sess
     """
     pre_spend = (await BudgetService.get_current_spending())["daily_spend"]
 
-    with patch.object(
-        gemini_service,
-        "_generate_content_raw",
-        side_effect=ValueError("Invalid input structure before dispatch")
-    ):
+    mock_client = MagicMock()
+    mock_client.aio.models.count_tokens = AsyncMock(return_value=MagicMock(total_tokens=25))
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client), \
+         patch.object(
+             gemini_service,
+             "_generate_content_raw",
+             side_effect=ValueError("Invalid input structure before dispatch")
+         ):
         with pytest.raises(HTTPException) as exc_info:
             await gemini_service.generate_content(
                 contents="test query",
@@ -552,11 +556,15 @@ async def test_confirmed_non_billable_provider_error_releases_reservation(db_ses
 
     pre_spend = (await BudgetService.get_current_spending())["daily_spend"]
 
-    with patch.object(
-        gemini_service,
-        "_generate_content_raw",
-        side_effect=APIError(400, "INVALID_ARGUMENT: Bad token sequence")
-    ):
+    mock_client = MagicMock()
+    mock_client.aio.models.count_tokens = AsyncMock(return_value=MagicMock(total_tokens=25))
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client), \
+         patch.object(
+             gemini_service,
+             "_generate_content_raw",
+             side_effect=APIError(400, "INVALID_ARGUMENT: Bad token sequence")
+         ):
         with pytest.raises(HTTPException) as exc_info:
             await gemini_service.generate_content(
                 contents="test invalid query",
@@ -590,11 +598,15 @@ async def test_timeout_with_unknown_provider_outcome_retains_estimated_cost(db_s
     """
     import httpx
 
-    with patch.object(
-        gemini_service,
-        "_generate_content_raw",
-        side_effect=httpx.ReadTimeout("Remote connection timed out after 30s")
-    ):
+    mock_client = MagicMock()
+    mock_client.aio.models.count_tokens = AsyncMock(return_value=MagicMock(total_tokens=25))
+
+    with patch.object(gemini_service, "_get_client", return_value=mock_client), \
+         patch.object(
+             gemini_service,
+             "_generate_content_raw",
+             side_effect=httpx.ReadTimeout("Remote connection timed out after 30s")
+         ):
         with pytest.raises(HTTPException) as exc_info:
             await gemini_service.generate_content(
                 contents="large query triggering timeout",

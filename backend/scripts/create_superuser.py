@@ -58,6 +58,11 @@ async def promote_superuser(email: str, confirm_approval: bool = False) -> bool:
                 logger.error("Promotion requires an existing, pre-registered account.")
                 return False
 
+            if not getattr(user, "is_verified", False):
+                logger.error(f"Account promotion failed: Account '{normalized_email}' is not verified.")
+                logger.error("Promotion requires an existing, verified account.")
+                return False
+
             if getattr(user, "is_superuser", False):
                 logger.info(f"Account '{normalized_email}' is already an administrator. No changes applied.")
                 return True
