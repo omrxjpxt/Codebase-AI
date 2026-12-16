@@ -10,7 +10,7 @@ Security fixes and hardening patches are actively maintained on the current rele
 
 | Branch / Release | Supported | Notes |
 | :--- | :---: | :--- |
-| `security/dependency-remediation` | Yes | Active Release Candidate branch (RC code verified at `a619ac5` above pre-push `bcf2a1b`; merges `origin/main` `f9aa22a` via `628cda0`; Alembic head `d4e5f6a7b8c9`, Python `3.11` CI Postgres RLS gate) |
+| `security/dependency-remediation` | Yes | Active Release Candidate branch (RC code verified at `ae2c162` above pre-push `bcf2a1b` via `a77f711`..`a619ac5`, `683af44`, and `ae2c162`; merges `origin/main` `f9aa22a` via `628cda0`; Alembic head `d4e5f6a7b8c9`, Python `3.11.9` local venv, Docker & CI Postgres RLS gate) |
 | `security/remediation-wave-3` | Critical only | Maintained historical security wave baseline (`d0d777c`) |
 | `main` (`v0.9.0-rc1`) / `origin/main` | No | Local `main` frozen at `e37b415` (untouched); remote `origin/main` at `f9aa22a` (`Update project title in README.md`, untouched on `origin` and merged into `security/dependency-remediation` via `628cda0`) |
 

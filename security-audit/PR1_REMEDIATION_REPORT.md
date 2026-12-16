@@ -8,7 +8,7 @@
 **Frozen Local Baseline (`main`):** `e37b415f8b4cb8e4396806265840be496a901317` (`v0.9.0-rc1`, 1 commit behind `origin/main`, untouched)  
 **Initial PR Merge Commit:** `628cda05f5ac07ad5a01daef9d4dac5846968590` (parents `2b0df83` and `f9aa22a`)  
 **PR #1 Remediation Commit (Pre-Push `origin/security/dependency-remediation`):** `bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0`  
-**Current RC Code Baseline (Above `bcf2a1b`):** `a619ac5a9831f1f161cca502a4b76570a7c40ea1` (`a77f711` -> `4a7ea51` -> `569180d` -> `361b7a5` -> `808ccab` -> `688f139` -> `6402a81` -> `a619ac5`)  
+**Current RC Code Baseline (Above `bcf2a1b`):** `ae2c162026def9db9fc7b18b429ffb16c9a2efb0` (`a77f711` -> `4a7ea51` -> `569180d` -> `361b7a5` -> `808ccab` -> `688f139` -> `6402a81` -> `a619ac5` -> `683af44` -> `ae2c162`)  
 **Execution Branch:** `security/dependency-remediation`  
 **Runtime Configuration:** `AI_SPENDING_KILL_SWITCH=true`  
 
@@ -20,7 +20,7 @@ Following an independent security review of Pull Request #1, four core issues we
 
 ### 1.1 Issue 1: Repository Hygiene & Tracked Environment Artifacts
 - **Observation:** Reviewers flagged historical inclusion of `backend/venv/` and potential environment caches in repository history.
-- **Root Cause & Verification:** In early commits on `main`, `backend/venv` was accidentally tracked. In commit `939f699` of the remediation branch, virtualenv tracking was removed. An exhaustive `git ls-files` audit confirms zero `backend/venv/`, `node_modules/`, `.next/`, `__pycache__/`, `.pyc`, or `.so` binary artifacts remain tracked in the active tree (`205` tracked files at `bcf2a1b`; `216` tracked files at `a619ac5`).
+- **Root Cause & Verification:** In early commits on `main`, `backend/venv` was accidentally tracked. In commit `939f699` of the remediation branch, virtualenv tracking was removed. An exhaustive `git ls-files` audit confirms zero `backend/venv/`, `node_modules/`, `.next/`, `__pycache__/`, `.pyc`, or `.so` binary artifacts remain tracked in the active tree (`205` tracked files at `bcf2a1b`; `216` tracked files at `a619ac5`–`c5b5b51`).
 - **Remediation:** Verified `.gitignore` and `.dockerignore` coverage. Developer local environments are preserved on disk without git tracking.
 
 ### 1.2 Issue 2: PostgreSQL RLS Setting Discrepancy & Role Security
@@ -62,8 +62,8 @@ Following an independent security review of Pull Request #1, four core issues we
 | `README.md` | Docs | Reconciled RLS setting name to `app.current_user_id` and clarified evaluation status. |
 | `docs/architecture/README.md` | Docs | Reconciled RLS setting name to `app.current_user_id` and `app.is_superuser`. |
 | `SECURITY.md` | Docs | Reconciled RLS setting name to `app.current_user_id`. |
-| `RELEASE_READINESS.md` | Docs | Updated test counts (`391` passing at `bcf2a1b`; later reconciled to `410` passing, Alembic head `d4e5f6a7b8c9`, and Python `3.11` CI at `a619ac5`) and RLS setting names. |
-| `FINAL_REPOSITORY_RELEASE_REPORT.md` | Docs | Reconciled RLS setting name and updated test/lineage metrics (later reconciled through `a619ac5`). |
+| `RELEASE_READINESS.md` | Docs | Updated test counts (`391` passing at `bcf2a1b`; later reconciled to `410` passing on Python `3.11.9`, Alembic head `d4e5f6a7b8c9`, Docker/Mailpit & CI through `ae2c162`) and RLS setting names. |
+| `FINAL_REPOSITORY_RELEASE_REPORT.md` | Docs | Reconciled RLS setting name and updated test/lineage metrics (later reconciled through `ae2c162`). |
 | `security-audit/PR1_REMEDIATION_REPORT.md` | Audit (New) | Comprehensive independent review remediation report. |
 
 ---
@@ -74,13 +74,13 @@ Following an independent security review of Pull Request #1, four core issues we
 | :--- | :---: | :---: | :---: | :---: | :--- | :---: |
 | `python-jose` | `3.5.0` | `PYSEC-2026-4298` | Algorithm confusion / ECDSA timing side-channel | **Zero Runtime Exposure** | `settings.JWT_ALGORITHM` is hardcoded to `HS256`. All JWT decodes strictly enforce `algorithms=[settings.JWT_ALGORITHM]`. ECDSA curves are never signed or verified. | Q1 2027 (Evaluate migration to PyJWT) |
 | `ecdsa` | `0.19.2` | `PYSEC-2026-1325` | Minerva timing attack during curve point multiplication | **Zero Runtime Exposure** | Transitive dependency of `python-jose[cryptography]`. CodeBase AI uses pure HMAC-SHA256 (`hashlib.sha256`); ECDSA signing routines are unreachable. | Q1 2027 |
-| `dnspython` | `>=2.9.2` (Py `>=3.11`) / `2.8.0` (Py `3.10`) | `CVE-2026-114605` / `CVE-2026-128089` | Resolver / wire parser flaws | **Remediated in Python 3.11 CI & Docker; Zero Runtime Exposure on Py 3.10** | Commit `a619ac5` upgraded CI and `backend/Dockerfile` (`python:3.11-slim`) to Python `3.11` and pinned `dnspython>=2.9.2; python_version >= "3.11"` (resolving `2.9.2` cleanly with 0 advisories). Legacy Python `3.10` local venvs retain `2.8.0` until upgraded to Python `3.11`, with `email-validator` used for syntax checks only. | Remediated on Py `3.11` (`a619ac5`) |
+| `dnspython` | `2.9.2` (`Python >=3.11`) | `CVE-2026-114605` / `CVE-2026-128089` | Resolver / wire parser flaws | **Remediated across Python 3.11.9 Local Venv, CI & Docker** | Commit `a619ac5` upgraded CI and `backend/Dockerfile` (`python:3.11-slim`) to Python `3.11` and pinned `dnspython>=2.9.2; python_version >= "3.11"`; during `683af44`, local `backend/venv` was recreated on Python `3.11.9` with `dnspython 2.9.2` (and `filelock 4.6.1`) clean (`0` fixable advisories in requirements and full site-packages `pip-audit`). | Remediated (`a619ac5` / `683af44`) |
 
 ---
 
 ## 4. Verification Gate Results (PR #1 Baseline at `bcf2a1b`, Nov 7, 2026)
 
-All automated quality and security checks passed at PR #1 baseline `bcf2a1b` prior to subsequent RC work (`a77f711`–`a619ac5`; see Section 6 for reconciled RC results):
+All automated quality and security checks passed at PR #1 baseline `bcf2a1b` prior to subsequent RC work (`a77f711`–`ae2c162`; see Section 6 for reconciled RC results):
 
 ```
 ================================================================================
@@ -141,12 +141,14 @@ VERIFICATION SUMMARY
 
 ---
 
-## 6. Post-PR #1 Release-Candidate Reconciliation Addendum (`bcf2a1b` $\rightarrow$ `a619ac5`, Dec 15–16, 2026)
+## 6. Post-PR #1 Release-Candidate Reconciliation Addendum (`bcf2a1b` $\rightarrow$ `ae2c162`, Dec 15–16, 2026)
 
-Following PR #1 remediation commit `bcf2a1b`, 8 verified Release Candidate commits landed on `security/dependency-remediation` (prior to documentation reconciliation):
-- **RC Parent Chain Above `bcf2a1b`:** `a77f711` $\rightarrow$ `4a7ea51` $\rightarrow$ `569180d` $\rightarrow$ `361b7a5` $\rightarrow$ `808ccab` $\rightarrow$ `688f139` $\rightarrow$ `6402a81` $\rightarrow$ `a619ac5` (plus doc reconciliation commit atop `a619ac5`).
+Following PR #1 remediation commit `bcf2a1b`, 10 verified Release Candidate code commits landed on `security/dependency-remediation` (prior to documentation reconciliation `c5b5b51` and final release docs sync):
+- **RC Parent Chain Above `bcf2a1b`:** `a77f711` $\rightarrow$ `4a7ea51` $\rightarrow$ `569180d` $\rightarrow$ `361b7a5` $\rightarrow$ `808ccab` $\rightarrow$ `688f139` $\rightarrow$ `6402a81` $\rightarrow$ `a619ac5` $\rightarrow$ `683af44` $\rightarrow$ `ae2c162` $\rightarrow$ `c5b5b51` (plus final release docs sync commit atop `c5b5b51`).
+- **Python 3.11 Runtime, `semver` & Local Venv (`683af44`):** Fixed `CostCalculationResult` unhashable `Cost("0")` dataclass defaults in `backend/app/core/budget_config.py` using `field(default_factory=...)`, applied safe `npm audit fix` bumping `semver` (`6.3.1 -> 6.3.2`, `7.8.5 -> 7.8.6`) without `--force`, and recreated local `backend/venv` on Python `3.11.9` (`dnspython 2.9.2` and `filelock 4.6.1` clean).
+- **Docker Compose & Mailpit E2E (`ae2c162`):** Set `PYTHONUSERBASE=/home/appuser/.local` in `backend/Dockerfile`, rebuilt `codebaseai-backend:latest` (`Python 3.11.18`, `Node v20.19.2`, `uid=10001(appuser)`), and verified full Docker Compose startup, 17 migrations (`bed1659d7368 -> d4e5f6a7b8c9`), `codebase_app_role` RLS, production TLS fail-closed validation, Playwright Chrome connectivity against containerized backend, and live Mailpit verification + password-reset email delivery (`AI_SPENDING_KILL_SWITCH=true`).
 - **Alembic Schema Head (`569180d`):** Advanced from `c3d4e5f6a7b8` to `d4e5f6a7b8c9` (`d4e5f6a7b8c9_add_user_profile_tokens_and_ledger_fix.py`), with `alembic check` reporting `"No new upgrade operations detected."`
-- **Backend Pytest Suite (`a619ac5`):** **`410 passed in 114.36s`** (`0 skipped`, `0 failed`, `0 errors` on live local `codebase_ai` DB; `409 passed, 1 skipped` on clean CI DB `codebase_ai_test` where `test_architecture_comparison.py:503` skips absent sample repos).
+- **Backend Pytest Suite (`683af44` / Python `3.11.9` `backend/venv`):** **`410 passed, 0 skipped, 0 failed`** (`68.57s` `-q` / `70.62s` `-rs --tb=short`, `AI_SPENDING_KILL_SWITCH=true`, `GEMINI_API_KEY=""`; `409 passed, 1 skipped` on clean CI DB `codebase_ai_test` where `test_architecture_comparison.py:503` skips absent sample repos).
 - **CI PostgreSQL RLS & Security Gate (`.github/workflows/ci-tests.yml`):** Added `backend-postgres-isolation` (`pgvector/pgvector:pg15`, Python `3.11`, `codebase_owner` for migrations, non-superuser `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE LOGIN` `codebase_app_role` for runtime/tests, JUnit XML gate enforcing **`113 passed, 0 skipped, 0 failed, 0 errors`** across all 8 PostgreSQL RLS/security suites) and `frontend-checks`.
-- **Frontend & Browser E2E (`6402a81` / `a619ac5`):** `npx tsc --noEmit` (`0` errors), `npm run lint` (`0` warnings/errors), `npm run build` (`Next.js 15.5.29`, `17/17` routes including `/icon.svg`), and Playwright E2E `10/10` pass.
-- **Dependency & Secret Audits (`a619ac5`):** `npm audit` and `npm audit --omit=dev` (`0` vulnerabilities); Python `3.11` `pip-audit -r backend/requirements.txt --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325` (`No known vulnerabilities found, 3 ignored`, with `dnspython>=2.9.2` cleanly resolved on Python `>=3.11`); `bash .githooks/pre-commit`, `gitleaks dir --verbose --no-banner .`, and `python3 scripts/secret_scan.py --check-repo` clean (`0` leaks).
+- **Frontend & Browser E2E (`6402a81` / `a619ac5` / `683af44` / `ae2c162`):** `npx tsc --noEmit` (`0` errors), `npm run lint` (`0` warnings/errors), `npm run build` (`Next.js 15.5.29`, `17/17` routes including `/icon.svg`), Playwright E2E `10/10` pass (`a619ac5`), and containerized Next.js + Playwright Chrome E2E pass (`ae2c162`).
+- **Dependency & Secret Audits (`683af44` / `ae2c162`):** `npm audit` and `npm audit --omit=dev` (`0` vulnerabilities); Python `3.11.9` `pip-audit -r backend/requirements.txt` and full site-packages `pip-audit` (`0` fixable advisories; `3` unpatched upstream advisories in `2` packages `python-jose 3.5.0` `PYSEC-2026-4298` and `ecdsa 0.19.2` `PYSEC-2026-1325` x2, mitigated and ignored in CI; `dnspython 2.9.2` and `filelock 4.6.1` clean); `bash .githooks/pre-commit`, `gitleaks dir --verbose --no-banner .`, and `python3 scripts/secret_scan.py --check-repo` clean (`0` leaks).
