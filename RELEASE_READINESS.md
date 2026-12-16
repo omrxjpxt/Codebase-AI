@@ -1,14 +1,15 @@
 # CodeBase AI — Release Readiness, Security & Operational Safety Audit
 
-**Date of Audit:** November 6, 2026  
-**Audit Scope:** Final Frozen Release Candidate — Post Waves 1, 2, 3, 3.1, 4 & Final Dependency Remediation  
-**Target Integration Branch:** `security/dependency-remediation` (HEAD `6453818`, derived from `security/remediation-wave-3`)  
-**Frozen Baseline:** `main` at `e37b415` (`v0.9.0-rc1`)  
-**Alembic Migration Head:** `c3d4e5f6a7b8` (`c3d4e5f6a7b8_wave3_hardening_audit_and_rate_limits.py`)  
-**Test Suite Status:** 397 total tests passing (377 backend unit/integration tests + 20 Wave 4 adversarial penetration tests; 100% pass rate)  
-**Frontend Status:** Next.js 15.3.3 production build clean (11/11 routes), TypeScript 0 errors, ESLint 0 errors  
-**Dependency Audit Status:** npm audit: 0 advisories; pip-audit: 0 patched advisories (3 documented unpatched upstream with active architectural mitigations)  
-**Secret Scanning Status:** Gitleaks commit & directory scan clean (0 leaks); `secret_scan.py` clean (0 leaks)  
+**Date of Audit:** December 16, 2026 (Reconciled RC Verification; initial Wave 4 baseline November 6, 2026)  
+**Audit Scope:** Reconciled Release Candidate — Waves 1, 2, 3, 3.1, 4, PR #1 Review Remediation (`bcf2a1b`), and RC Verification & CI Hardening (`a77f711`–`a619ac5`)  
+**Target Integration Branch:** `security/dependency-remediation` (RC code verified at `a619ac5`, 8 commits ahead of pre-push `origin/security/dependency-remediation` `bcf2a1b`; originally branched from `security/remediation-wave-3` `d0d777c` with `origin/main` `f9aa22a` merged via `628cda0`)  
+**Frozen Local Baseline (`main`):** `e37b415f8b4cb8e4396806265840be496a901317` (`v0.9.0-rc1`, untouched)  
+**Remote `origin/main` (`origin/HEAD`):** `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (`Update project title in README.md`, 1 commit ahead of local `main`, untouched on `origin` and merged into `security/dependency-remediation` via `628cda0`)  
+**Alembic Migration Head:** `d4e5f6a7b8c9` (`d4e5f6a7b8c9_add_user_profile_tokens_and_ledger_fix.py`, revising `c3d4e5f6a7b8`)  
+**Test Suite Status:** `410 passed in 114.36s` (`0 skipped`, `0 failed`, `0 errors` on live local `codebase_ai` DB; `409 passed, 1 skipped` on clean CI DB `codebase_ai_test` where `test_architecture_comparison.py:503` skips absent sample repos); `113 passed, 0 skipped` enforced across all 8 PostgreSQL RLS/security suites in `.github/workflows/ci-tests.yml` (Python `3.11`, `pgvector/pgvector:pg15`)  
+**Frontend Status:** Next.js `15.5.29` production build clean (`17/17` routes including `/icon.svg`), TypeScript `0` errors, ESLint `0` errors / `0` warnings; Playwright E2E `10/10` pass  
+**Dependency Audit Status:** `npm audit` and `npm audit --omit=dev`: `0` vulnerabilities; Python `3.11` CI/Docker `pip-audit -r backend/requirements.txt --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325`: `0` non-ignored vulnerabilities (`3` ignored unpatched upstream in `python-jose 3.5.0` and `ecdsa 0.19.2`; `dnspython>=2.9.2` cleanly resolved on Python `>=3.11`)  
+**Secret Scanning Status:** `bash .githooks/pre-commit`, `gitleaks dir --verbose --no-banner .`, and `python3 scripts/secret_scan.py --check-repo` clean (`0` leaks)  
 
 ---
 
@@ -22,27 +23,27 @@ Every operational component is evaluated according to the four formal audit stat
 
 | Component / Operational Area | Audit Status | Evidence & Notes |
 | :--- | :---: | :--- |
-| **PostgreSQL Row-Level Security (RLS)** | `VERIFIED` | `FORCE ROW LEVEL SECURITY` active across all tenant tables (`repositories`, `files`, `chunks`, `chat_sessions`, `messages`, `policies`, `change_sets`, `architecture_comparisons`). Connection pool tenant context is bound per-checkout via `SELECT set_config('app.current_user_id', :uid, true)` and wiped on release. Zero cross-tenant data leakage proven under concurrency and adversarial penetration testing (`test_wave4_penetration_suite.py`, `test_csrf_and_rls_remediation.py`). |
-| **Database Role Separation & Non-Superuser Execution** | `VERIFIED` | Application executes runtime queries under unprivileged role `codebase_app_role` (`NOBYPASSRLS`, `NOSUPERUSER`). Table ownership and DDL privileges are reserved strictly for the migration/admin role (`postgres`). |
-| **PostgreSQL TLS Enforcement & Hostname Verification** | `VERIFIED` | Staging and production configurations strictly enforce TLS certificate verification and hostname matching (`sslmode=verify-full`). Rejects untrusted certificates, hostname mismatches, and downgrade attempts without logging certificate material or credentials. Explicit development exception allows local testing. |
+| **PostgreSQL Row-Level Security (RLS)** | `VERIFIED` | `FORCE ROW LEVEL SECURITY` active across all 7 tenant tables (`repositories`, `files`, `chunks`, `chat_sessions`, `messages`, `repository_policies`, `api_usage_ledger`). Connection pool tenant context is bound per-checkout via `SELECT set_config('app.current_user_id', :uid, true), set_config('app.is_superuser', :is_super, true)` and wiped on release. Zero cross-tenant data leakage proven under concurrency and adversarial penetration testing (`test_wave4_penetration_suite.py`, `test_csrf_and_rls_remediation.py`, `test_completion_and_auth_fixes.py`, plus CI zero-skip gate in `.github/workflows/ci-tests.yml`). |
+| **Database Role Separation & Non-Superuser Execution** | `VERIFIED` | Application executes runtime queries under unprivileged role `codebase_app_role` (`NOBYPASSRLS`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`). Table ownership and DDL privileges are reserved strictly for the migration/owner role (`postgres` / `omgangwar` locally; `codebase_owner` in CI `.github/workflows/ci-tests.yml`). |
+| **PostgreSQL TLS Enforcement & Hostname Verification** | `VERIFIED` | Staging and production configurations strictly enforce `POSTGRES_SSL_MODE=verify-full` with CA validation (`POSTGRES_CA_CERT_PATH`). Rejects untrusted certificates, hostname mismatches, and downgrade attempts without logging certificate material or credentials. Explicit development exception allows local testing. |
 | **Connection Pool Resilience & 503 Retry-After** | `VERIFIED` | SQLAlchemy `AsyncAdaptedQueuePool` exhaustion returns HTTP 503 Service Unavailable with a standards-compliant `Retry-After: 5` header, preventing application crashes under severe database connection saturation. |
-| **Distributed Rate Limiting (Account & IP)** | `VERIFIED` | Token-bucket rate limiter backed by PostgreSQL (`rate_limit_buckets`). Proven across independent operating system processes and application restarts. Authentication endpoints enforce dual-key limits (IP + SHA-256 hashed account identifier) preventing credential stuffing while protecting user privacy. |
-| **Tamper-Evident Append-Only Audit Logging** | `VERIFIED` | Security-critical events (auth, credentials, budget caps, policy updates) emit structured records to `audit_logs` with actor attribution, client IP, and status. Table is protected by PostgreSQL trigger `trg_audit_logs_append_only` preventing modification or deletion by the application role. |
-| **Financial Ledger Immutability & Advisory Locks** | `VERIFIED` | `api_usage_ledger` protected by trigger `trg_api_usage_ledger_immutable`. Distributed transaction-scoped advisory locking (`pg_advisory_xact_lock`) eliminates multi-worker race conditions. Atomic state transitions (`reserved` $\rightarrow$ `dispatching` $\rightarrow$ `completed` / `uncertain`). |
+| **Distributed Rate Limiting (Account & IP)** | `VERIFIED` | Sliding-window rate limiter backed by PostgreSQL (`rate_limit_events`). Proven across independent operating system processes and application restarts. Authentication endpoints enforce dual-key limits (IP + keyed `HMAC-SHA256` account identifier via `compute_account_rate_limit_key`) preventing credential stuffing while protecting user privacy. |
+| **Tamper-Evident Append-Only Audit Logging** | `VERIFIED` | Security-critical events (auth, credentials, budget caps, policy updates) emit structured records to `security_audit_logs` with actor attribution, client IP, and status. Table is protected by PostgreSQL trigger `trg_protect_security_audit_logs` preventing modification or deletion by the application role. |
+| **Financial Ledger Immutability & Advisory Locks** | `VERIFIED` | `api_usage_ledger` protected by trigger `trg_protect_api_usage_ledger` (hardened in migration `d4e5f6a7b8c9` with NULL-safe `IS DISTINCT FROM`). Distributed transaction-scoped advisory locking (`pg_advisory_xact_lock`) eliminates multi-worker race conditions. Atomic state transitions (`reserved` $\rightarrow$ `dispatching` $\rightarrow$ `completed` / `uncertain`). |
 | **Authoritative Token Preflight & Budget Enforcement** | `VERIFIED` | Authoritative preflight token counting via Google GenAI REST `count_tokens` required prior to billable provider dispatch (`generate_content`, `stream_generate_content`, `embed_content`, batch embeddings). Bounded by daily ($10), monthly ($50), and per-user ($2) hard spending caps. Missing preflight fails closed with HTTP 503. |
 | **AI Spending Kill-Switch** | `VERIFIED` | `AI_SPENDING_KILL_SWITCH=true` continuously active in runtime configuration. Halts all provider dispatches with HTTP 503 before opening remote network connections. |
 | **Crash-Safe Dispatch Recovery** | `VERIFIED` | `BudgetService.recover_stale_dispatches()` runs at startup and periodically every 60s with 300s TTL. Recovers stale dispatches to `uncertain` with advisory try-locking without releasing reservations to $0.00. Late completions reconcile authoritatively. |
 | **Zero-Trust Credential Encryption & Rotation** | `VERIFIED` | User GitHub PATs encrypted using Fernet (AES-128-CBC + HMAC-SHA256) with PBKDF2 (100,000 rounds). Dual-key fallback supports zero-downtime key rotation via `CREDENTIAL_ENCRYPTION_KEY` and `OLD_CREDENTIAL_ENCRYPTION_KEY`. |
 | **Log Sanitization & Secret Scrubbing** | `VERIFIED` | JSON logging formatters automatically redact GitHub PATs (`ghp_*`, `gho_*`, `github_pat_*`), Fernet ciphertext (`enc:v1:*`), Bearer tokens, DB credentials, and Google API keys. |
-| **Archive Security & Zip-Slip Protection** | `VERIFIED` | Ingestion rejects Zip-Slip path traversal, symlinks, device files, archives $>200$ MB, and extracted data $>500$ MB. |
-| **Database Migrations (Alembic Head)** | `VERIFIED` | Head `c3d4e5f6a7b8` applied. `alembic check` reports zero unmigrated schema drift. |
-| **Frontend Production Build & Security Headers** | `VERIFIED` | Next.js 15.3.3 builds cleanly (`npm run build`, 11/11 routes). Zero secrets leaked in client bundle. Strict CSP, HSTS, X-Content-Type-Options, X-Frame-Options headers active in `next.config.ts`. TypeScript 0 errors, ESLint 0 errors. |
-| **Adversarial Penetration Testing (Wave 4)** | `VERIFIED` | 20 comprehensive penetration test scenarios across 7 threat domains passing 100% in `backend/tests/test_wave4_penetration_suite.py`. |
-| **Supply Chain & Dependency Security** | `VERIFIED` | npm audit reports 0 advisories. pip-audit reports 0 patched vulnerabilities (3 unpatched upstream packages documented with active mitigations). |
-| **Secret Scanning & Git Hygiene** | `VERIFIED` | Gitleaks commit history and directory scan clean (0 leaks). Repository scanner `scripts/secret_scan.py` clean (0 leaks). Tracked `.pyc` files eliminated from git. |
+| **Archive Security & Zip-Slip Protection** | `VERIFIED` | Ingestion rejects Zip-Slip path traversal, symlinks, device files, archives $>200$ MB (`MAX_UPLOAD_SIZE_MB`), individual files $>25$ MB, $>5,000$ files, and extracted data $>250$ MB. |
+| **Database Migrations (Alembic Head)** | `VERIFIED` | Head `d4e5f6a7b8c9` applied. `alembic check` reports zero unmigrated schema drift. |
+| **Frontend Production Build & Security Headers** | `VERIFIED` | Next.js `15.5.29` builds cleanly (`npm run build`, `17/17` routes including `/icon.svg`). Zero secrets leaked in client bundle. `next.config.ts` disables `poweredByHeader` and image optimization (`images: { unoptimized: true }`); strict CSP, HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` headers are enforced in `backend/app/middleware/security_headers.py`. TypeScript `0` errors, ESLint `0` warnings/errors. |
+| **Adversarial Penetration & PostgreSQL RLS Suites** | `VERIFIED` | `20` Wave 4 penetration scenarios in `backend/tests/test_wave4_penetration_suite.py` and `113` tests across all 8 PostgreSQL RLS/security suites enforced at `0` skips in `.github/workflows/ci-tests.yml`. |
+| **Supply Chain & Dependency Security** | `VERIFIED` | `npm audit` and `npm audit --omit=dev` report `0` vulnerabilities (remediated `cross-spawn` `7.1.2` & `dompurify` `3.5.1`). Python `3.11` CI/Docker `pip-audit` reports `0` non-ignored vulnerabilities (`dnspython>=2.9.2` resolves cleanly on Python `>=3.11`; `3` unpatched upstream advisories in `python-jose`/`ecdsa` mitigated via `HS256` pinning). |
+| **Secret Scanning & Git Hygiene** | `VERIFIED` | Gitleaks directory scan and `scripts/secret_scan.py --check-repo` clean (`0` leaks). Pre-commit hook `.githooks/pre-commit` passes; tracked `.pyc` and `backend/venv` artifacts eliminated from git. |
 | **Database Backup & Disaster Restore** | `PARTIALLY VERIFIED` | Documented and locally verified with `pg_dump` and `pg_restore` on isolated test database with RLS and index verification. Automated cloud backup orchestration pending cloud platform deployment. |
 | **Live Multi-Node Cluster Orchestration** | `NOT TESTED` | Kubernetes ingress and multi-region read replica tests require live staging cluster. |
-| **Automated CI/CD Release Actions** | `BLOCKED` | Automated GitHub Actions deployment workflows and release tags are intentionally disabled pending production authorization. |
+| **Automated CI Verification & CD Release Actions** | `PARTIALLY VERIFIED` | Automated CI test and security workflows (`.github/workflows/ci-tests.yml`, `.github/workflows/security-scan.yml`) enforce Python `3.11` Postgres RLS isolation, `alembic check`, `tsc`/`lint`/`build`, `gitleaks`, `pip-audit`, and `npm audit`; automated CD deployment and release-tag workflows remain intentionally disabled pending production authorization. |
 
 ---
 
@@ -51,11 +52,13 @@ Every operational component is evaluated according to the four formal audit stat
 | Variable | Required | Description & Security Constraint | Example / Format |
 | :--- | :---: | :--- | :--- |
 | `ENVIRONMENT` | Yes | Must be set to `production` or `staging`. Enforces strict TLS and budget validation. | `production` |
-| `DATABASE_URL` | Yes | Async PostgreSQL connection string. Must use unprivileged role (`codebase_app_role`). | `postgresql+asyncpg://<db_host>:5432/codebase_db (with codebase_app_role credentials)` |
-| `DATABASE_SSL_CERT_PATH` | Yes (Prod) | Path to trusted CA certificate bundle for server verification. | `/etc/ssl/certs/db-ca.crt` |
+| `DATABASE_URL` | Yes | Async PostgreSQL connection string. Must use unprivileged role (`codebase_app_role`). | `postgresql+asyncpg://<db_host>:5432/codebase_ai` (with `codebase_app_role` credentials) |
+| `MIGRATION_DATABASE_URL` | Yes (Migrations) | Administrative/owner PostgreSQL connection string for `alembic upgrade head` & DDL. | `postgresql+asyncpg://<db_host>:5432/codebase_ai` (owner role) |
+| `POSTGRES_SSL_MODE` | Yes (Prod/Staging) | PostgreSQL TLS verification mode. `verify-full` is mandatory in staging and production (`validate_production_configuration()`). | `verify-full` |
+| `POSTGRES_CA_CERT_PATH` | Recommended / If Custom CA | Path to trusted CA certificate bundle for PostgreSQL server verification (validated to exist when set). | `/etc/ssl/certs/db-ca.crt` |
 | `JWT_SECRET` | Yes | High-entropy secret for signing session JWTs ($\ge 32$ characters). | 32+ character random string |
 | `JWT_ALGORITHM` | Yes | Algorithm for token signing. Defaults to `HS256`. | `HS256` |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | Yes | Lifetime of session access tokens. Recommended: 60 minutes. | `60` |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Yes | Lifetime of session access tokens (`1440` default in `config.py`; `60` recommended in `.env.example`). | `60` |
 | `CREDENTIAL_ENCRYPTION_KEY` | Yes | Primary Fernet key for encrypting GitHub tokens. **MUST NOT equal `JWT_SECRET`.** | 44-char base64 string (`Fernet.generate_key()`) |
 | `OLD_CREDENTIAL_ENCRYPTION_KEY` | Optional | Secondary key during zero-downtime key rotation windows. | 44-char base64 string |
 | `CORS_ORIGINS` | Yes | Comma-delimited list of authorized frontend origins. **Wildcard `*` is strictly prohibited in production.** | `https://codebase.ai,https://app.codebase.ai` |
@@ -65,6 +68,10 @@ Every operational component is evaluated according to the four formal audit stat
 | `GITHUB_REDIRECT_URI` | Optional | OAuth callback URL matching GitHub Developer Settings. | `https://api.codebase.ai/auth/github/callback` |
 | `GEMINI_API_KEY` | Yes | Google Gemini API key for embeddings and Q&A inference. | Server-side secret |
 | `AI_SPENDING_KILL_SWITCH` | Required | Master circuit breaker. Defaults to `true` (fail-safe). | `true` |
+| `DEV_AUTO_VERIFY_USERS` | Yes (Prod: `false`) | Dev-only signup auto-verification flag; must be `false` in `production`, `staging`, and `audit`. | `false` |
+| `SMTP_HOST` | Optional | SMTP server hostname for email verification and password reset emails. | `smtp.example.com` |
+| `SMTP_PORT` | Optional | SMTP server port (defaults to `1025`; TLS configurable via `SMTP_USE_TLS`). | `587` |
+| `SMTP_FROM` | Optional | Sender address for verification and reset emails. | `no-reply@codebase-ai.local` |
 | `DAILY_AI_BUDGET_USD` | Yes (Prod) | Project-wide daily spending budget cap in USD. | `10.00` |
 | `MONTHLY_AI_BUDGET_USD` | Yes (Prod) | Project-wide monthly spending budget cap in USD. | `50.00` |
 | `USER_DAILY_AI_BUDGET_USD` | Yes (Prod) | Per-user daily spending quota in USD. | `2.00` |
@@ -90,7 +97,7 @@ cd backend
 # 3. Verify current revision
 cd backend
 ./venv/bin/alembic current
-# Output must show: c3d4e5f6a7b8 (head)
+# Output must show: d4e5f6a7b8c9 (head)
 
 # 4. Verify no pending schema drift
 ./venv/bin/alembic check
@@ -126,7 +133,7 @@ alembic upgrade head
 ### 3.4 Alembic Down-Migration Limitations & Safe Rollback
 
 > [!WARNING]
-> Certain database hardening migrations introduced in Waves 2 and 3—specifically `FORCE ROW LEVEL SECURITY`, custom table ownership reassignment to `codebase_app_role`, and immutable database triggers on `api_usage_ledger` and `audit_logs`—cannot be automatically downgraded by an unprivileged application role.
+> Certain database hardening migrations introduced in Waves 2 and 3—specifically `FORCE ROW LEVEL SECURITY`, custom table ownership, and immutable database triggers on `api_usage_ledger` and `security_audit_logs`—cannot be automatically downgraded by an unprivileged application role.
 >
 > In the event of a rollback:
 > 1. Administrative / superuser credentials (`postgres`) are strictly required.
@@ -164,35 +171,36 @@ To rotate `CREDENTIAL_ENCRYPTION_KEY` with zero downtime:
 | Resource / Vector | Configured Limit | Mechanism & Protection |
 | :--- | :--- | :--- |
 | **Archive File Size** | 200 MB | Rejected at HTTP boundary with `413 Request Entity Too Large`. Chunked streaming prevents disk saturation. |
-| **Uncompressed Extraction** | 500 MB total | Zip-bomb safeguard: extraction truncates if total uncompressed bytes exceed 500 MB. |
-| **Archive File Count** | 10,000 files | Prevents inode exhaustion. |
+| **Uncompressed Extraction** | 250 MB total | Zip-bomb safeguard (`MAX_TOTAL_UNCOMPRESSED_BYTES`): extraction truncates if total uncompressed bytes exceed 250 MB (25 MB per file; `MAX_DECOMPRESSION_RATIO = 100`). |
+| **Archive File Count** | 5,000 files | Prevents inode exhaustion (`MAX_TOTAL_FILES = 5000`; `MAX_NESTING_DEPTH = 10`). |
 | **Zip-Slip Traversal** | Canonical path check | Absolute paths, `../`, and symlinks are rejected via `is_safe_zip_path` and `is_zip_symlink`. |
 | **Unified Diff Payload** | 500 KB | Reject pull request or manual diffs larger than 500 KB to avoid AST engine timeouts. |
 | **Change-Set Changed Files** | 50 files | Limits downstream dependency expansion to bounded blast radius. |
-| **Gemini Batch Embeddings** | 15 chunks / batch | Paced with 4-second delays to honor API quotas; automatic vector deduplication across identical content. |
-| **Gemini API Backoff** | Exponential (15s–75s) | Up to 10 retry attempts with Tenacity on 429 and 5xx transient provider errors. |
+| **Gemini Batch Embeddings** | 15 chunks / batch | Paced with 4-second delays to honor API quotas; bounded to `MAX_INDEXING_CHUNKS_PER_RUN = 500`; automatic vector deduplication across identical content. |
+| **Gemini API Backoff** | Exponential (15s–75s) | Up to 10 retry attempts with Tenacity on transient provider errors (embedding batches). |
 | **Concurrent Indexing Guard** | Single active indexer | Reindexing an actively processing repository returns `409 Conflict`. |
 | **Readiness Check Timeout** | 3.0 seconds | Prevents container orchestrator thread starvation during database network partitions. |
-| **Connection Pool Timeout** | 5.0 seconds | Fast failover returning HTTP 503 with `Retry-After: 5` on pool saturation. |
+| **Connection Pool Timeout** | 30 seconds (`DB_POOL_TIMEOUT`) | Fast failover returning HTTP 503 with `Retry-After: 5` on `AsyncAdaptedQueuePool` `TimeoutError`. |
 
 ---
 
-## 6. Verification Audit Summary (Final Release Candidate)
+## 6. Verification Audit Summary (Reconciled Release Candidate `a619ac5`)
 
-- **Total Test Suites Passing:** **397 / 397 tests (100%)**
-  - Backend unit and integration suite: **377 passing** in 91.12s across 25 test modules.
-  - Wave 4 independent adversarial penetration suite: **20 passing** in 1.13s across 7 threat domains.
-- **Alembic Migration Verification:** Migration head `c3d4e5f6a7b8`, zero schema drift (`alembic check`).
-- **Frontend Compilation:** TypeScript validation clean (`tsc --noEmit`, 0 errors).
-- **Frontend Code Quality:** ESLint zero errors (`npm run lint`).
-- **Production Build:** Next.js 15.3.3 production build succeeded for all 11 static and dynamic routes (`npm run build`, compiled in 2.6s).
+- **Total Backend Test Suite:** **410 / 410 passed** in 114.36s (`0 skipped`, `0 failed`, `0 errors` on live local `codebase_ai` DB; `409 passed, 1 skipped` on clean CI DB `codebase_ai_test` where `test_architecture_comparison.py:503` skips absent sample repos).
+  - Historical Wave 4 baseline (`6453818`): 377 unit/integration + 20 Wave 4 adversarial = 397 passing tests.
+  - CI PostgreSQL RLS & Security Isolation gate (`.github/workflows/ci-tests.yml`, Python `3.11`, `pgvector/pgvector:pg15`, unprivileged `codebase_app_role`): **113 passed, 0 skipped, 0 failed, 0 errors** across all 8 security/RLS test modules enforced via JUnit XML.
+- **Alembic Migration Verification:** Migration head `d4e5f6a7b8c9` (`d4e5f6a7b8c9_add_user_profile_tokens_and_ledger_fix.py`), zero schema drift (`alembic check`).
+- **Frontend Compilation:** TypeScript validation clean (`npx tsc --noEmit`, 0 errors).
+- **Frontend Code Quality:** ESLint zero errors and zero warnings (`npm run lint`).
+- **Production Build:** Next.js `15.5.29` production build succeeded across all `17/17` routes including `/icon.svg` (`npm run build`).
+- **Playwright Browser E2E Re-Verification (`a619ac5`):** `10/10` pass across Desktop `1440x900` + Mobile `390x844`, Light & Dark modes (`/icon.svg` `200`, Workspace Search `GET /search` `200` + `SourceViewerModal` jump, `GlobalSearch` `Cmd+K`, clean DB teardown).
 - **Supply Chain Security:**
-  - npm audit: **0 advisories** (clean).
-  - pip-audit: **0 patched vulnerabilities** (3 unpatched upstream packages documented: `python-jose`/`ecdsa` GHSA-c3gm-wh55-m8c3 and `dnspython` CVE-2026-0994; mitigated via HS256 algorithm pinning and parameterized ORM sessions).
+  - `npm audit` and `npm audit --omit=dev`: **0 vulnerabilities** (`cross-spawn` `7.1.2` and `dompurify` `3.5.1` remediated in `6402a81`).
+  - Python `3.11` CI/Docker (`backend/Dockerfile` `python:3.11-slim`, `.github/workflows/security-scan.yml` Python `3.11`): `pip-audit -r backend/requirements.txt --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325` returns **`No known vulnerabilities found, 3 ignored`** (`dnspython>=2.9.2` resolves cleanly on Python `>=3.11`, closing `CVE-2026-114605` & `CVE-2026-128089`; `email-validator>=2.2.0` included; `google-genai==2.10.0` preserved; 3 unpatched upstream advisories in `python-jose 3.5.0` `PYSEC-2026-4298` and `ecdsa 0.19.2` `PYSEC-2026-1325` x2 are mitigated via `HS256` symmetric pinning).
 - **Secret Hygiene & Static Scans:**
-  - Gitleaks git history scan: **0 leaks found**.
-  - Gitleaks directory scan: **0 leaks found**.
-  - Custom repository scanner (`scripts/secret_scan.py`): **0 leaks found**.
-  - Tracked `.pyc` bytecode files: **Cleaned from Git index**.
-- **Financial Safety:** `AI_SPENDING_KILL_SWITCH=true` continuously active in runtime environment. No paid Gemini dispatches permitted.
-- **Git State:** `main` preserved untouched at `e37b415`. Integration branch `security/dependency-remediation` cleanly tracks all remediation waves.
+  - `bash .githooks/pre-commit`: **passed**.
+  - Gitleaks directory scan (`gitleaks dir --verbose --no-banner .`): **0 leaks found**.
+  - Custom repository scanner (`python3 scripts/secret_scan.py --check-repo`): **0 leaks found**.
+  - Tracked `.pyc` bytecode and `backend/venv` files: **Cleaned from Git index**.
+- **Financial Safety:** `AI_SPENDING_KILL_SWITCH=true` continuously active in runtime configuration. No paid Gemini dispatches permitted.
+- **Git State & Lineage:** Local `main` preserved untouched at `e37b415f8b4cb8e4396806265840be496a901317`. Remote `origin/main` (`origin/HEAD`) is untouched at `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (`Update project title in README.md`, 1 commit ahead of local `main`) and already merged into `security/dependency-remediation` via `628cda05f5ac07ad5a01daef9d4dac5846968590`. Pre-push `origin/security/dependency-remediation` sits at `bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0`, followed on `security/dependency-remediation` by `a77f711`, `4a7ea51`, `569180d`, `361b7a5`, `808ccab`, `688f139`, `6402a81`, `a619ac5`, and this documentation reconciliation commit atop `a619ac5`.

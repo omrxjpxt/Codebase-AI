@@ -1,40 +1,47 @@
 # CodeBase AI — Final Repository Cleanup, Professionalization & Safe Release Report
 
-**Date:** November 6, 2026  
+**Initial Report Date:** November 6, 2026  
+**Reconciled RC Date:** December 16, 2026  
 **Final Release Candidate Identifier:** `v0.9.0-rc2-security-remediated`  
 **Integration Branch:** `security/dependency-remediation`  
-**Base Commit (Frozen Baseline):** `main` at `e37b415f8b4cb8e4396806265840be496a901317` (`v0.9.0-rc1`)  
+**Verified RC Code Baseline (Pre-Doc Reconciliation):** `a619ac5a9831f1f161cca502a4b76570a7c40ea1` (`a77f711`..`a619ac5` above pre-push `origin/security/dependency-remediation` at `bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0`)  
+**Frozen Local Baseline (`main`):** `e37b415f8b4cb8e4396806265840be496a901317` (`v0.9.0-rc1`, untouched)  
+**Remote `origin/main` (`origin/HEAD`):** `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (`Update project title in README.md`, 1 commit ahead of local `main`; already merged into `security/dependency-remediation` via `628cda05f5ac07ad5a01daef9d4dac5846968590`)  
 **Target Remote Repository:** `omrxjpxt/Codebase-AI` (`origin`)  
 **Effective Configuration:** `AI_SPENDING_KILL_SWITCH=true` continuously active in runtime environment  
-**Security Remediation Waves Completed:** Wave 1, Wave 2, Wave 3, Wave 3.1, Wave 4, and Final Dependency Remediation  
+**Security Remediation & RC Hardening Completed:** Wave 1, Wave 2, Wave 3, Wave 3.1, Wave 4, Initial Dependency Remediation (`6453818`–`2b0df83`), PR #1 Review Remediation (`bcf2a1b`), and RC Verification & CI Hardening (`a77f711`–`a619ac5`)  
 
 ---
 
 ## 1. Executive Summary
 
-This report documents the completion of the **Final Repository Cleanup, Professionalization & Safe Release** phase for CodeBase AI. All four security remediation waves and the final dependency maintenance phase are fully concluded.
+This report documents the completion of the **Final Repository Cleanup, Professionalization & Safe Release** phase for CodeBase AI, reconciled through the verified Release Candidate baseline (`a619ac5`) on `security/dependency-remediation` prior to pushing. All four security remediation waves, PR #1 independent review remediation, Python 3.11 / PostgreSQL RLS CI hardening, and end-to-end RC fixes are concluded.
 
-The repository has been audited, cleaned of ephemeral generated artifacts and accidentally tracked bytecode, professionalized with comprehensive developer and community documentation, verified against end-to-end quality and adversarial security suites, and prepared for safe synchronization to GitHub.
+The repository has been audited, cleaned of ephemeral generated artifacts and accidentally tracked bytecode, professionalized with comprehensive developer and community documentation, verified against end-to-end browser, database, and adversarial security suites, and reconciled across all release documentation.
 
 ```mermaid
 flowchart LR
-    subgraph Baseline["Frozen Baseline"]
-        MAIN["main (e37b415)<br/>v0.9.0-rc1 (Untouched)"]
+    subgraph MainLine["Main Baseline (Untouched)"]
+        MAIN["local main (e37b415)\nv0.9.0-rc1"]
+        OMA["origin/main (f9aa22a)\nREADME title update"]
+        MAIN --> OMA
     end
 
-    subgraph RemediationWaves["Security Remediation Program"]
-        W1["Wave 1: Financial Ledger & Superuser RBAC"]
-        W2["Wave 2: PostgreSQL RLS & Tenant Isolation"]
-        W3["Wave 3 & 3.1: TLS, Rate Limiting & Audit"]
-        W4["Wave 4: Adversarial Penetration Testing"]
-        DEPS["Dependency Remediation: 0 npm / 0 patched pip"]
-        CLEAN["Final Cleanup & Documentation"]
-        MAIN --> W1 --> W2 --> W3 --> W4 --> DEPS --> CLEAN
+    subgraph RemediationWaves["Security Remediation & RC Program"]
+        W1["Wave 1 (1897b3d)\nFinancial Ledger & RBAC"]
+        W2["Wave 2 (7094aaa)\nPostgreSQL RLS & Tenant Isolation"]
+        W3["Wave 3 & 3.1 (0bc5ee3..d0d777c)\nTLS, Rate Limiting & Audit"]
+        W4["Wave 4 & Initial Docs (6453818..2b0df83)\nPentest, Deps & Cleanup"]
+        M1["Merge origin/main (628cda0)"]
+        PR1["PR #1 Review Remediation (bcf2a1b)\nPre-push origin/security/dependency-remediation"]
+        RC8["RC Fixes & CI Hardening (a77f711..a619ac5)\nAuth, UI, Search, Py 3.11 & PG RLS CI"]
+        MAIN --> W1 --> W2 --> W3 --> W4 --> M1 --> PR1 --> RC8
+        OMA --> M1
     end
 
-    subgraph FinalRelease["Release Candidate"]
-        RC["v0.9.0-rc2-security-remediated<br/>security/dependency-remediation"]
-        CLEAN --> RC
+    subgraph FinalRelease["Release Candidate (Pre-Push)"]
+        RC["v0.9.0-rc2-security-remediated\nDoc reconciliation atop a619ac5"]
+        RC8 --> RC
     end
 ```
 
@@ -45,15 +52,19 @@ flowchart LR
 | Item | Verified Value | Status |
 | :--- | :--- | :---: |
 | **Local Working Branch** | `security/dependency-remediation` | Verified |
-| **Preflight Local HEAD** | `645381805004d1b0a25c0768ec2d50cd2d59b630` | Verified |
-| **Frozen Baseline Branch** | `main` at `e37b415f8b4cb8e4396806265840be496a901317` | Untouched |
+| **Verified RC Code Baseline** | `a619ac5a9831f1f161cca502a4b76570a7c40ea1` (`fix(backend,ci): resolve /search join 500, packaging gap, and add PG RLS CI`) | Verified |
+| **Frozen Local Baseline (`main`)** | `e37b415f8b4cb8e4396806265840be496a901317` (`chore: remove completion plan and release readiness documentation`) | Untouched |
+| **Remote `origin/main` (`origin/HEAD`)** | `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (`Update project title in README.md`, 1 commit ahead of local `main`) | Untouched / Merged via `628cda0` |
 | **Remote Repository URL** | `https://github.com/omrxjpxt/Codebase-AI.git` | Verified |
-| **Remote Heads Alignment** | Remote `main` at `e37b415...`; remote `security/dependency-remediation` at `6453818...` | Fast-Forward Safe |
-| **Wave 1 Commit** | `1897b3d` (`feat: add wave 1 ledger financial precision...`) | Preserved |
+| **Pre-Push Remote Integration Head** | `origin/security/dependency-remediation` at `bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0` | Fast-Forward Safe |
+| **Wave 1 & Venv Cleanup** | `1897b3d` (Wave 1 ledger & RBAC), `939f699` (remove tracked `backend/venv`) | Preserved |
 | **Wave 2 Commit** | `7094aaa` (`security: complete Wave 2 tenant isolation...`) | Preserved |
-| **Wave 3 Commits** | `0bc5ee3`, `6345632`, `d0d777c` (Wave 3 & 3.1 closure) | Preserved |
-| **Wave 4 & Deps Commit** | `6453818` (Penetration suite & dependency remediation) | Preserved |
-| **Linear Lineage** | No merge commits into `main`; zero history rewriting | Enforced |
+| **Wave 3 & 3.1 Commits** | `0bc5ee3`, `6345632`, `d0d777c` (`origin/security/remediation-wave-3`) | Preserved |
+| **Wave 4 & Initial Docs Chain** | `6453818` (Wave 4 & deps), `d841766`, `8fe5c8b`, `2b0df83` | Preserved |
+| **`origin/main` Merge Commit** | `628cda05f5ac07ad5a01daef9d4dac5846968590` (parents `2b0df83` and `f9aa22a`) | Preserved |
+| **PR #1 Review Remediation** | `bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0` (current pre-push `origin/security/dependency-remediation`) | Preserved |
+| **RC Parent Chain Above `bcf2a1b`** | `a77f711` -> `4a7ea51` -> `569180d` -> `361b7a5` -> `808ccab` -> `688f139` -> `6402a81` -> `a619ac5` (plus doc reconciliation commit atop `a619ac5`) | Verified |
+| **Branch Lineage & History Integrity** | Zero commits/merges pushed to `main`; zero history rewriting; explicitly merges `origin/main` (`f9aa22a`) at `628cda0` and advances cleanly ahead of `bcf2a1b` | Verified |
 
 ---
 
@@ -112,7 +123,7 @@ The root `README.md` was rewritten from a 96-line placeholder into a comprehensi
 | `.github/ISSUE_TEMPLATE/bug_report.yml` | Structured YAML bug report form with security vulnerability disclaimer and log sanitization reminders. |
 | `.github/ISSUE_TEMPLATE/feature_request.yml` | Structured YAML feature proposal form with budget and architectural impact evaluation. |
 | `SECURITY.md` | Responsible vulnerability reporting instructions via GitHub Private Vulnerability Reporting, 48-hour response expectations, security guarantees, and proprietary/pending license notice. |
-| `RELEASE_READINESS.md` | Comprehensive release readiness audit updated with Wave 1–4 results, 397 passing tests, and operational recovery procedures. |
+| `RELEASE_READINESS.md` | Comprehensive release readiness audit reconciled with Wave 1–4 + RC results (`410` backend tests, Alembic head `d4e5f6a7b8c9`, Python `3.11` CI Postgres RLS gate, Next.js `15.5.29` `17/17` routes) and operational recovery procedures. |
 
 ### 4.3 Proposed GitHub Repository Presentation
 - **About Description:**
@@ -126,23 +137,30 @@ The root `README.md` was rewritten from a 96-line placeholder into a comprehensi
 
 ## 5. Final Quality, Security & Build Verification Gates
 
-All automated verification gates were executed locally with 100% pass rates:
+All automated verification gates were executed against the verified RC code baseline (`a619ac5`) with 100% pass rates (historical Wave 4 baseline `6453818` recorded `377` unit/integration + `20` adversarial = `397` tests on `c3d4e5f6a7b8`):
 
-```
+```text
 ================================================================================
-VERIFICATION GATE RESULTS
+VERIFICATION GATE RESULTS (RC BASELINE a619ac5)
 ================================================================================
-1. Backend Full Pytest Suite:
-   - Command: cd backend && ./venv/bin/pytest tests/
-   - Result: 377 passed in 84.18s (100% pass rate)
+1. Backend Full Pytest Suite (Live Local DB `codebase_ai`):
+   - Command: cd backend && GEMINI_API_KEY="" PYTHONPATH=. ./venv/bin/pytest -rs --tb=short
+   - Result: 410 passed in 114.36s (0 skipped, 0 failed, 0 errors)
+   - Note: On a clean CI database without pre-existing sample `samay-*` repos,
+     409 passed, 1 skipped (test_architecture_comparison.py:503).
 
-2. Focused Wave 4 Adversarial Penetration Suite:
-   - Command: ./venv/bin/pytest tests/test_wave4_penetration_suite.py
-   - Result: 20 passed in 1.13s across 7 threat domains (100% pass rate)
+2. PostgreSQL RLS & Security Isolation Suites (CI-Enforced Zero-Skip Gate):
+   - Workflow: .github/workflows/ci-tests.yml (pgvector/pgvector:pg15 + Python 3.11)
+   - Runtime Role: codebase_app_role (NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE LOGIN)
+   - Suites (8): test_wave1_security_verification.py, test_wave2_security_verification.py,
+     test_wave3_security_verification.py, test_wave3_residual_closure.py,
+     test_wave4_penetration_suite.py, test_csrf_and_rls_remediation.py,
+     test_spending_safety_closure.py, test_completion_and_auth_fixes.py
+   - Result: 113 passed, 0 skipped, 0 failed, 0 errors (JUnit XML enforced)
 
 3. Alembic Schema Drift Verification:
-   - Command: cd backend && ./venv/bin/alembic check
-   - Result: Head c3d4e5f6a7b8; "No new upgrade operations detected" (Zero drift)
+   - Command: cd backend && PYTHONPATH=. ./venv/bin/alembic current && ./venv/bin/alembic check
+   - Result: Head d4e5f6a7b8c9; "No new upgrade operations detected." (Zero drift)
 
 4. Frontend TypeScript Validation:
    - Command: npx tsc --noEmit
@@ -150,31 +168,38 @@ VERIFICATION GATE RESULTS
 
 5. Frontend ESLint:
    - Command: npm run lint
-   - Result: 0 errors (7 react-hooks non-critical dependency warnings)
+   - Result: 0 errors, 0 warnings ("No ESLint warnings or errors")
 
 6. Next.js Production Build:
-   - Command: CI=1 NEXT_TELEMETRY_DISABLED=1 npm run build
-   - Result: Compiled in 1.98s; 11/11 static/dynamic pages generated successfully
+   - Command: npm run build (with NEXT_PUBLIC_API_URL=http://localhost:8000 in CI)
+   - Result: Next.js 15.5.29 build clean across 17/17 routes (including /icon.svg)
 
-7. npm Dependency Audit:
-   - Command: npm audit
-   - Result: 0 vulnerabilities found
+7. Playwright Browser E2E Re-Verification (`a619ac5`):
+   - Scope: Chrome headless Desktop 1440x900 + Mobile 390x844, Light & Dark modes
+   - Result: 10/10 PASS (/icon.svg 200 OK, GET /search 200 OK + SourceViewer jump,
+     GlobalSearch Cmd+K centered dialog, clean DB teardown)
 
-8. Python Dependency Audit (pip-audit):
-   - Command: pip-audit -r requirements.txt --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325
-   - Result: 0 patched vulnerabilities found (3 documented unpatched upstream)
+8. npm Dependency Audit:
+   - Command: npm audit && npm audit --omit=dev
+   - Result: 0 vulnerabilities found in both full and production-only trees
 
-9. Secret Scanning (Gitleaks):
-   - Command: gitleaks dir --no-banner .
-   - Result: Scanned 2.78 MB; 0 leaks found
+9. Python Dependency Audit (`pip-audit`):
+   - Python 3.11 CI / Docker (`.github/workflows/security-scan.yml`, `backend/Dockerfile`):
+     `pip-audit -r backend/requirements.txt --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325`
+     -> "No known vulnerabilities found, 3 ignored" (`dnspython>=2.9.2` resolves cleanly
+     on Python >=3.11; `email-validator>=2.2.0` included; `google-genai==2.10.0` kept).
+   - Unignored upstream advisories: 3 in 2 unpatched packages (`python-jose 3.5.0`
+     PYSEC-2026-4298, `ecdsa 0.19.2` PYSEC-2026-1325 x2), mitigated via HS256 pinning.
+   - Note: Legacy Python 3.10 local venvs evaluate the `dnspython>=2.9.2; python_version >= "3.11"`
+     environment marker as False, retaining `dnspython 2.8.0` until upgraded to Python 3.11.
 
-10. Custom Secret Scanner:
-   - Command: python3 scripts/secret_scan.py --check-repo
-   - Result: Scanned all files; 0 leaks found
+10. Secret Scanning & Pre-Commit Gate:
+    - Commands: bash .githooks/pre-commit && gitleaks dir --verbose --no-banner . && python3 scripts/secret_scan.py --check-repo
+    - Result: 0 leaks found across repository and pre-commit checks
 
 11. Financial Safety Invariant:
-   - Setting: AI_SPENDING_KILL_SWITCH=true active in .env
-   - Result: Zero external paid Gemini API dispatches made
+    - Setting: AI_SPENDING_KILL_SWITCH=true active in runtime configuration
+    - Result: Zero external paid Gemini API dispatches made
 ================================================================================
 ```
 
@@ -184,13 +209,13 @@ VERIFICATION GATE RESULTS
 
 | Area | Implemented Security Mechanism | Residual Risk / Operational Note |
 | :--- | :--- | :--- |
-| **Tenant Isolation** | PostgreSQL `FORCE ROW LEVEL SECURITY` with `app.current_user_id` session binding. Queries executed via unprivileged `codebase_app_role`. | Down-migrations cannot disable RLS without superuser access. Prioritize backup restoration over schema downgrades. |
-| **AI Financial Budgeting** | Authoritative preflight token counting, advisory transaction locks (`pg_advisory_xact_lock`), immutable trigger on `api_usage_ledger`. | Google API downtime on `count_tokens` causes fail-closed HTTP 503 rather than unmetered execution. |
+| **Tenant Isolation** | PostgreSQL `FORCE ROW LEVEL SECURITY` across all 7 tenant tables (`repositories`, `files`, `chunks`, `chat_sessions`, `messages`, `repository_policies`, `api_usage_ledger`) with `app.current_user_id` and `app.is_superuser` session binding. Queries execute via unprivileged `codebase_app_role` (`NOSUPERUSER`, `NOBYPASSRLS`). | Down-migrations cannot disable RLS without administrative/owner privileges. Prioritize backup restoration over schema downgrades. |
+| **AI Financial Budgeting** | Authoritative preflight token counting, advisory transaction locks (`pg_advisory_xact_lock`), immutable trigger `trg_protect_api_usage_ledger` on `api_usage_ledger` (hardened in `d4e5f6a7b8c9` with NULL-safe `IS DISTINCT FROM`). | Google API downtime on `count_tokens` causes fail-closed HTTP 503 rather than unmetered execution. |
 | **Emergency Kill Switch** | `AI_SPENDING_KILL_SWITCH=true` continuously halts paid generation and embeddings before provider socket creation. | Must be explicitly changed to `false` in production secrets when live provider operations are desired. |
-| **Database Transport** | TLS `verify-full` required in staging and production with CA certificate validation. Local development exception explicit. | Staging/production deployments must supply valid CA bundles via `DATABASE_SSL_CERT_PATH`. |
-| **Distributed Rate Limiting** | PostgreSQL token buckets (`rate_limit_buckets`) with SHA-256 hashed account identifiers and client IP tracking. | High connection rates during volumetric DDoS should be supplemented with Cloudflare / AWS WAF edge protection. |
-| **Audit Trail** | Tamper-evident append-only `audit_logs` table with actor attribution and automated token scrubbing. | Archival requires partitioned tables or external archival workers; application role cannot delete log rows. |
-| **Third-Party Dependencies** | Upgraded cryptography, anyio, certifi, pyasn1, urllib3; npm audit clean. | 3 upstream unpatched advisories in `python-jose`/`ecdsa` (GHSA-c3gm-wh55-m8c3) and `dnspython` (CVE-2026-0994) mitigated via HS256 enforcement and parameterized ORM. |
+| **Database Transport** | `POSTGRES_SSL_MODE=verify-full` required in staging and production with CA certificate validation (`POSTGRES_CA_CERT_PATH`) and optional mTLS (`POSTGRES_CLIENT_CERT_PATH` / `POSTGRES_CLIENT_KEY_PATH`). Local development exception explicit. | Staging/production deployments must set `POSTGRES_SSL_MODE=verify-full` and supply valid CA bundles via `POSTGRES_CA_CERT_PATH`. |
+| **Distributed Rate Limiting** | PostgreSQL sliding-window events (`rate_limit_events`) with keyed `HMAC-SHA256` account identifiers (`ACCOUNT_RATE_LIMIT_KEY` / `JWT_SECRET`) and trusted-proxy IP extraction. | High connection rates during volumetric DDoS should be supplemented with Cloudflare / AWS WAF edge protection. |
+| **Audit Trail** | Tamper-evident append-only `security_audit_logs` table guarded by trigger `trg_protect_security_audit_logs` with actor attribution and automated secret scrubbing. | Archival requires partitioned tables (`AUDIT-LOG-RETENTION-DESIGN.md`) or external archival workers; application role cannot delete log rows. |
+| **Third-Party Dependencies** | Upgraded `cryptography`, `anyio`, `certifi`, `pyasn1`, `urllib3`; `dnspython>=2.9.2; python_version >= "3.11"` resolves `CVE-2026-114605` & `CVE-2026-128089` in Python 3.11 CI & Docker (`python:3.11-slim`); `npm audit` & `npm audit --omit=dev` clean (`0` vulns). | 3 upstream unpatched advisories in `python-jose 3.5.0` (`PYSEC-2026-4298`) and `ecdsa 0.19.2` (`PYSEC-2026-1325` x2) remain ignored in CI and mitigated via symmetric `HS256` enforcement. |
 
 ---
 
@@ -200,11 +225,12 @@ Before transitioning this release candidate to a production environment:
 
 1. **Database Provisioning:**
    - Deploy PostgreSQL 15+ with `pgvector` extension enabled.
-   - Run `alembic upgrade head` under administrator credentials (`postgres`).
-   - Create unprivileged runtime role `codebase_app_role` and grant standard DML permissions (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) on application tables.
-2. **Secrets Configuration:**
+   - Run `alembic upgrade head` under administrative/migration credentials (`MIGRATION_DATABASE_URL` as `postgres` or owner role such as `codebase_owner`) to reach migration head `d4e5f6a7b8c9`.
+   - Create unprivileged runtime role `codebase_app_role` (`NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE LOGIN`) and configure `DATABASE_URL` to connect as `codebase_app_role`.
+2. **Secrets & Transport Configuration:**
    - Generate independent, high-entropy secrets for `JWT_SECRET` ($\ge 32$ chars) and `CREDENTIAL_ENCRYPTION_KEY` (Fernet 44-char base64).
-   - Configure valid CA bundle for `DATABASE_SSL_CERT_PATH`.
+   - Set `POSTGRES_SSL_MODE=verify-full` and configure a valid CA bundle path via `POSTGRES_CA_CERT_PATH` (enforced by `validate_production_configuration()` in staging/production).
+   - Ensure `DEV_AUTO_VERIFY_USERS=false` (rejected if `true` in staging/production/audit) and configure SMTP (`SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USE_TLS`) for email verification and password reset if enabled.
    - Set authorized CORS origins in `CORS_ORIGINS` (no wildcards).
 3. **Financial Budgeting:**
    - Configure `DAILY_AI_BUDGET_USD` ($10.00 default) and `MONTHLY_AI_BUDGET_USD` ($50.00 default).
@@ -223,6 +249,7 @@ CodeBase AI is currently proprietary and in **private beta release candidate eva
 
 ## 9. Baseline Integrity Sign-Off
 
-- **Frozen Baseline Branch (`main`):** Verified untouched at commit `e37b415f8b4cb8e4396806265840be496a901317`.
-- **Target Release Branch:** `security/dependency-remediation` cleanly incorporates all waves and final documentation.
-- **Push Verification:** Fast-forward push semantics tested with `--dry-run` and verified against GitHub remote.
+- **Frozen Local Baseline (`main`):** Verified untouched at commit `e37b415f8b4cb8e4396806265840be496a901317`.
+- **Remote Baseline (`origin/main` / `origin/HEAD`):** Verified untouched on `origin` at commit `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (`Update project title in README.md`, 1 commit ahead of local `main`) and already merged into `security/dependency-remediation` via merge commit `628cda05f5ac07ad5a01daef9d4dac5846968590`.
+- **Target Release Branch (`security/dependency-remediation`):** Advances cleanly ahead of pre-push `origin/security/dependency-remediation` (`bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0`) via the 8 verified RC commits (`a77f711`, `4a7ea51`, `569180d`, `361b7a5`, `808ccab`, `688f139`, `6402a81`, `a619ac5`) plus this documentation reconciliation commit atop `a619ac5`.
+- **Push Readiness:** Strictly fast-forwardable relative to `origin/security/dependency-remediation` (`bcf2a1b`) without rewriting history or modifying `main`.

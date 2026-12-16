@@ -1,10 +1,14 @@
 # CodeBase AI — PR #1 Independent Review Remediation Report
 
-**Date:** November 7, 2026  
+**Initial Report Date:** November 7, 2026  
+**Reconciled RC Addendum Date:** December 16, 2026  
 **Repository:** `https://github.com/omrxjpxt/Codebase-AI`  
 **Target Pull Request:** #1 (`main` $\leftarrow$ `security/dependency-remediation`)  
-**Base Commit on `main`:** `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (Untouched)  
-**Initial PR Head:** `628cda05f5ac07ad5a01daef9d4dac5846968590`  
+**Remote Base on `origin/main` (`origin/HEAD`):** `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (`Update project title in README.md`, untouched on `origin`; already merged into `security/dependency-remediation` via `628cda05f5ac07ad5a01daef9d4dac5846968590`)  
+**Frozen Local Baseline (`main`):** `e37b415f8b4cb8e4396806265840be496a901317` (`v0.9.0-rc1`, 1 commit behind `origin/main`, untouched)  
+**Initial PR Merge Commit:** `628cda05f5ac07ad5a01daef9d4dac5846968590` (parents `2b0df83` and `f9aa22a`)  
+**PR #1 Remediation Commit (Pre-Push `origin/security/dependency-remediation`):** `bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0`  
+**Current RC Code Baseline (Above `bcf2a1b`):** `a619ac5a9831f1f161cca502a4b76570a7c40ea1` (`a77f711` -> `4a7ea51` -> `569180d` -> `361b7a5` -> `808ccab` -> `688f139` -> `6402a81` -> `a619ac5`)  
 **Execution Branch:** `security/dependency-remediation`  
 **Runtime Configuration:** `AI_SPENDING_KILL_SWITCH=true`  
 
@@ -16,7 +20,7 @@ Following an independent security review of Pull Request #1, four core issues we
 
 ### 1.1 Issue 1: Repository Hygiene & Tracked Environment Artifacts
 - **Observation:** Reviewers flagged historical inclusion of `backend/venv/` and potential environment caches in repository history.
-- **Root Cause & Verification:** In early commits on `main`, `backend/venv` was accidentally tracked. In commit `939f699` of the remediation branch, virtualenv tracking was removed. An exhaustive `git ls-files` audit confirms zero `backend/venv/`, `node_modules/`, `.next/`, `__pycache__/`, `.pyc`, or `.so` binary artifacts remain tracked in the active tree (205 total clean source and documentation files).
+- **Root Cause & Verification:** In early commits on `main`, `backend/venv` was accidentally tracked. In commit `939f699` of the remediation branch, virtualenv tracking was removed. An exhaustive `git ls-files` audit confirms zero `backend/venv/`, `node_modules/`, `.next/`, `__pycache__/`, `.pyc`, or `.so` binary artifacts remain tracked in the active tree (`205` tracked files at `bcf2a1b`; `216` tracked files at `a619ac5`).
 - **Remediation:** Verified `.gitignore` and `.dockerignore` coverage. Developer local environments are preserved on disk without git tracking.
 
 ### 1.2 Issue 2: PostgreSQL RLS Setting Discrepancy & Role Security
@@ -58,25 +62,25 @@ Following an independent security review of Pull Request #1, four core issues we
 | `README.md` | Docs | Reconciled RLS setting name to `app.current_user_id` and clarified evaluation status. |
 | `docs/architecture/README.md` | Docs | Reconciled RLS setting name to `app.current_user_id` and `app.is_superuser`. |
 | `SECURITY.md` | Docs | Reconciled RLS setting name to `app.current_user_id`. |
-| `RELEASE_READINESS.md` | Docs | Updated test counts (391 passing) and RLS setting names. |
-| `FINAL_REPOSITORY_RELEASE_REPORT.md` | Docs | Reconciled RLS setting name and updated test metrics. |
+| `RELEASE_READINESS.md` | Docs | Updated test counts (`391` passing at `bcf2a1b`; later reconciled to `410` passing, Alembic head `d4e5f6a7b8c9`, and Python `3.11` CI at `a619ac5`) and RLS setting names. |
+| `FINAL_REPOSITORY_RELEASE_REPORT.md` | Docs | Reconciled RLS setting name and updated test/lineage metrics (later reconciled through `a619ac5`). |
 | `security-audit/PR1_REMEDIATION_REPORT.md` | Audit (New) | Comprehensive independent review remediation report. |
 
 ---
 
 ## 3. Dependency Risk Register & Compensating Controls
 
-| Package | Installed Version | Advisory ID | Vulnerability Type | Exposure in CodeBase AI | Compensating Controls | Review Date |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `python-jose` | 3.5.0 | PYSEC-2026-4298 | Algorithm confusion / ECDSA timing side-channel | **Zero Runtime Exposure** | `settings.JWT_ALGORITHM` is hardcoded to `HS256`. All JWT decodes strictly enforce `algorithms=[settings.JWT_ALGORITHM]`. ECDSA curves are never signed or verified. | Q1 2027 (Evaluate migration to PyJWT) |
-| `ecdsa` | 0.19.2 | PYSEC-2026-1325 | Minerva timing attack during curve point multiplication | **Zero Runtime Exposure** | Transitive dependency of `python-jose[cryptography]`. CodeBase AI uses pure HMAC-SHA256 (`hashlib.sha256`); ECDSA signing routines are unreachable. | Q1 2027 |
-| `dnspython` | 2.8.0 | CVE-2026-114605 | Resolver cache poisoning | **Zero Runtime Exposure** | Transitive dependency of `email-validator` (used for syntax check only). CodeBase AI does not perform live DNS resolver lookups. | Upstream 2.9.0 release |
+| Package | Version | Advisory ID | Vulnerability Type | Exposure in CodeBase AI | Compensating Controls / Resolution Status | Review Date |
+| :--- | :---: | :---: | :---: | :---: | :--- | :---: |
+| `python-jose` | `3.5.0` | `PYSEC-2026-4298` | Algorithm confusion / ECDSA timing side-channel | **Zero Runtime Exposure** | `settings.JWT_ALGORITHM` is hardcoded to `HS256`. All JWT decodes strictly enforce `algorithms=[settings.JWT_ALGORITHM]`. ECDSA curves are never signed or verified. | Q1 2027 (Evaluate migration to PyJWT) |
+| `ecdsa` | `0.19.2` | `PYSEC-2026-1325` | Minerva timing attack during curve point multiplication | **Zero Runtime Exposure** | Transitive dependency of `python-jose[cryptography]`. CodeBase AI uses pure HMAC-SHA256 (`hashlib.sha256`); ECDSA signing routines are unreachable. | Q1 2027 |
+| `dnspython` | `>=2.9.2` (Py `>=3.11`) / `2.8.0` (Py `3.10`) | `CVE-2026-114605` / `CVE-2026-128089` | Resolver / wire parser flaws | **Remediated in Python 3.11 CI & Docker; Zero Runtime Exposure on Py 3.10** | Commit `a619ac5` upgraded CI and `backend/Dockerfile` (`python:3.11-slim`) to Python `3.11` and pinned `dnspython>=2.9.2; python_version >= "3.11"` (resolving `2.9.2` cleanly with 0 advisories). Legacy Python `3.10` local venvs retain `2.8.0` until upgraded to Python `3.11`, with `email-validator` used for syntax checks only. | Remediated on Py `3.11` (`a619ac5`) |
 
 ---
 
-## 4. Verification Gate Results
+## 4. Verification Gate Results (PR #1 Baseline at `bcf2a1b`, Nov 7, 2026)
 
-All automated quality and security checks passed with **100% success**:
+All automated quality and security checks passed at PR #1 baseline `bcf2a1b` prior to subsequent RC work (`a77f711`–`a619ac5`; see Section 6 for reconciled RC results):
 
 ```
 ================================================================================
@@ -128,7 +132,21 @@ VERIFICATION SUMMARY
 
 ## 5. Safety Compliance & Baseline Confirmation
 
-- **Main Branch (`main`):** Preserved untouched at `f9aa22ab176cff9d7792fdbd03580276dfc9d213`. No commits, merges, or pushes to `main`.
+- **Frozen Local Baseline (`main`):** Preserved untouched at `e37b415f8b4cb8e4396806265840be496a901317`. No commits, merges, or pushes to `main`.
+- **Remote Base (`origin/main` / `origin/HEAD`):** Preserved untouched on `origin` at `f9aa22ab176cff9d7792fdbd03580276dfc9d213` (`Update project title in README.md`, 1 commit ahead of local `main`) and already merged into `security/dependency-remediation` via merge commit `628cda05f5ac07ad5a01daef9d4dac5846968590`.
+- **Pre-Push Remote Integration Head (`origin/security/dependency-remediation`):** `bcf2a1b715622d8c324ad0d8796d7bc6fdf95da0`.
 - **Force Push Semantics:** Zero force pushes (`--force` / `--force-with-lease`) were executed.
-- **Fast-Forward Safe:** Remote PR integration branch updated using normal push semantics.
-- **Pull Request Status:** PR #1 remains `OPEN` with GitHub reporting `mergeable: "MERGEABLE"` and `mergeStateStatus: "CLEAN"`. No merge was performed.
+- **Fast-Forward Safe:** Local `security/dependency-remediation` advances cleanly ahead of `bcf2a1b` via normal fast-forward semantics.
+- **Pull Request Status:** PR #1 (`main` $\leftarrow$ `security/dependency-remediation`) remains unmerged on `main`/`origin/main`.
+
+---
+
+## 6. Post-PR #1 Release-Candidate Reconciliation Addendum (`bcf2a1b` $\rightarrow$ `a619ac5`, Dec 15–16, 2026)
+
+Following PR #1 remediation commit `bcf2a1b`, 8 verified Release Candidate commits landed on `security/dependency-remediation` (prior to documentation reconciliation):
+- **RC Parent Chain Above `bcf2a1b`:** `a77f711` $\rightarrow$ `4a7ea51` $\rightarrow$ `569180d` $\rightarrow$ `361b7a5` $\rightarrow$ `808ccab` $\rightarrow$ `688f139` $\rightarrow$ `6402a81` $\rightarrow$ `a619ac5` (plus doc reconciliation commit atop `a619ac5`).
+- **Alembic Schema Head (`569180d`):** Advanced from `c3d4e5f6a7b8` to `d4e5f6a7b8c9` (`d4e5f6a7b8c9_add_user_profile_tokens_and_ledger_fix.py`), with `alembic check` reporting `"No new upgrade operations detected."`
+- **Backend Pytest Suite (`a619ac5`):** **`410 passed in 114.36s`** (`0 skipped`, `0 failed`, `0 errors` on live local `codebase_ai` DB; `409 passed, 1 skipped` on clean CI DB `codebase_ai_test` where `test_architecture_comparison.py:503` skips absent sample repos).
+- **CI PostgreSQL RLS & Security Gate (`.github/workflows/ci-tests.yml`):** Added `backend-postgres-isolation` (`pgvector/pgvector:pg15`, Python `3.11`, `codebase_owner` for migrations, non-superuser `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE LOGIN` `codebase_app_role` for runtime/tests, JUnit XML gate enforcing **`113 passed, 0 skipped, 0 failed, 0 errors`** across all 8 PostgreSQL RLS/security suites) and `frontend-checks`.
+- **Frontend & Browser E2E (`6402a81` / `a619ac5`):** `npx tsc --noEmit` (`0` errors), `npm run lint` (`0` warnings/errors), `npm run build` (`Next.js 15.5.29`, `17/17` routes including `/icon.svg`), and Playwright E2E `10/10` pass.
+- **Dependency & Secret Audits (`a619ac5`):** `npm audit` and `npm audit --omit=dev` (`0` vulnerabilities); Python `3.11` `pip-audit -r backend/requirements.txt --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325` (`No known vulnerabilities found, 3 ignored`, with `dnspython>=2.9.2` cleanly resolved on Python `>=3.11`); `bash .githooks/pre-commit`, `gitleaks dir --verbose --no-banner .`, and `python3 scripts/secret_scan.py --check-repo` clean (`0` leaks).
