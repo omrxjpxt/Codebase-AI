@@ -15,10 +15,10 @@ import json
 from fastapi.responses import StreamingResponse
 from app.schemas.chat import AskRequest
 from app.services.retrieval_service import retrieve_relevant_chunks
-from google import genai
 from app.core.config import settings
+from app.core.rate_limiter import api_chat_limiter
 
-from app.services.repository_service import get_repository_readiness
+from app.services.repository_service import ensure_repository_chat_ready
 
 router = APIRouter(prefix="/repositories", tags=["chat"])
 
@@ -167,6 +167,8 @@ async def ask_chat_session(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await api_chat_limiter.check_async(str(current_user.id), db=db)
+
     stmt = select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
     session = (await db.execute(stmt)).scalar_one_or_none()
     if not session:
@@ -177,31 +179,15 @@ async def ask_chat_session(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
         
-    if repo.status in ("pending", "processing", "indexing"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Repository is currently indexing. Please wait until indexing completes before asking questions."
-        )
-    if repo.status == "failed":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Repository indexing failed: {repo.error_message or 'Unknown error'}. Please re-index the repository."
-        )
-        
-    readiness = await get_repository_readiness(db, repo)
-    if readiness["indexed_chunks"] == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Repository has not been indexed yet. Please trigger indexing before asking questions."
-        )
-    
-    # Save user message
+    readiness = await ensure_repository_chat_ready(db, repo)
+
+    # Retrieve context BEFORE saving user message so AI/kill-switch failures don't leave orphan user messages
+    sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8, user_id=current_user.id)
+
+    # Save user message once retrieval/preflight checks succeed
     user_msg = Message(chat_session_id=session.id, role="user", content=request.question)
     db.add(user_msg)
     await db.commit()
-    
-    # Retrieve
-    sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8)
     file_paths = list(set([s['path'] for s in sources_data]))
     chunks_text = "\n\n".join([f"--- File: {s['path']} ---\n{s['content']}" for s in sources_data])
     
@@ -247,6 +233,8 @@ Provide:
             response_stream = gemini_service.generate_content_stream(
                 model=settings.CHAT_MODEL,
                 contents=prompt,
+                user_id=current_user.id,
+                repository_id=session.repository_id,
             )
             
             yield json.dumps({"type": "sources", "data": sources_data}) + "\n"
@@ -257,8 +245,9 @@ Provide:
                     full_text += chunk_text
                     yield json.dumps({"type": "chunk", "text": chunk_text}) + "\n"
                     
-            from app.db.database import AsyncSessionLocal
+            from app.db.database import AsyncSessionLocal, set_tenant_context
             async with AsyncSessionLocal() as local_db:
+                await set_tenant_context(local_db, current_user.id)
                 assistant_msg = Message(
                     chat_session_id=session_id,
                     role="assistant",

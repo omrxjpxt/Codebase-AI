@@ -30,6 +30,49 @@ class PolicyOutcome(str, Enum):
     DISABLED = "disabled"
 
 
+def validate_policy_parameters(
+    rule_type: Optional[Union[PolicyRuleType, str]],
+    params: Dict[str, Any],
+    require_required_fields: bool = True,
+) -> Dict[str, Any]:
+    """
+    Validates policy rule parameters both for full creations and partial updates.
+    Enforces bounds on threshold (0-100), max_allowed (>=0), and categories (list[str])
+    even when rule_type is omitted in partial PUT payloads.
+    """
+    normalized = dict(params)
+    rule_value = rule_type.value if isinstance(rule_type, PolicyRuleType) else rule_type
+
+    threshold_rules = {
+        PolicyRuleType.OPERATIONAL_RISK_THRESHOLD.value,
+        PolicyRuleType.CODE_IMPACT_THRESHOLD.value,
+        PolicyRuleType.OVERALL_PRIORITY_THRESHOLD.value,
+    }
+
+    if "threshold" in normalized and normalized["threshold"] is not None:
+        threshold = normalized["threshold"]
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise ValueError("Threshold must be a numeric value between 0 and 100.")
+        if threshold < 0 or threshold > 100:
+            raise ValueError("Threshold must be between 0 and 100.")
+        normalized["threshold"] = int(threshold)
+    elif require_required_fields and rule_value in threshold_rules:
+        raise ValueError(f"Rule '{rule_value}' requires a numeric 'threshold' parameter.")
+
+    if "max_allowed" in normalized and normalized["max_allowed"] is not None:
+        max_allowed = normalized["max_allowed"]
+        if isinstance(max_allowed, bool) or not isinstance(max_allowed, int) or max_allowed < 0:
+            raise ValueError("'max_allowed' must be a non-negative integer.")
+
+    if "categories" in normalized and normalized["categories"] is not None:
+        cats = normalized["categories"]
+        if not isinstance(cats, list) or not all(isinstance(c, str) and c.strip() for c in cats):
+            raise ValueError("'categories' must be a list of non-empty category strings.")
+        normalized["categories"] = [c.strip() for c in cats]
+
+    return normalized
+
+
 class PolicyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=255, description="Human-readable policy name")
     description: Optional[str] = Field(None, max_length=1000, description="Optional description of purpose or gate requirements")
@@ -44,35 +87,7 @@ class PolicyCreateRequest(BaseModel):
         rule_type = info.data.get("rule_type")
         if not rule_type:
             return v
-
-        # Threshold rules validation
-        if rule_type in (
-            PolicyRuleType.OPERATIONAL_RISK_THRESHOLD,
-            PolicyRuleType.CODE_IMPACT_THRESHOLD,
-            PolicyRuleType.OVERALL_PRIORITY_THRESHOLD,
-        ):
-            threshold = v.get("threshold")
-            if threshold is None or not isinstance(threshold, (int, float)):
-                raise ValueError(f"Rule '{rule_type}' requires a numeric 'threshold' parameter.")
-            if threshold < 0 or threshold > 100:
-                raise ValueError("Threshold must be between 0 and 100.")
-            v["threshold"] = int(threshold)
-
-        # Unresolved dependencies rule validation
-        elif rule_type == PolicyRuleType.UNRESOLVED_DEPENDENCIES_PRESENT:
-            max_allowed = v.get("max_allowed", 0)
-            if not isinstance(max_allowed, int) or max_allowed < 0:
-                raise ValueError("'max_allowed' must be a non-negative integer.")
-            v["max_allowed"] = max_allowed
-
-        # Infrastructure files validation
-        elif rule_type == PolicyRuleType.INFRASTRUCTURE_FILE_CHANGED:
-            cats = v.get("categories")
-            if cats is not None:
-                if not isinstance(cats, list) or not all(isinstance(c, str) for c in cats):
-                    raise ValueError("'categories' must be a list of category strings.")
-
-        return v
+        return validate_policy_parameters(rule_type, v, require_required_fields=True)
 
 
 class PolicyUpdateRequest(BaseModel):
@@ -89,17 +104,7 @@ class PolicyUpdateRequest(BaseModel):
         if v is None:
             return v
         rule_type = info.data.get("rule_type")
-        if rule_type in (
-            PolicyRuleType.OPERATIONAL_RISK_THRESHOLD,
-            PolicyRuleType.CODE_IMPACT_THRESHOLD,
-            PolicyRuleType.OVERALL_PRIORITY_THRESHOLD,
-        ):
-            threshold = v.get("threshold")
-            if threshold is not None:
-                if not isinstance(threshold, (int, float)) or threshold < 0 or threshold > 100:
-                    raise ValueError("Threshold must be between 0 and 100.")
-                v["threshold"] = int(threshold)
-        return v
+        return validate_policy_parameters(rule_type, v, require_required_fields=False)
 
 
 class PolicyResponse(BaseModel):
@@ -167,6 +172,8 @@ class PolicyTemplate(BaseModel):
     description: str
     rule_type: PolicyRuleType
     severity: PolicySeverity
+    is_enabled: bool = True
+    category: str = ""
     parameters: Dict[str, Any]
 
 
@@ -176,6 +183,8 @@ STARTER_POLICY_TEMPLATES: List[Dict[str, Any]] = [
         "description": "Requires specialized DevOps/SRE review when operational risk score reaches 45 or higher.",
         "rule_type": PolicyRuleType.OPERATIONAL_RISK_THRESHOLD.value,
         "severity": PolicySeverity.HIGH.value,
+        "is_enabled": True,
+        "category": "operational_risk",
         "parameters": {"threshold": 45}
     },
     {
@@ -183,6 +192,8 @@ STARTER_POLICY_TEMPLATES: List[Dict[str, Any]] = [
         "description": "Requires two senior reviewer approvals when downstream code blast radius reaches 70 or higher.",
         "rule_type": PolicyRuleType.CODE_IMPACT_THRESHOLD.value,
         "severity": PolicySeverity.CRITICAL.value,
+        "is_enabled": True,
+        "category": "code_impact",
         "parameters": {"threshold": 70}
     },
     {
@@ -190,6 +201,8 @@ STARTER_POLICY_TEMPLATES: List[Dict[str, Any]] = [
         "description": "Flags pull requests modifying Docker configuration, Compose manifests, CI workflows, or deployment shell scripts.",
         "rule_type": PolicyRuleType.INFRASTRUCTURE_FILE_CHANGED.value,
         "severity": PolicySeverity.HIGH.value,
+        "is_enabled": True,
+        "category": "container_infrastructure",
         "parameters": {
             "categories": [
                 "container_infrastructure",
@@ -204,6 +217,8 @@ STARTER_POLICY_TEMPLATES: List[Dict[str, Any]] = [
         "description": "Flags changes modifying exported functions, public API endpoints, or shared interface models.",
         "rule_type": PolicyRuleType.EXPORTED_CONTRACT_MODIFIED.value,
         "severity": PolicySeverity.MEDIUM.value,
+        "is_enabled": True,
+        "category": "exported_contract",
         "parameters": {}
     },
     {
@@ -211,6 +226,8 @@ STARTER_POLICY_TEMPLATES: List[Dict[str, Any]] = [
         "description": "Flags pull requests whose base commit does not match the verified indexed snapshot or contains unindexed files.",
         "rule_type": PolicyRuleType.SOURCE_BASELINE_INCOMPLETE.value,
         "severity": PolicySeverity.HIGH.value,
+        "is_enabled": True,
+        "category": "source_baseline",
         "parameters": {}
     }
 ]

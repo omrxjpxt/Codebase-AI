@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
+import { ThemeProvider, ThemedToaster } from "@/components/providers/ThemeProvider";
+import GlobalSearch from "@/components/layout/GlobalSearch";
 import "./globals.css";
 
 const inter = Inter({
@@ -22,10 +24,6 @@ export const metadata: Metadata = {
   },
 };
 
-import { ThemeProvider } from "@/components/providers/ThemeProvider";
-import GlobalSearch from "@/components/layout/GlobalSearch";
-import { Toaster } from "sonner";
-
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -38,7 +36,7 @@ export default function RootLayout({
           <GlobalSearch>
             {children}
           </GlobalSearch>
-          <Toaster richColors position="bottom-right" />
+          <ThemedToaster />
         </ThemeProvider>
       </body>
     </html>

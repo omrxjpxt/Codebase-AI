@@ -1,8 +1,120 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Any, Optional, List, Tuple
 from fastapi import HTTPException, status
+
+PRECISION_12 = Decimal("0.000000000001")
+ONE_MILLION_DECIMAL = Decimal("1000000")
+
+
+class Cost(Decimal):
+    """
+    Subclass of Decimal providing arbitrary financial precision (up to 12+ decimal places)
+    with seamless interoperability with legacy assertions comparing to float.
+    Prevents truncation of micro-costs such as $0.000000075 / token.
+    """
+    def __new__(cls, value="0"):
+        if isinstance(value, float):
+            value = str(value)
+        return super().__new__(cls, value)
+
+    def __sub__(self, other):
+        if isinstance(other, float):
+            return float(self) - other
+        val = super().__sub__(Decimal(str(other)) if not isinstance(other, Decimal) else other)
+        return Cost(val)
+
+    def __rsub__(self, other):
+        if isinstance(other, float):
+            return other - float(self)
+        other_dec = Decimal(str(other)) if not isinstance(other, Decimal) else other
+        return Cost(other_dec.__sub__(self))
+
+    def __add__(self, other):
+        if isinstance(other, float):
+            return float(self) + other
+        val = super().__add__(Decimal(str(other)) if not isinstance(other, Decimal) else other)
+        return Cost(val)
+
+    def __radd__(self, other):
+        if isinstance(other, float):
+            return other + float(self)
+        other_dec = Decimal(str(other)) if not isinstance(other, Decimal) else other
+        return Cost(super().__add__(other_dec))
+
+    def __mul__(self, other):
+        if isinstance(other, float):
+            return float(self) * other
+        val = super().__mul__(Decimal(str(other)) if not isinstance(other, Decimal) else other)
+        return Cost(val)
+
+    def __rmul__(self, other):
+        if isinstance(other, float):
+            return other * float(self)
+        other_dec = Decimal(str(other)) if not isinstance(other, Decimal) else other
+        return Cost(super().__mul__(other_dec))
+
+    def __truediv__(self, other):
+        if isinstance(other, float):
+            return float(self) / other
+        val = super().__truediv__(Decimal(str(other)) if not isinstance(other, Decimal) else other)
+        return Cost(val)
+
+    def __rtruediv__(self, other):
+        if isinstance(other, float):
+            return other / float(self)
+        other_dec = Decimal(str(other)) if not isinstance(other, Decimal) else other
+        return Cost(other_dec.__truediv__(self))
+
+    def __eq__(self, other):
+        if isinstance(other, float):
+            return float(self) == other
+        if isinstance(other, (int, str)):
+            try:
+                return super().__eq__(Decimal(other))
+            except Exception:
+                return False
+        if isinstance(other, Decimal):
+            return super().__eq__(other)
+        return False
+
+    def __lt__(self, other):
+        if isinstance(other, float):
+            return float(self) < other
+        if isinstance(other, (int, str)):
+            return super().__lt__(Decimal(other))
+        if isinstance(other, Decimal):
+            return super().__lt__(other)
+        return NotImplemented
+
+    def __le__(self, other):
+        if isinstance(other, float):
+            return float(self) <= other
+        if isinstance(other, (int, str)):
+            return super().__le__(Decimal(other))
+        if isinstance(other, Decimal):
+            return super().__le__(other)
+        return NotImplemented
+
+    def __gt__(self, other):
+        if isinstance(other, float):
+            return float(self) > other
+        if isinstance(other, (int, str)):
+            return super().__gt__(Decimal(other))
+        if isinstance(other, Decimal):
+            return super().__gt__(other)
+        return NotImplemented
+
+    def __ge__(self, other):
+        if isinstance(other, float):
+            return float(self) >= other
+        if isinstance(other, (int, str)):
+            return super().__ge__(Decimal(other))
+        if isinstance(other, Decimal):
+            return super().__ge__(other)
+        return NotImplemented
 
 # ==============================================================================
 # CodeBase AI — Centralized Provider Pricing & Cost Model
@@ -87,13 +199,13 @@ class ModelPriceTier:
 
 @dataclass(frozen=True)
 class CostCalculationResult:
-    cost_usd: float
+    cost_usd: Cost
     pricing_version: str
-    input_cost_usd: float
-    output_cost_usd: float
+    input_cost_usd: Cost
+    output_cost_usd: Cost
     tier: ModelPriceTier
-    cached_cost_usd: float = 0.0
-    cache_storage_cost_usd: float = 0.0
+    cached_cost_usd: Cost = field(default_factory=lambda: Cost("0"))
+    cache_storage_cost_usd: Cost = field(default_factory=lambda: Cost("0"))
 
 
 class UnknownModelPricingError(HTTPException):
@@ -598,26 +710,34 @@ def resolve_pricing(
     c_tokens = max(0, int(completion_tokens))
     cache_count = min(p_tokens, max(0, int(cached_tokens)))
 
-    if cache_count > 0 and tier.cached_input_rate_per_1m is not None:
-        cached_cost = (cache_count / 1_000_000.0) * tier.cached_input_rate_per_1m
-        standard_input_tokens = p_tokens - cache_count
-        standard_input_cost = (standard_input_tokens / 1_000_000.0) * tier.input_rate_per_1m
-        input_cost = cached_cost + standard_input_cost
-    else:
-        cached_cost = 0.0
-        input_cost = (p_tokens / 1_000_000.0) * tier.input_rate_per_1m
+    p_dec = Decimal(p_tokens)
+    c_dec = Decimal(c_tokens)
+    cache_dec = Decimal(cache_count)
 
-    output_cost = (c_tokens / 1_000_000.0) * tier.output_rate_per_1m
-    total_cost = round(input_cost + output_cost, 6)
+    if cache_count > 0 and tier.cached_input_rate_per_1m is not None:
+        cached_rate = Decimal(str(tier.cached_input_rate_per_1m))
+        cached_cost = ((cache_dec / ONE_MILLION_DECIMAL) * cached_rate).quantize(PRECISION_12, rounding=ROUND_HALF_UP)
+        std_tokens = p_dec - cache_dec
+        std_rate = Decimal(str(tier.input_rate_per_1m))
+        std_cost = ((std_tokens / ONE_MILLION_DECIMAL) * std_rate).quantize(PRECISION_12, rounding=ROUND_HALF_UP)
+        input_cost = cached_cost + std_cost
+    else:
+        cached_cost = Decimal("0")
+        input_rate = Decimal(str(tier.input_rate_per_1m))
+        input_cost = ((p_dec / ONE_MILLION_DECIMAL) * input_rate).quantize(PRECISION_12, rounding=ROUND_HALF_UP)
+
+    output_rate = Decimal(str(tier.output_rate_per_1m))
+    output_cost = ((c_dec / ONE_MILLION_DECIMAL) * output_rate).quantize(PRECISION_12, rounding=ROUND_HALF_UP)
+    total_cost = (input_cost + output_cost).quantize(PRECISION_12, rounding=ROUND_HALF_UP)
 
     return CostCalculationResult(
-        cost_usd=total_cost,
+        cost_usd=Cost(total_cost),
         pricing_version=tier.pricing_version,
-        input_cost_usd=round(input_cost, 6),
-        output_cost_usd=round(output_cost, 6),
+        input_cost_usd=Cost(input_cost),
+        output_cost_usd=Cost(output_cost),
         tier=tier,
-        cached_cost_usd=round(cached_cost, 6),
-        cache_storage_cost_usd=0.0,
+        cached_cost_usd=Cost(cached_cost),
+        cache_storage_cost_usd=Cost("0"),
     )
 
 

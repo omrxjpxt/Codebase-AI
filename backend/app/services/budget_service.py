@@ -1,6 +1,7 @@
 import uuid
 import logging
 import asyncio
+from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, Tuple, List
 from sqlalchemy import select, update, func, and_, or_, case, text
@@ -71,6 +72,7 @@ class BudgetReservation:
         estimated_output_tokens: int = 2048,
         pricing_version: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        user_id: Optional[uuid.UUID] = None,
     ):
         self.reservation_id = reservation_id
         self.model = model
@@ -80,6 +82,7 @@ class BudgetReservation:
         self.estimated_output_tokens = estimated_output_tokens
         self.pricing_version = pricing_version
         self.idempotency_key = idempotency_key
+        self.user_id = user_id
         self.is_resolved = False
 
     async def claim_dispatch(self, worker_id: Optional[str] = None) -> bool:
@@ -95,6 +98,9 @@ class BudgetReservation:
         effective_worker_id = worker_id or str(uuid.uuid4())
         now = datetime.now(timezone.utc)
         async with AsyncSessionLocal() as db:
+            from app.db.database import set_tenant_context
+            effective_uid = self.user_id if self.user_id is not None else "system"
+            await set_tenant_context(db, effective_uid)
             stmt = (
                 update(ApiUsageLedger)
                 .where(and_(ApiUsageLedger.id == self.reservation_id, ApiUsageLedger.status == "reserved"))
@@ -158,6 +164,9 @@ class BudgetReservation:
         now = datetime.now(timezone.utc)
 
         async with AsyncSessionLocal() as db:
+            from app.db.database import set_tenant_context
+            effective_uid = self.user_id if self.user_id is not None else "system"
+            await set_tenant_context(db, effective_uid)
             # Atomic state transition: only transition if currently in active non-final state
             # and strictly NEVER overwrite an already 'reconciled', 'released', or 'completed' entry.
             stmt = (
@@ -178,9 +187,8 @@ class BudgetReservation:
                 )
             )
             res = await db.execute(stmt)
-            await db.commit()
-
             if (res.rowcount or 0) > 0:
+                await db.commit()
                 logger.info(
                     f"Budget reservation {self.reservation_id} completed: "
                     f"{p_tokens}+{c_tokens} tokens = ${actual_cost:.6f} USD ({pricing_res.pricing_version})"
@@ -189,6 +197,7 @@ class BudgetReservation:
             else:
                 sel = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
                 entry = (await db.execute(sel)).scalar_one_or_none()
+                await db.commit()
                 if entry:
                     logger.info(
                         f"Budget reservation {self.reservation_id} finalized as '{entry.status}'; "
@@ -210,6 +219,9 @@ class BudgetReservation:
         now = datetime.now(timezone.utc)
 
         async with AsyncSessionLocal() as db:
+            from app.db.database import set_tenant_context
+            effective_uid = self.user_id if self.user_id is not None else "system"
+            await set_tenant_context(db, effective_uid)
             stmt = (
                 update(ApiUsageLedger)
                 .where(
@@ -224,8 +236,8 @@ class BudgetReservation:
                 )
             )
             res = await db.execute(stmt)
-            await db.commit()
             if (res.rowcount or 0) > 0:
+                await db.commit()
                 logger.warning(
                     f"Budget reservation {self.reservation_id} marked UNCERTAIN ({reason}): "
                     f"Retaining estimated cost ${self.estimated_cost_usd:.6f} USD against budget."
@@ -233,6 +245,7 @@ class BudgetReservation:
             else:
                 sel = select(ApiUsageLedger).where(ApiUsageLedger.id == self.reservation_id)
                 entry = (await db.execute(sel)).scalar_one_or_none()
+                await db.commit()
                 if entry:
                     return entry.actual_cost_usd
             return self.estimated_cost_usd
@@ -250,6 +263,9 @@ class BudgetReservation:
         now = datetime.now(timezone.utc)
 
         async with AsyncSessionLocal() as db:
+            from app.db.database import set_tenant_context
+            effective_uid = self.user_id if self.user_id is not None else "system"
+            await set_tenant_context(db, effective_uid)
             stmt = (
                 update(ApiUsageLedger)
                 .where(
@@ -300,6 +316,8 @@ class BudgetService:
 
         async with cls._recovery_lock:
             async with AsyncSessionLocal() as db:
+                from app.db.database import set_tenant_context
+                await set_tenant_context(db, "system")
                 # Multi-instance mutual exclusion via PostgreSQL advisory try-lock
                 try:
                     if db.bind and db.bind.dialect.name == "postgresql":
@@ -353,6 +371,8 @@ class BudgetService:
         and permanently locks the record against being overwritten by late worker updates.
         """
         async with AsyncSessionLocal() as db:
+            from app.db.database import set_tenant_context
+            await set_tenant_context(db, None, is_superuser=True)
             sel = select(ApiUsageLedger).where(ApiUsageLedger.id == ledger_id)
             entry = (await db.execute(sel)).scalar_one_or_none()
             if not entry:
@@ -413,43 +433,65 @@ class BudgetService:
         active_statuses = ("completed", "reserved", "uncertain", "reconciled", "dispatching")
 
         async def _query_spend(session: Any) -> Dict[str, float]:
-            # 1. Daily global spend (actual for completed, uncertain, or reconciled; estimated for reserved)
-            daily_stmt = select(
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
-                            else_=ApiUsageLedger.estimated_cost_usd,
-                        )
-                    ),
-                    0.0,
-                )
-            ).where(
-                ApiUsageLedger.created_at >= start_of_day,
-                ApiUsageLedger.status.in_(active_statuses),
-            )
-            daily_spend = float((await session.execute(daily_stmt)).scalar() or 0.0)
+            daily_spend = 0.0
+            monthly_spend = 0.0
 
-            # 2. Monthly global spend
-            monthly_stmt = select(
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
-                            (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
-                            else_=ApiUsageLedger.estimated_cost_usd,
-                        )
-                    ),
-                    0.0,
+            # Use controlled least-privilege SECURITY DEFINER function on PostgreSQL
+            # ensuring cross-tenant spend aggregation bypasses user RLS safely
+            if session.bind and session.bind.dialect.name == "postgresql":
+                try:
+                    global_res = await session.execute(
+                        text("SELECT daily_spend, monthly_spend FROM codebase_ai_get_global_spending(:s_day, :s_month)"),
+                        {"s_day": start_of_day, "s_month": start_of_month}
+                    )
+                    row = global_res.fetchone()
+                    if row:
+                        daily_spend = float(row[0] or 0.0)
+                        monthly_spend = float(row[1] or 0.0)
+                except Exception as fn_err:
+                    logger.debug("Falling back to query spend: %s", fn_err)
+                    row = None
+            else:
+                row = None
+
+            if row is None:
+                # 1. Daily global spend (actual for completed, uncertain, or reconciled; estimated for reserved)
+                daily_stmt = select(
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
+                                else_=ApiUsageLedger.estimated_cost_usd,
+                            )
+                        ),
+                        0.0,
+                    )
+                ).where(
+                    ApiUsageLedger.created_at >= start_of_day,
+                    ApiUsageLedger.status.in_(active_statuses),
                 )
-            ).where(
-                ApiUsageLedger.created_at >= start_of_month,
-                ApiUsageLedger.status.in_(active_statuses),
-            )
-            monthly_spend = float((await session.execute(monthly_stmt)).scalar() or 0.0)
+                daily_spend = float((await session.execute(daily_stmt)).scalar() or 0.0)
+
+                # 2. Monthly global spend
+                monthly_stmt = select(
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (ApiUsageLedger.status == "completed", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "uncertain", ApiUsageLedger.actual_cost_usd),
+                                (ApiUsageLedger.status == "reconciled", ApiUsageLedger.actual_cost_usd),
+                                else_=ApiUsageLedger.estimated_cost_usd,
+                            )
+                        ),
+                        0.0,
+                    )
+                ).where(
+                    ApiUsageLedger.created_at >= start_of_month,
+                    ApiUsageLedger.status.in_(active_statuses),
+                )
+                monthly_spend = float((await session.execute(monthly_stmt)).scalar() or 0.0)
 
             # 3. User daily spend if user provided
             user_daily_spend = 0.0
@@ -494,8 +536,14 @@ class BudgetService:
             }
 
         if db is not None:
+            from app.db.database import set_tenant_context
+            effective_uid = user_id if user_id is not None else "system"
+            await set_tenant_context(db, effective_uid)
             return await _query_spend(db)
         async with AsyncSessionLocal() as session:
+            from app.db.database import set_tenant_context
+            effective_uid = user_id if user_id is not None else "system"
+            await set_tenant_context(session, effective_uid)
             return await _query_spend(session)
 
     @classmethod
@@ -605,6 +653,9 @@ class BudgetService:
 
         # 4 & 5. Distributed Database-Backed Atomic Check and Reservation
         async with AsyncSessionLocal() as db:
+            from app.db.database import set_tenant_context
+            effective_uid = user_id if user_id is not None else "system"
+
             # Acquire PostgreSQL transaction-scoped advisory lock
             try:
                 if db.bind and db.bind.dialect.name == "postgresql":
@@ -622,6 +673,7 @@ class BudgetService:
 
             # Idempotency check: if already reserved/completed for this idempotency_key, validate and return
             if idempotency_key:
+                await set_tenant_context(db, "system")
                 stmt = select(ApiUsageLedger).where(ApiUsageLedger.idempotency_key == idempotency_key)
                 existing = (await db.execute(stmt)).scalar_one_or_none()
                 if existing:
@@ -676,12 +728,14 @@ class BudgetService:
                         estimated_output_tokens=existing.completion_tokens,
                         pricing_version=existing.pricing_version,
                         idempotency_key=existing.idempotency_key,
+                        user_id=user_id,
                     )
                     if existing.status == "completed":
                         res.is_resolved = True
                     return res
 
             # Authoritative spend check under lock
+            await set_tenant_context(db, effective_uid)
             spending = await cls.get_current_spending(db=db, user_id=user_id)
             daily_limit = getattr(settings, "DAILY_AI_BUDGET_USD", 10.00)
             monthly_limit = getattr(settings, "MONTHLY_AI_BUDGET_USD", 50.00)
@@ -745,6 +799,7 @@ class BudgetService:
             estimated_output_tokens=estimated_output_tokens,
             pricing_version=pricing_version,
             idempotency_key=idempotency_key,
+            user_id=user_id,
         )
 
     @classmethod
@@ -814,6 +869,7 @@ class BudgetService:
     async def reconcile_uncertain_reservation(
         cls,
         reservation_id: uuid.UUID,
+        admin_user_id: Optional[uuid.UUID] = None,
         confirmed_actual_cost_usd: float = 0.0,
         release_if_unbilled: bool = False,
         note: Optional[str] = None,
@@ -821,9 +877,14 @@ class BudgetService:
         """
         Administratively reconciles an uncertain or hung reservation with verified provider billing.
         Updates ledger entry status to 'reconciled' (or 'released' if release_if_unbilled)
-        and sets actual_cost_usd to confirmed_actual_cost_usd.
+        and sets actual_cost_usd to confirmed_actual_cost_usd using exact Decimal arithmetic.
+        Enforces:
+        - Completed or already reconciled ledger entries cannot be reset or overwritten (HTTP 409).
+        - Records admin actor, timestamp, previous status, and note for audit immutability.
         """
         async with AsyncSessionLocal() as db:
+            from app.db.database import set_tenant_context
+            await set_tenant_context(db, None, is_superuser=True)
             entry = await db.get(ApiUsageLedger, reservation_id)
             if not entry:
                 raise HTTPException(
@@ -831,22 +892,44 @@ class BudgetService:
                     detail=f"Ledger reservation {reservation_id} not found."
                 )
 
-            new_status = "released" if (release_if_unbilled and confirmed_actual_cost_usd == 0.0) else "reconciled"
+            # Never allow completed or reconciled ledger entries to be arbitrarily reset or overwritten
+            if entry.status in ("completed", "reconciled"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot reconcile reservation {reservation_id} in finalized state '{entry.status}'. Finalized records cannot be modified or reset.",
+                )
+
+            if entry.status == "released":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot reconcile reservation {reservation_id} with status 'released'.",
+                )
+
             old_status = entry.status
+            new_status = "released" if (release_if_unbilled and confirmed_actual_cost_usd == 0.0) else "reconciled"
+            final_cost = Decimal("0.0") if new_status == "released" else max(Decimal("0.0"), Decimal(str(confirmed_actual_cost_usd)))
+            now = datetime.now(timezone.utc)
+
+            entry.previous_status = old_status
             entry.status = new_status
-            entry.actual_cost_usd = max(0.0, confirmed_actual_cost_usd)
-            entry.updated_at = datetime.now(timezone.utc)
+            entry.actual_cost_usd = final_cost
+            entry.reconciled_by = admin_user_id
+            entry.reconciled_at = now
+            entry.reconciliation_reason = note
+            entry.updated_at = now
             await db.commit()
 
             logger.info(
-                f"Ledger reservation {reservation_id} reconciled: {old_status} -> {new_status}, "
-                f"cost=${entry.actual_cost_usd:.6f}, note={note}"
+                f"AUDIT: Ledger reservation {reservation_id} reconciled by admin {admin_user_id}: "
+                f"{old_status} -> {new_status}, cost=${float(final_cost):.6f}, note={note}"
             )
             return {
                 "reservation_id": str(reservation_id),
                 "previous_status": old_status,
                 "status": new_status,
-                "confirmed_actual_cost_usd": entry.actual_cost_usd,
+                "confirmed_actual_cost_usd": float(final_cost),
+                "reconciled_by": str(admin_user_id) if admin_user_id else None,
+                "reconciled_at": now.isoformat(),
                 "note": note,
             }
 

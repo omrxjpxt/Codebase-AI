@@ -7,7 +7,7 @@ from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, status, Header, Query, Body
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, case
 
 from app.db.database import get_db
 from app.models.user import User
@@ -24,10 +24,16 @@ from app.schemas.repository import (
 from app.schemas.file import FileResponse
 from app.schemas.chunk import ChunkResponse
 from app.schemas.chat import AskRequest, AskResponse
-from google import genai
 from app.core.config import settings
 from app.api.dependencies import get_current_user
-from app.services.repository_service import process_and_store_repository, generate_embeddings_for_repo, get_repository_readiness
+from app.services.repository_service import (
+    process_and_store_repository,
+    generate_embeddings_for_repo,
+    get_repository_readiness,
+    compute_readiness_from_counts,
+    ensure_repository_chat_ready,
+    schedule_background_task,
+)
 from app.services.retrieval_service import retrieve_relevant_chunks
 from app.schemas.impact_analysis import ImpactAnalysisRequest, ImpactAnalysisResponse
 from app.services.impact_analysis_service import analyze_change_impact
@@ -46,26 +52,61 @@ from app.services.architecture_comparison_service import compare_repository_arch
 
 router = APIRouter(prefix="/repositories", tags=["repositories"])
 
+def _serialize_repository(repo: Repository, readiness: dict, file_count: int) -> dict:
+    return {
+        "id": repo.id,
+        "name": repo.name,
+        "github_url": repo.github_url,
+        "commit_sha": repo.commit_sha,
+        "user_id": repo.user_id,
+        "status": readiness["status"],
+        "error_message": repo.error_message,
+        "summary": repo.summary,
+        "upload_date": repo.upload_date,
+        "file_count": file_count,
+        "chunk_count": readiness["total_chunks"],
+        "indexed_chunk_count": readiness["indexed_chunks"],
+        "is_indexed": readiness["is_indexed"],
+    }
+
+
+async def _load_and_serialize_repository(db: AsyncSession, repo: Repository) -> dict:
+    readiness = await get_repository_readiness(db, repo)
+    file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
+    file_count = (await db.execute(file_count_stmt)).scalar() or 0
+    return _serialize_repository(repo, readiness, file_count)
+
+
 @router.post("/upload", response_model=RepositoryResponse, status_code=status.HTTP_201_CREATED)
 async def upload_repository(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    if not file.filename.endswith('.zip'):
+    if not file.filename or not file.filename.strip():
+        raise HTTPException(status_code=400, detail="Filename is required")
+
+    if "\x00" in file.filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    safe_filename = os.path.basename(file.filename.replace("\\", "/")).strip()
+    if not safe_filename or safe_filename in (".", "..") or ".." in safe_filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    if not safe_filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only ZIP files are supported")
-        
+
     if file.size and file.size > settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"File too large. Maximum size is {settings.MAX_UPLOAD_SIZE_MB} MB.")
-        
-    repo_name = file.filename.replace('.zip', '')
-    
+
+    repo_name = safe_filename[:-4].strip() or "uploaded-repository"
+
     # Save uploaded file with chunked streaming and strict size limits
     os.makedirs(settings.UPLOAD_DIRECTORY, exist_ok=True)
-    temp_path = os.path.join(settings.UPLOAD_DIRECTORY, f"{uuid.uuid4()}_{file.filename}")
+    temp_path = os.path.join(settings.UPLOAD_DIRECTORY, f"{uuid.uuid4()}_{safe_filename}")
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     total_bytes = 0
-    
+
     try:
         with open(temp_path, 'wb') as f:
             while True:
@@ -79,11 +120,11 @@ async def upload_repository(
                         detail=f"File too large. Maximum size is {settings.MAX_UPLOAD_SIZE_MB} MB."
                     )
                 f.write(chunk)
-            
+
         # Process and store
         try:
             repo = await process_and_store_repository(db, current_user.id, repo_name, temp_path)
-            return repo
+            return await _load_and_serialize_repository(db, repo)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
@@ -100,25 +141,34 @@ class GithubImportRequest(BaseModel):
 @router.post("/github-import", response_model=RepositoryResponse, status_code=status.HTTP_201_CREATED)
 async def import_github_repository(
     request: GithubImportRequest,
+    x_github_token: Optional[str] = Header(None, alias="X-GitHub-Token"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     from app.services.github_service import download_github_repo
-    
+
+    owner, repo_name = parse_github_repo_owner_name(request.github_url)
+    canonical_url = f"https://github.com/{owner}/{repo_name}"
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
+
     try:
-        temp_path = await download_github_repo(request.github_url)
+        temp_path = await download_github_repo(canonical_url, token=token)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-        
-    repo_name = request.github_url.rstrip('/').split('/')[-1]
-    
+
+    commit_sha = await get_repository_commit_sha(owner, repo_name, ref="HEAD", token=token)
+
     try:
-        # Process and store
         try:
-            repo = await process_and_store_repository(db, current_user.id, repo_name, temp_path)
-            repo.github_url = request.github_url
-            await db.commit()
-            return repo
+            repo = await process_and_store_repository(
+                db,
+                current_user.id,
+                repo_name,
+                temp_path,
+                github_url=canonical_url,
+                commit_sha=commit_sha,
+            )
+            return await _load_and_serialize_repository(db, repo)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
@@ -134,30 +184,75 @@ async def list_repositories(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(Repository).where(Repository.user_id == current_user.id)
-    result = await db.execute(stmt)
-    repos = result.scalars().all()
-    
+    stmt = (
+        select(Repository)
+        .where(Repository.user_id == current_user.id)
+        .order_by(Repository.upload_date.desc())
+    )
+    repos = (await db.execute(stmt)).scalars().all()
+    if not repos:
+        return []
+
+    repo_ids = [r.id for r in repos]
+
+    file_counts_stmt = (
+        select(DBFile.repository_id, func.count(DBFile.id))
+        .where(DBFile.repository_id.in_(repo_ids))
+        .group_by(DBFile.repository_id)
+    )
+    file_counts = dict((await db.execute(file_counts_stmt)).all())
+
+    chunk_stats_stmt = (
+        select(
+            Chunk.repository_id,
+            func.count(Chunk.id).label("total_chunks"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Chunk.embedding.isnot(None)) & (Chunk.embedding_model == settings.EMBEDDING_MODEL),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("valid_chunks"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Chunk.embedding.isnot(None)) & (Chunk.embedding_model != settings.EMBEDDING_MODEL),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("stale_chunks"),
+        )
+        .where(Chunk.repository_id.in_(repo_ids))
+        .group_by(Chunk.repository_id)
+    )
+    chunk_stats_rows = (await db.execute(chunk_stats_stmt)).all()
+    chunk_stats_map = {
+        row.repository_id: (int(row.total_chunks or 0), int(row.valid_chunks or 0), int(row.stale_chunks or 0))
+        for row in chunk_stats_rows
+    }
+
     response_list = []
+    status_updated = False
     for repo in repos:
-        readiness = await get_repository_readiness(db, repo)
-        file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
-        file_count = (await db.execute(file_count_stmt)).scalar() or 0
-        response_list.append({
-            "id": repo.id,
-            "name": repo.name,
-            "github_url": repo.github_url,
-            "commit_sha": repo.commit_sha,
-            "user_id": repo.user_id,
-            "status": readiness["status"],
-            "error_message": repo.error_message,
-            "summary": repo.summary,
-            "upload_date": repo.upload_date,
-            "file_count": file_count,
-            "chunk_count": readiness["total_chunks"],
-            "indexed_chunk_count": readiness["indexed_chunks"],
-            "is_indexed": readiness["is_indexed"],
-        })
+        total_chunks, valid_chunks, stale_chunks = chunk_stats_map.get(repo.id, (0, 0, 0))
+        readiness = compute_readiness_from_counts(repo.status, total_chunks, valid_chunks, stale_chunks)
+        if repo.status not in ("indexing", "failed") and repo.status != readiness["status"]:
+            repo.status = readiness["status"]
+            status_updated = True
+        response_list.append(_serialize_repository(repo, readiness, int(file_counts.get(repo.id, 0))))
+
+    if status_updated:
+        await db.commit()
+
     return response_list
 
 async def get_repository_model_or_404(
@@ -321,26 +416,13 @@ async def reindex_repository(
     repo.error_message = None
     await db.commit()
     
-    asyncio.create_task(generate_embeddings_for_repo(repo.id))
+    schedule_background_task(generate_embeddings_for_repo(repo.id, user_id=current_user.id))
     
     file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == id)
     file_count = (await db.execute(file_count_stmt)).scalar() or 0
     readiness = await get_repository_readiness(db, repo)
     
-    return {
-        "id": repo.id,
-        "name": repo.name,
-        "github_url": repo.github_url,
-        "user_id": repo.user_id,
-        "status": "indexing",
-        "error_message": repo.error_message,
-        "summary": repo.summary,
-        "upload_date": repo.upload_date,
-        "file_count": file_count,
-        "chunk_count": readiness["total_chunks"],
-        "indexed_chunk_count": readiness["indexed_chunks"],
-        "is_indexed": False,
-    }
+    return _serialize_repository(repo, {**readiness, "status": "indexing", "is_indexed": False}, file_count)
 
 
 @router.post("/{id}/generate-summary", response_model=RepositoryResponse)
@@ -350,14 +432,23 @@ async def generate_repository_summary_endpoint(
     db: AsyncSession = Depends(get_db)
 ):
     repo = await get_repository_model_or_404(id, current_user.id, db)
-        
-    if not settings.GEMINI_API_KEY:
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not configured")
-        
+
+    if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI spending kill switch is active. Summary generation is temporarily paused.",
+        )
+
+    if not settings.GEMINI_API_KEY or not settings.GEMINI_API_KEY.strip():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GEMINI_API_KEY is not configured",
+        )
+
     from app.services.repository_service import generate_repository_summary
-    asyncio.create_task(generate_repository_summary(repo.id))
-    
-    return repo
+    schedule_background_task(generate_repository_summary(repo.id, user_id=current_user.id))
+
+    return await _load_and_serialize_repository(db, repo)
 
 
 @router.post("/{id}/ask", response_model=AskResponse)
@@ -369,26 +460,9 @@ async def ask_repository_question(
 ):
     # Verify ownership
     repo = await get_repository_model_or_404(id, current_user.id, db)
-    
-    if repo.status in ("pending", "processing", "indexing"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Repository is currently indexing. Please wait until indexing completes."
-        )
-    if repo.status == "failed":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Repository indexing failed: {repo.error_message or 'Unknown error'}. Please re-index."
-        )
-        
-    readiness = await get_repository_readiness(db, repo)
-    if readiness["indexed_chunks"] == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Repository has not been indexed yet. Please trigger indexing before asking questions."
-        )
-        
-    sources_data = await retrieve_relevant_chunks(db, id, request.question, top_k=8)
+    readiness = await ensure_repository_chat_ready(db, repo)
+
+    sources_data = await retrieve_relevant_chunks(db, id, request.question, top_k=8, user_id=current_user.id)
     
     file_paths = list(set([source['path'] for source in sources_data]))
     chunks_text = "\n\n".join([f"--- File: {s['path']} ---\n{s['content']}" for s in sources_data])
@@ -423,6 +497,8 @@ Provide:
         response_text = await gemini_service.generate_content(
             model=settings.CHAT_MODEL,
             contents=prompt,
+            user_id=current_user.id,
+            repository_id=id,
         )
         return AskResponse(answer=response_text, sources=sources_data)
     except Exception as e:
@@ -499,7 +575,7 @@ async def link_repository_github(
         )
 
     if not commit_sha:
-        token = get_effective_github_token(current_user, allow_server_fallback=True)
+        token = get_effective_github_token(current_user, allow_server_fallback=False)
         commit_sha = await get_repository_commit_sha(owner, repo_name, ref="HEAD", token=token)
 
     repo.github_url = canonical_url
@@ -551,7 +627,7 @@ async def list_github_pull_requests(
         )
 
     owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     prs, meta = await fetch_github_pull_requests(
         owner=owner,
@@ -596,7 +672,7 @@ async def analyze_github_pull_request(
         )
 
     owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     # 1. Fetch real PR diff and authoritative metadata from GitHub REST API
     diff_text, pr_meta = await fetch_github_pull_request_diff(
@@ -704,7 +780,7 @@ async def get_repository_provenance(
         )
 
     owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     from app.services.git_provenance_service import (
         fetch_github_git_tree,
@@ -754,7 +830,7 @@ async def import_repository_at_commit(
             detail="Commit SHA must be between 7 and 40 hexadecimal characters."
         )
 
-    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+    token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     from app.services.github_service import download_github_repo_at_commit
     try:
@@ -766,31 +842,21 @@ async def import_repository_at_commit(
 
     repo_display_name = request.name or f"{repo_name}@{commit_sha[:8]}"
 
+    canonical_url = f"https://github.com/{owner}/{repo_name}"
     try:
-        repo = await process_and_store_repository(db, current_user.id, repo_display_name, temp_path)
-        repo.github_url = f"https://github.com/{owner}/{repo_name}"
-        repo.commit_sha = commit_sha
-        await db.commit()
-        await db.refresh(repo)
+        repo = await process_and_store_repository(
+            db,
+            current_user.id,
+            repo_display_name,
+            temp_path,
+            github_url=canonical_url,
+            commit_sha=commit_sha,
+        )
 
         readiness = await get_repository_readiness(db, repo)
         file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
         file_count = (await db.execute(file_count_stmt)).scalar() or 0
-        return {
-            "id": repo.id,
-            "name": repo.name,
-            "github_url": repo.github_url,
-            "commit_sha": repo.commit_sha,
-            "user_id": repo.user_id,
-            "status": readiness["status"],
-            "error_message": repo.error_message,
-            "summary": repo.summary,
-            "upload_date": repo.upload_date,
-            "file_count": file_count,
-            "chunk_count": readiness["total_chunks"],
-            "indexed_chunk_count": readiness["indexed_chunks"],
-            "is_indexed": readiness["is_indexed"],
-        }
+        return _serialize_repository(repo, readiness, file_count)
     finally:
         if settings.DELETE_UPLOADED_ZIP_AFTER_INDEXING and os.path.exists(temp_path):
             os.remove(temp_path)
@@ -807,6 +873,7 @@ from app.schemas.policy import (
     PolicyEvaluationRequest,
     PolicyEvaluationResponse,
     STARTER_POLICY_TEMPLATES,
+    validate_policy_parameters,
 )
 from app.services.policy_service import evaluate_policies_against_analysis
 
@@ -921,6 +988,7 @@ async def update_repository_policy(
     if not policy:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy not found.")
 
+    effective_rule_type = request.rule_type.value if request.rule_type is not None else policy.rule_type
     if request.name is not None:
         policy.name = request.name.strip()
     if request.description is not None:
@@ -931,10 +999,21 @@ async def update_repository_policy(
         policy.severity = request.severity.value
     if request.is_enabled is not None:
         policy.is_enabled = request.is_enabled
-    if request.parameters is not None:
+    if request.parameters is not None or request.rule_type is not None:
         merged_params = dict(policy.parameters or {})
-        merged_params.update(request.parameters)
-        policy.parameters = merged_params
+        if request.parameters is not None:
+            merged_params.update(request.parameters)
+        try:
+            policy.parameters = validate_policy_parameters(
+                effective_rule_type,
+                merged_params,
+                require_required_fields=True,
+            )
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(e),
+            )
 
     await db.commit()
     await db.refresh(policy)
@@ -996,7 +1075,7 @@ async def evaluate_repository_policies_endpoint(
             )
 
         owner, repo_name = parse_github_repo_owner_name(repo.github_url)
-        token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=True)
+        token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
         # 1. Fetch authoritative PR diff from GitHub REST API
         diff_text, pr_meta = await fetch_github_pull_request_diff(
@@ -1123,7 +1202,8 @@ async def compare_architecture(
         db=db,
         baseline_repo=baseline_repo,
         candidate_repo=candidate_repo,
-        include_ai_explanation=request.include_ai_explanation
+        include_ai_explanation=request.include_ai_explanation,
+        user_id=current_user.id,
     )
 
 

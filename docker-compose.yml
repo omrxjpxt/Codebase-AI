@@ -1,4 +1,12 @@
-version: '3.8'
+# CodeBase AI Docker Compose Stack
+#
+# Production defaults are enforced by backend/app/core/config.py:
+#   - ENVIRONMENT defaults to "production" (requires JWT_SECRET >= 32 chars,
+#     CREDENTIAL_ENCRYPTION_KEY distinct from JWT_SECRET, explicit AI_SPENDING_KILL_SWITCH,
+#     DEV_AUTO_VERIFY_USERS=false, and POSTGRES_SSL_MODE=verify-full against a TLS-enabled DB).
+#
+# For local Docker development against the bundled `db` container (which has no TLS):
+#   Set ENVIRONMENT=development, POSTGRES_SSL_MODE=disable, and strong secrets in your root .env.
 
 services:
   db:
@@ -8,11 +16,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: ${POSTGRES_DB:-codebase_ai}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-codebase_ai}"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-codebase_ai}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -23,12 +31,27 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-codebase_ai}
-      JWT_SECRET: ${JWT_SECRET:-insecure_dev_jwt_secret_change_in_production_32chars}
-      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      DATABASE_URL: ${DATABASE_URL}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+      POSTGRES_SSL_MODE: ${POSTGRES_SSL_MODE:-verify-full}
+      POSTGRES_CA_CERT_PATH: ${POSTGRES_CA_CERT_PATH:-}
+      JWT_SECRET: ${JWT_SECRET}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      ENVIRONMENT: ${ENVIRONMENT:-development}
+      AI_SPENDING_KILL_SWITCH: ${AI_SPENDING_KILL_SWITCH:-true}
+      DEV_AUTO_VERIFY_USERS: ${DEV_AUTO_VERIFY_USERS:-false}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_REDIRECT_URI: ${GITHUB_REDIRECT_URI:-http://localhost:8000/auth/github/callback}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-no-reply@codebase-ai.local}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
     ports:
       - "8000:8000"
     depends_on:

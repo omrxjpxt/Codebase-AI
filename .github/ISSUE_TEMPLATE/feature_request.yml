@@ -1,0 +1,56 @@
+name: Feature Request
+description: Suggest an idea or enhancement for CodeBase AI.
+title: "[FEATURE]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Thank you for proposing an enhancement!
+        CodeBase AI prioritizes security, multi-tenant isolation, and financial predictability.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Description
+      description: Is your feature request related to a problem or workflow limitation?
+      placeholder: I am always frustrated when...
+    validations:
+      required: true
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed Solution
+      description: A clear and concise description of what you want to happen.
+      placeholder: Describe the requested capability or improvement...
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: A description of any alternative solutions or workarounds you have considered.
+      placeholder: Describe any other options evaluated...
+    validations:
+      required: false
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      description: Which part of the system would this feature touch?
+      options:
+        - "Frontend Dashboard & Visualization"
+        - "Backend API & Services"
+        - "Repository Ingestion & AST Parsing"
+        - "Vector Retrieval & Search"
+        - "AI Reasoning & Q&A Workflow"
+        - "Developer Experience / CLI"
+    validations:
+      required: true
+  - type: textarea
+    id: security_considerations
+    attributes:
+      label: Security & Budget Considerations
+      description: Does this feature introduce new token consumption, external network calls, or cross-tenant data handling?
+      placeholder: Notes on budget, tenant isolation, or permissions...
+    validations:
+      required: false

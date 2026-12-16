@@ -57,10 +57,44 @@ SPECIAL_FILENAMES = {
     ".eslintrc.yml": "YAML",
     ".eslintrc": "JSON",
     ".env.example": "Configuration",
-    ".env": "Configuration",
     ".prettierrc": "JSON",
     ".prettierignore": "Text",
 }
+
+import re
+
+# Secret and private credential detection patterns (Task 6)
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(r"AIza[0-9A-Za-z\-_]{35}"), # Google API Key
+    re.compile(r"AKIA[0-9A-Z]{16}"),       # AWS Access Key
+    re.compile(r"gh[pousr]_[A-Za-z0-9_]{36,255}"), # GitHub Token
+    re.compile(r"(?:bearer|token|apikey|secret|password)\s*[:=]\s*['\"][A-Za-z0-9_\-\.]{20,}['\"]", re.IGNORECASE),
+]
+
+def contains_secret_material(content: str) -> bool:
+    """Detects embedded credentials and secrets in source content before persistence or embedding."""
+    if not content or len(content) < 8:
+        return False
+    for pat in SECRET_PATTERNS:
+        if pat.search(content):
+            return True
+    return False
+
+def is_sensitive_path(path: str) -> bool:
+    """Identifies sensitive configuration, secret, and credential files to exclude from storage and indexing."""
+    basename = os.path.basename(path).lower()
+    # Exclude all .env variants except .env.example
+    if basename.startswith(".env") and basename != ".env.example":
+        return True
+    _, ext = os.path.splitext(basename)
+    if ext in {".pem", ".key", ".pfx", ".p12", ".tfstate", ".crt", ".cer"}:
+        return True
+    if basename in {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials", "secrets.json"}:
+        return True
+    if basename.startswith("service-account") and basename.endswith(".json"):
+        return True
+    return False
 
 BINARY_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
@@ -70,9 +104,11 @@ BINARY_EXTENSIONS = {
 ALLOWED_DOTDIRS = {".github", ".vscode"}
 ALLOWED_DOTFILES = set(SPECIAL_FILENAMES.keys())
 
-MAX_FILE_SIZE_BYTES = 200 * 1024 * 1024  # 200MB max per file
-MAX_TOTAL_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500MB total
-MAX_TOTAL_FILES = 10000
+MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25MB max per file
+MAX_TOTAL_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250MB total
+MAX_TOTAL_FILES = 5000
+MAX_NESTING_DEPTH = 10
+MAX_DECOMPRESSION_RATIO = 100
 
 def is_safe_zip_path(base_dir: str, member_name: str) -> bool:
     """
@@ -160,6 +196,8 @@ def normalize_file_path(rel_path: str, wrapper_dir: str | None = None) -> str:
     return normalized
 
 def is_ignored_path(path: str) -> bool:
+    if is_sensitive_path(path):
+        return True
     normalized = path.replace('\\', '/')
     parts = normalized.split('/')
     for part in parts:
@@ -230,9 +268,20 @@ def extract_and_scan_zip(zip_filepath: str) -> list[dict]:
                         logger.warning(f"Archive exceeded total uncompressed limit ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes). Truncating extraction.")
                         break
                         
+                    # Decompression ratio check (Zip Bomb defense)
+                    if member.compress_size > 0 and member.file_size > 1024 * 1024:
+                        ratio = member.file_size / member.compress_size
+                        if ratio > MAX_DECOMPRESSION_RATIO:
+                            raise ValueError(f"Decompression bomb detected in {member.filename}: ratio {ratio:.1f}:1 exceeds safety threshold.")
+
                     # Safe sanitized target destination
                     sanitized_rel = member.filename.replace('\\', '/')
-                    target_path = os.path.join(temp_dir, *[s for s in sanitized_rel.split('/') if s and s != '.'])
+                    segments = [s for s in sanitized_rel.split('/') if s and s != '.']
+                    if len(segments) > MAX_NESTING_DEPTH:
+                        logger.warning(f"Skipping file exceeding maximum nesting depth ({len(segments)} > {MAX_NESTING_DEPTH}): {member.filename}")
+                        continue
+
+                    target_path = os.path.join(temp_dir, *segments)
                     
                     os.makedirs(os.path.dirname(target_path), exist_ok=True)
                     with zip_ref.open(member) as source, open(target_path, 'wb') as target:
@@ -276,6 +325,11 @@ def extract_and_scan_zip(zip_filepath: str) -> list[dict]:
                         language = "Binary"
                         is_binary = True
                         content = None
+                    
+                # Exclude files containing detected private keys or embedded API secrets (Task 6)
+                if content and contains_secret_material(content):
+                    logger.warning(f"Excluding file containing detected secret material from storage and indexing: {rel_path}")
+                    continue
                     
                 extracted_files.append({
                     "path": rel_path,

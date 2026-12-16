@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.services.gemini_service import gemini_service
 from app.services.budget_service import BudgetService, BudgetReservation
 from app.models.budget import ApiUsageLedger
-from app.db.database import AsyncSessionLocal
+from tests.conftest import TestSessionLocal as AsyncSessionLocal
 
 
 # -----------------------------------------------------------------------------

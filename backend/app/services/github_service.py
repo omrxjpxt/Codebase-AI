@@ -477,9 +477,9 @@ async def get_repository_commit_sha(
     return None
 
 
-async def download_github_repo(url: str) -> str:
+async def download_github_repo(url: str, token: Optional[str] = None) -> str:
     """
-    Downloads a public GitHub repository as a ZIP archive.
+    Downloads a GitHub repository as a ZIP archive (using optional user/header token for private repos).
     URL format expected: https://github.com/{owner}/{repo}
     Returns the path to the downloaded ZIP file.
     """
@@ -494,7 +494,7 @@ async def download_github_repo(url: str) -> str:
 
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
-            headers = {"User-Agent": "CodeBase-AI"}
+            headers = _build_github_headers(token=token)
             async with client.stream("GET", api_url, headers=headers) as response:
                 if response.status_code == 404:
                     raise ValueError(f"Repository not found or is private: {url}")

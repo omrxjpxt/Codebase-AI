@@ -1251,7 +1251,9 @@ async def generate_change_set_explanation(
     merged_dependents: List[dict],
     risk_info: dict,
     suggested_tests: List[dict],
-    all_repo_ast: Optional[Dict[str, dict]] = None
+    all_repo_ast: Optional[Dict[str, dict]] = None,
+    user_id: Optional[uuid.UUID] = None,
+    repository_id: Optional[uuid.UUID] = None,
 ) -> Optional[dict]:
     """
     Generates an executive, evidence-backed change set explanation via Gemini-3.8-Flash.
@@ -1345,7 +1347,9 @@ Return ONLY valid JSON.
         try:
             raw = await gemini_service.generate_content(
                 model=settings.CHAT_MODEL,
-                contents=p
+                contents=p,
+                user_id=user_id,
+                repository_id=repository_id,
             )
             cleaned = raw.strip()
             if cleaned.startswith("```json"):
@@ -1773,7 +1777,9 @@ async def analyze_change_set(
             merged_dependents=merged_dependents,
             risk_info=risk_info,
             suggested_tests=suggested_tests,
-            all_repo_ast=parsed_analysis
+            all_repo_ast=parsed_analysis,
+            user_id=user_id,
+            repository_id=repo.id,
         )
 
     # 13. Compile Limitations
@@ -1783,8 +1789,11 @@ async def analyze_change_set(
         "Suggested tests and verification checks are recommendations; untrusted scripts/builds are NOT executed automatically.",
         "Absence of static dependency does not guarantee zero operational impact (e.g. Docker, Compose, and CI configs are assessed separately)."
     ]
-    if not settings.GEMINI_API_KEY and include_ai_explanation:
-        limitations.append("AI explanation was skipped because GEMINI_API_KEY is not configured.")
+    if include_ai_explanation:
+        if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
+            limitations.append("AI explanation fell back to static analysis because the AI spending kill switch is active.")
+        elif not settings.GEMINI_API_KEY:
+            limitations.append("AI explanation was skipped because GEMINI_API_KEY is not configured.")
 
     max_depth_reached = max([d["min_depth"] for d in merged_dependents], default=0)
 

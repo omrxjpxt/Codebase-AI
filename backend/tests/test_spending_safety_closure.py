@@ -18,7 +18,7 @@ from app.core.budget_config import (
 from app.services.budget_service import BudgetService, BudgetReservation
 from app.services.gemini_service import gemini_service
 from app.models.budget import ApiUsageLedger
-from app.db.database import AsyncSessionLocal
+from tests.conftest import TestSessionLocal as AsyncSessionLocal
 from sqlalchemy import select, update
 from google.genai import types
 
@@ -82,6 +82,7 @@ def test_production_and_audit_kill_switch_startup_validation():
         "CREDENTIAL_ENCRYPTION_KEY": fernet_key,
         "CORS_ORIGINS": "https://codebase.ai",
         "ENVIRONMENT": "production",
+        "POSTGRES_SSL_MODE": "verify-full",
     }
 
     # 1. Missing in production (env_file=None, not in os.environ)

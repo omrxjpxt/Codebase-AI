@@ -13,10 +13,12 @@ if env_name not in ("production", "prod"):
         shutil.copy(env_example_path, env_path)
         print("Created .env from .env.example")
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from app.core.logging import setup_logging, RequestIDMiddleware
+from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.core.config import settings, validate_production_configuration
 
 setup_logging()
@@ -111,19 +113,30 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS middleware
+@app.exception_handler(SATimeoutError)
+async def db_pool_timeout_exception_handler(request: Request, exc: SATimeoutError):
+    req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id", "unknown")
+    logger.error("Database connection pool capacity exceeded (TimeoutError). Request ID: %s", req_id)
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "5"},
+        content={
+            "detail": "Service Temporarily Unavailable: database connection pool capacity exceeded. Please retry shortly."
+        }
+    )
+
+from app.api.routers import auth, repositories, chat, chat_sessions, search, budget
+
+# Inner middlewares first, CORSMiddleware last (outermost) so error responses preserve CORS headers
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in settings.CORS_ORIGINS.split(',')],
+    allow_origins=[origin.strip() for origin in settings.CORS_ORIGINS.split(',') if origin.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-from app.api.routers import auth, repositories, chat, chat_sessions, search, budget
-
-# Include routers
-app.add_middleware(RequestIDMiddleware)
 app.include_router(auth.router)
 app.include_router(repositories.router)
 app.include_router(chat.router)
