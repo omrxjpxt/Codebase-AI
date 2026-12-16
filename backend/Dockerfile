@@ -47,6 +47,7 @@ RUN mkdir -p /app/uploads && \
 USER appuser
 
 ENV PATH=/home/appuser/.local/bin:$PATH \
+    PYTHONUSERBASE=/home/appuser/.local \
     NODE_PATH=/opt/ts-ast/node_modules \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
