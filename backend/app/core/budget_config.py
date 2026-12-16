@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Any, Optional, List, Tuple
@@ -204,8 +204,8 @@ class CostCalculationResult:
     input_cost_usd: Cost
     output_cost_usd: Cost
     tier: ModelPriceTier
-    cached_cost_usd: Cost = Cost("0")
-    cache_storage_cost_usd: Cost = Cost("0")
+    cached_cost_usd: Cost = field(default_factory=lambda: Cost("0"))
+    cache_storage_cost_usd: Cost = field(default_factory=lambda: Cost("0"))
 
 
 class UnknownModelPricingError(HTTPException):
