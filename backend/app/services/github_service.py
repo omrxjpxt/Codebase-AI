@@ -1,4 +1,5 @@
 import os
+import asyncio
 import re
 import uuid
 import logging
@@ -8,6 +9,7 @@ import httpx
 from fastapi import HTTPException, status
 
 from app.core.config import settings
+from app.services.file_processor import ArchiveLimit
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +45,7 @@ def parse_github_repo_owner_name(url_or_repo: str) -> Tuple[str, str]:
             if url_obj.host not in ("github.com", "www.github.com"):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Only official GitHub repositories (github.com) are supported. Found: {url_obj.host}"
+                    detail="Only official GitHub repositories (github.com) are supported."
                 )
         except Exception as e:
             if isinstance(e, HTTPException):
@@ -472,9 +474,18 @@ async def get_repository_commit_sha(
                 data = res.json()
                 return data.get("sha")
     except Exception as e:
-        logger.warning(f"Could not retrieve commit SHA for {owner}/{repo}@{ref}: {e}")
+        logger.warning("Commit lookup failed (%s)", type(e).__name__)
 
     return None
+
+
+async def _save_archive(response, path):
+    limit = settings.MAX_UPLOAD_SIZE_MB * 1024**2
+    with open(path, "wb") as target:
+        async for chunk in response.aiter_bytes(chunk_size=8192):
+            if target.tell() + len(chunk) > limit:
+                raise ArchiveLimit(f"Archive exceeds the {settings.MAX_UPLOAD_SIZE_MB} MB upload limit.")
+            target.write(chunk)
 
 
 async def download_github_repo(url: str, token: Optional[str] = None) -> str:
@@ -501,17 +512,15 @@ async def download_github_repo(url: str, token: Optional[str] = None) -> str:
                 if response.status_code != 200:
                     raise ValueError(f"Failed to download repository: HTTP {response.status_code}")
 
-                with open(temp_path, "wb") as f:
-                    async for chunk in response.aiter_bytes(chunk_size=8192):
-                        f.write(chunk)
+                await _save_archive(response, temp_path)
 
         return temp_path
     except httpx.RequestError as e:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-        logger.error(f"Error downloading GitHub repo {url}: {e}")
+        logger.error("GitHub archive download failed (%s)", type(e).__name__)
         raise ValueError("Network error while downloading the repository")
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
         if os.path.exists(temp_path):
             os.remove(temp_path)
         raise e
@@ -545,17 +554,15 @@ async def download_github_repo_at_commit(
                 if response.status_code != 200:
                     raise ValueError(f"Failed to download repository at commit: HTTP {response.status_code}")
 
-                with open(temp_path, "wb") as f:
-                    async for chunk in response.aiter_bytes(chunk_size=8192):
-                        f.write(chunk)
+                await _save_archive(response, temp_path)
 
         return temp_path
     except httpx.RequestError as e:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-        logger.error(f"Error downloading {owner}/{repo}@{commit_sha}: {e}")
+        logger.error("GitHub archive download failed (%s)", type(e).__name__)
         raise ValueError("Network error while downloading the repository at commit.")
-    except Exception as e:
+    except (Exception, asyncio.CancelledError) as e:
         if os.path.exists(temp_path):
             os.remove(temp_path)
         raise e

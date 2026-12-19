@@ -18,6 +18,7 @@ from app.services.impact_analysis_service import (
 )
 from app.services.gemini_service import gemini_service
 from app.core.config import settings
+from app.services.provider_quota import QuotaExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -1359,6 +1360,8 @@ Return ONLY valid JSON.
             if cleaned.endswith("```"):
                 cleaned = cleaned[:-3]
             return json.loads(cleaned.strip())
+        except QuotaExceeded:
+            raise
         except Exception as e:
             logger.warning(f"Gemini generate_content failed: {e}")
             return None
@@ -1771,16 +1774,25 @@ async def analyze_change_set(
     # 12. AI Grounded Explanation
     ai_explanation = None
     if include_ai_explanation:
-        ai_explanation = await generate_change_set_explanation(
-            change_set_id=change_set_id,
-            changed_files=normalized_changed_files,
-            merged_dependents=merged_dependents,
-            risk_info=risk_info,
-            suggested_tests=suggested_tests,
-            all_repo_ast=parsed_analysis,
-            user_id=user_id,
-            repository_id=repo.id,
-        )
+        quota_message = None
+        try:
+            ai_explanation = await generate_change_set_explanation(
+                change_set_id=change_set_id,
+                changed_files=normalized_changed_files,
+                merged_dependents=merged_dependents,
+                risk_info=risk_info,
+                suggested_tests=suggested_tests,
+                all_repo_ast=parsed_analysis,
+                user_id=user_id,
+                repository_id=repo.id,
+            )
+        except QuotaExceeded as exc:
+            quota_message = exc.detail
+            ai_explanation = generate_fallback_static_explanation(
+                change_set_id, normalized_changed_files, merged_dependents,
+                risk_info, suggested_tests, validation_status="fallback_gemini_unavailable",
+            )
+            ai_explanation["validation_notes"] = exc.detail
 
     # 13. Compile Limitations
     limitations = [
@@ -1790,6 +1802,8 @@ async def analyze_change_set(
         "Absence of static dependency does not guarantee zero operational impact (e.g. Docker, Compose, and CI configs are assessed separately)."
     ]
     if include_ai_explanation:
+        if quota_message:
+            limitations.append(quota_message)
         if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
             limitations.append("AI explanation fell back to static analysis because the AI spending kill switch is active.")
         elif not settings.GEMINI_API_KEY:

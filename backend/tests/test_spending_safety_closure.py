@@ -493,13 +493,16 @@ async def test_count_tokens_uses_canonical_generate_content_request_structure():
             "system_instruction": "You are a code understanding assistant.",
             "tools": [{"function_declarations": [{"name": "read_symbol", "description": "Reads symbol"}]}],
         }
-        tokens = await gemini_service.count_tokens(contents=contents, model="gemini-3.8-flash", config=config)
+        # The retired model must fail closed before the provider sees a request.
+        assert await gemini_service.count_tokens(contents=contents, model="gemini-3.8-flash", config=config) is None
+        mock_client.aio.models.count_tokens.assert_not_called()
+        tokens = await gemini_service.count_tokens(contents=contents, model=settings.CHAT_MODEL, config=config)
         assert tokens == 345
 
         # Verify call arguments
         mock_client.aio.models.count_tokens.assert_called_once()
         _, kwargs = mock_client.aio.models.count_tokens.call_args
-        assert kwargs["model"] == "gemini-3.8-flash"
+        assert kwargs["model"] == "gemini-3.1-flash-lite"
         assert kwargs["contents"] == contents
         count_cfg = kwargs["config"]
         assert isinstance(count_cfg, types.CountTokensConfig)

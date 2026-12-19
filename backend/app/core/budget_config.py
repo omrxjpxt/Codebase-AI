@@ -222,6 +222,21 @@ class UnknownModelPricingError(HTTPException):
 
 # Central Catalogue of Model Pricing Tiers
 MODEL_PRICING_CATALOGUE: List[ModelPriceTier] = [
+    # Standard text chat. Conservative list-price accounting also applies on free projects.
+    *[
+        ModelPriceTier(
+            model_id=model, modality="text", api_mode="standard", currency="USD",
+            input_rate_per_1m=input_rate, output_rate_per_1m=output_rate,
+            effective_from=datetime(2026, 12, 18, tzinfo=timezone.utc), effective_to=None,
+            source=f"https://aistudio.google.com/docs/models/{model}",
+            pricing_version=f"{model}:text-2026-12-18",
+            cached_input_rate_per_1m=cached_rate, cache_storage_rate_per_1m_per_hr=1.0,
+        )
+        for model, input_rate, output_rate, cached_rate in (
+            ("gemini-3.1-flash-lite", 0.25, 1.50, 0.025),
+            ("gemini-3.5-flash-lite", 0.30, 2.50, 0.03),
+        )
+    ],
     # --------------------------------------------------------------------------
     # 1. Gemini 3.8 Flash (Active Production LLM)
     # Announced & Released Sept 2, 2026.

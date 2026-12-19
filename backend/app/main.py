@@ -15,6 +15,9 @@ if env_name not in ("production", "prod"):
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from sqlalchemy.exc import SQLAlchemyError
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 from app.core.logging import setup_logging, RequestIDMiddleware
@@ -46,6 +49,10 @@ async def periodic_stale_dispatch_recovery(interval_seconds: int = 60) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.services.provider_quota import approved
+    if not settings.AI_SPENDING_KILL_SWITCH and not approved(settings):
+        settings.AI_SPENDING_KILL_SWITCH = True
+        logger.error("AI paused. Verify free-tier key, environment and allowed models before activation.")
     # Report actual kill switch state without exposing secrets or environment variables
     logger.info("AI Spending Kill Switch: %s", "ENABLED" if settings.AI_SPENDING_KILL_SWITCH else "DISABLED")
 
@@ -72,18 +79,17 @@ async def lifespan(app: FastAPI):
     else:
         try:
             from app.services.gemini_service import gemini_service
-            # Light ping to verify the key is valid (list models)
             client = gemini_service._get_client()
-            models = client.models.list_models()
-            for _ in models:
-                pass # Just consume one item to verify auth
-            logger.info("GEMINI_API_KEY is valid. AI services are ready.")
+            for model, action in ((settings.CHAT_MODEL, "generateContent"),
+                                  (settings.EMBEDDING_MODEL, "embedContent")):
+                info = await asyncio.wait_for(client.aio.models.get(model=model), timeout=10)
+                if action not in (info.supported_actions or []):
+                    logger.error("Configured Gemini model does not support %s.", action)
+                    break
+            else:
+                logger.info("Configured Gemini generation and embedding models are available.")
         except Exception as e:
-            logger.error("=" * 60)
-            logger.error("FAILED TO VALIDATE GEMINI_API_KEY!")
-            logger.error(f"Error: {e}")
-            logger.error("AI features will fail. Please check your API key.")
-            logger.error("=" * 60)
+            logger.error("Gemini model availability check failed (%s).", type(e).__name__)
 
     # Automatic Stale-Dispatch Recovery on Startup & Background Worker
     from app.services.budget_service import BudgetService
@@ -113,6 +119,19 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+@app.exception_handler(RequestValidationError)
+async def safe_import_validation(request: Request, exc: RequestValidationError):
+    if request.url.path in {"/repositories/upload", "/repositories/github-import", "/repositories/import-commit"}:
+        return JSONResponse(status_code=422, content={"detail": "Check the repository URL, ZIP file or commit and retry."})
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def safe_database_failure(request: Request, exc: SQLAlchemyError):
+    logger.error("Database operation failed (%s)", type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": "Could not save or load data. Try again later."})
+
+
 @app.exception_handler(SATimeoutError)
 async def db_pool_timeout_exception_handler(request: Request, exc: SATimeoutError):
     req_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id", "unknown")
@@ -128,6 +147,8 @@ async def db_pool_timeout_exception_handler(request: Request, exc: SATimeoutErro
 from app.api.routers import auth, repositories, chat, chat_sessions, search, budget
 
 # Inner middlewares first, CORSMiddleware last (outermost) so error responses preserve CORS headers
+from app.core.ai_timing import ChatTimings
+app.add_middleware(ChatTimings)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(

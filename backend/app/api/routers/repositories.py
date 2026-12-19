@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -25,8 +26,11 @@ from app.schemas.file import FileResponse
 from app.schemas.chunk import ChunkResponse
 from app.schemas.chat import AskRequest, AskResponse
 from app.core.config import settings
+from app.services.provider_quota import quota
 from app.api.dependencies import get_current_user
+from app.services.file_processor import ArchiveError
 from app.services.repository_service import (
+    IMPORT_FAILED, public_repository_error,
     process_and_store_repository,
     generate_embeddings_for_repo,
     get_repository_readiness,
@@ -34,7 +38,8 @@ from app.services.repository_service import (
     ensure_repository_chat_ready,
     schedule_background_task,
 )
-from app.services.retrieval_service import retrieve_relevant_chunks
+from app.core.ai_timing import measure
+from app.services.retrieval_service import build_repository_prompt, repository_chat_config, retrieve_relevant_chunks
 from app.schemas.impact_analysis import ImpactAnalysisRequest, ImpactAnalysisResponse
 from app.services.impact_analysis_service import analyze_change_impact
 from app.schemas.change_set import ChangeSetAnalysisRequest, ChangeSetAnalysisResponse, PullRequestAnalysisMetadata
@@ -60,7 +65,8 @@ def _serialize_repository(repo: Repository, readiness: dict, file_count: int) ->
         "commit_sha": repo.commit_sha,
         "user_id": repo.user_id,
         "status": readiness["status"],
-        "error_message": repo.error_message,
+        "error_message": public_repository_error(repo.error_message),
+        "indexing_limit": settings.MAX_INDEXING_CHUNKS_PER_RUN,
         "summary": repo.summary,
         "upload_date": repo.upload_date,
         "file_count": file_count,
@@ -75,6 +81,26 @@ async def _load_and_serialize_repository(db: AsyncSession, repo: Repository) -> 
     file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
     file_count = (await db.execute(file_count_stmt)).scalar() or 0
     return _serialize_repository(repo, readiness, file_count)
+
+
+async def _store_archive(db, user_id, name, path, **metadata):
+    try:
+        repo = await process_and_store_repository(db, user_id, name, path, **metadata)
+        return await _load_and_serialize_repository(db, repo)
+    except ArchiveError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except Exception:
+        await db.rollback()
+        raise HTTPException(500, IMPORT_FAILED) from None
+
+
+async def _download_archive(download):
+    try:
+        return await download
+    except ArchiveError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except Exception:
+        raise HTTPException(502, "GitHub download failed. Check the repository, commit and access, then retry.") from None
 
 
 @router.post("/upload", response_model=RepositoryResponse, status_code=status.HTTP_201_CREATED)
@@ -103,7 +129,7 @@ async def upload_repository(
 
     # Save uploaded file with chunked streaming and strict size limits
     os.makedirs(settings.UPLOAD_DIRECTORY, exist_ok=True)
-    temp_path = os.path.join(settings.UPLOAD_DIRECTORY, f"{uuid.uuid4()}_{safe_filename}")
+    temp_path = os.path.join(settings.UPLOAD_DIRECTORY, f"{uuid.uuid4()}.zip")
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     total_bytes = 0
 
@@ -121,16 +147,9 @@ async def upload_repository(
                     )
                 f.write(chunk)
 
-        # Process and store
-        try:
-            repo = await process_and_store_repository(db, current_user.id, repo_name, temp_path)
-            return await _load_and_serialize_repository(db, repo)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except Exception as e:
-            if isinstance(e, HTTPException):
-                raise e
-            raise HTTPException(status_code=500, detail=str(e))
+        return await _store_archive(db, current_user.id, repo_name, temp_path)
+    except OSError:
+        raise HTTPException(500, IMPORT_FAILED) from None
     finally:
         if settings.DELETE_UPLOADED_ZIP_AFTER_INDEXING and os.path.exists(temp_path):
             os.remove(temp_path)
@@ -151,30 +170,11 @@ async def import_github_repository(
     canonical_url = f"https://github.com/{owner}/{repo_name}"
     token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
+    temp_path = await _download_archive(download_github_repo(canonical_url, token=token))
     try:
-        temp_path = await download_github_repo(canonical_url, token=token)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    commit_sha = await get_repository_commit_sha(owner, repo_name, ref="HEAD", token=token)
-
-    try:
-        try:
-            repo = await process_and_store_repository(
-                db,
-                current_user.id,
-                repo_name,
-                temp_path,
-                github_url=canonical_url,
-                commit_sha=commit_sha,
-            )
-            return await _load_and_serialize_repository(db, repo)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except Exception as e:
-            if isinstance(e, HTTPException):
-                raise e
-            raise HTTPException(status_code=500, detail=str(e))
+        commit_sha = await get_repository_commit_sha(owner, repo_name, ref="HEAD", token=token)
+        return await _store_archive(db, current_user.id, repo_name, temp_path,
+                                    github_url=canonical_url, commit_sha=commit_sha)
     finally:
         if settings.DELETE_UPLOADED_ZIP_AFTER_INDEXING and os.path.exists(temp_path):
             os.remove(temp_path)
@@ -222,7 +222,7 @@ async def list_repositories(
                 func.sum(
                     case(
                         (
-                            (Chunk.embedding.isnot(None)) & (Chunk.embedding_model != settings.EMBEDDING_MODEL),
+                            (Chunk.embedding.isnot(None)) & (Chunk.embedding_model.is_distinct_from(settings.EMBEDDING_MODEL)),
                             1,
                         ),
                         else_=0,
@@ -276,14 +276,21 @@ async def get_repository(
     repo = await get_repository_model_or_404(id, current_user.id, db)
     readiness = await get_repository_readiness(db, repo)
     
-    # Get file count
-    file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == id)
-    file_count = (await db.execute(file_count_stmt)).scalar() or 0
-    
-    # Get languages
-    lang_stmt = select(DBFile.language).where(DBFile.repository_id == id).distinct()
-    langs = (await db.execute(lang_stmt)).scalars().all()
-    languages = [l for l in langs if l]
+    # Stable preview: rank source languages before docs, metadata and binary files.
+    counts = (await db.execute(
+        select(DBFile.language, func.count()).where(DBFile.repository_id == id)
+        .group_by(DBFile.language)
+    )).all()
+    file_count = sum(n for _, n in counts)
+    skipped_text_files = await db.scalar(select(func.count()).select_from(DBFile).where(
+        DBFile.repository_id == id, DBFile.skip_reason.isnot(None), DBFile.language != "Binary"
+    ))
+    secondary = {"Markdown", "JSON", "TOML", "YAML", "XML"}
+    other = {"Binary", "Text", "Gitignore", "Unknown"}
+    languages = [lang for lang, _ in sorted(
+        ((lang, n) for lang, n in counts if lang),
+        key=lambda row: (2 if row[0] in other else int(row[0] in secondary), -row[1], row[0]),
+    )]
 
     return {
         "id": repo.id,
@@ -292,14 +299,17 @@ async def get_repository(
         "commit_sha": repo.commit_sha,
         "user_id": repo.user_id,
         "status": readiness["status"],
-        "error_message": repo.error_message,
+        "error_message": public_repository_error(repo.error_message),
+        "indexing_limit": settings.MAX_INDEXING_CHUNKS_PER_RUN,
         "summary": repo.summary,
         "upload_date": repo.upload_date,
         "file_count": file_count,
         "chunk_count": readiness["total_chunks"],
         "indexed_chunk_count": readiness["indexed_chunks"],
         "is_indexed": readiness["is_indexed"],
-        "languages": languages
+        "languages": languages,
+        "skipped_text_files": skipped_text_files,
+        "kill_switch_active": settings.AI_SPENDING_KILL_SWITCH,
     }
 
 @router.get("/{id}/files", response_model=List[FileResponse])
@@ -311,7 +321,8 @@ async def get_repository_files(
     # Verify ownership
     repo = await get_repository_model_or_404(id, current_user.id, db)
     
-    stmt = select(DBFile).where(DBFile.repository_id == repo.id)
+    from sqlalchemy.orm import defer
+    stmt = select(DBFile).options(defer(DBFile.content)).where(DBFile.repository_id == repo.id)
     result = await db.execute(stmt)
     return result.scalars().all()
 
@@ -335,6 +346,7 @@ async def get_file_content(
         "filename": file_obj.path.split("/")[-1],
         "path": file_obj.path,
         "language": file_obj.language,
+        "skip_reason": file_obj.skip_reason,
         "content": file_obj.content
     }
 
@@ -400,11 +412,12 @@ async def reindex_repository(
             detail=f"Repository reindexing of {total_chunks} chunks exceeds safe limit ({max_free_chunks}). Explicit confirmation required via confirm=true."
         )
         
+    await quota(settings.EMBEDDING_MODEL, current_user.id, units=2, tokens=1, check_only=True)
     # Preserve valid active-model embeddings! Only reset chunks with stale or incompatible models
     stale_stmt = select(Chunk).where(
         Chunk.repository_id == id,
         Chunk.embedding.isnot(None),
-        Chunk.embedding_model != settings.EMBEDDING_MODEL
+        Chunk.embedding_model.is_distinct_from(settings.EMBEDDING_MODEL)
     )
     stale_result = await db.execute(stale_stmt)
     for chunk in stale_result.scalars():
@@ -445,6 +458,10 @@ async def generate_repository_summary_endpoint(
             detail="GEMINI_API_KEY is not configured",
         )
 
+    await quota(settings.CHAT_MODEL, current_user.id, units=2, tokens=1, check_only=True)
+    if (repo.error_message or "").startswith("AI generation "):
+        repo.error_message = None
+        await db.commit()
     from app.services.repository_service import generate_repository_summary
     schedule_background_task(generate_repository_summary(repo.id, user_id=current_user.id))
 
@@ -458,45 +475,28 @@ async def ask_repository_question(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    # Verify ownership
+    # Apply the same chat rate limit for the non-streaming endpoint.
+    from app.core.rate_limiter import api_chat_limiter
+    await api_chat_limiter.check_async(str(current_user.id), db=db)
     repo = await get_repository_model_or_404(id, current_user.id, db)
     readiness = await ensure_repository_chat_ready(db, repo)
 
-    sources_data = await retrieve_relevant_chunks(db, id, request.question, top_k=8, user_id=current_user.id)
-    
-    file_paths = list(set([source['path'] for source in sources_data]))
-    chunks_text = "\n\n".join([f"--- File: {s['path']} ---\n{s['content']}" for s in sources_data])
-    
-    indexing_notice = ""
-    if not readiness["is_indexed"]:
-        indexing_notice = f"\nNote: Codebase is partially indexed ({readiness['indexed_chunks']}/{readiness['total_chunks']} chunks). Context is limited to indexed code."
-
-    prompt = f"""You are a senior software engineer helping a developer understand a codebase.
-
-Repository:
-{repo.name} ({readiness['indexed_chunks']}/{readiness['total_chunks']} chunks indexed){indexing_notice}
-
-Relevant Files:
-{', '.join(file_paths) if file_paths else 'No matching code files found.'}
-
-Relevant Code Context:
-{chunks_text if chunks_text else 'No code context retrieved from this repository. Answer using general software engineering knowledge while indicating that no relevant code chunks were found.'}
-
-User Question:
-{request.question}
-
-Provide:
-
-1. Overview
-2. Relevant Files
-3. Explanation
-4. Next Steps (if applicable)"""
+    # The readiness aggregate already verified matching vectors.
+    await db.commit()
+    with measure("retrieval"):
+        sources_data = await retrieve_relevant_chunks(db, id, request.question, top_k=8, user_id=current_user.id, ready=True)
+    if not sources_data:
+        raise HTTPException(409, "No matching sources available. Check the repository index.")
+    with measure("prompt"):
+        prompt = build_repository_prompt(repo.name, readiness, request.question, sources_data)
+    await db.commit()
 
     try:
         from app.services.gemini_service import gemini_service
         response_text = await gemini_service.generate_content(
             model=settings.CHAT_MODEL,
             contents=prompt,
+            config=repository_chat_config(settings.CHAT_MODEL),
             user_id=current_user.id,
             repository_id=id,
         )
@@ -504,7 +504,7 @@ Provide:
     except Exception as e:
         if isinstance(e, HTTPException):
             raise e
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="AI request failed.") from e
 
 @router.post("/{id}/impact-analysis", response_model=ImpactAnalysisResponse)
 async def get_change_impact_analysis(
@@ -595,7 +595,8 @@ async def link_repository_github(
         "commit_sha": repo.commit_sha,
         "user_id": repo.user_id,
         "status": readiness["status"],
-        "error_message": repo.error_message,
+        "error_message": public_repository_error(repo.error_message),
+        "indexing_limit": settings.MAX_INDEXING_CHUNKS_PER_RUN,
         "summary": repo.summary,
         "upload_date": repo.upload_date,
         "file_count": file_count,
@@ -824,7 +825,7 @@ async def import_repository_at_commit(
     """
     owner, repo_name = parse_github_repo_owner_name(request.github_url)
     commit_sha = request.commit_sha.strip()
-    if len(commit_sha) < 7 or len(commit_sha) > 40:
+    if not re.fullmatch(r"[a-fA-F0-9]{7,40}", commit_sha):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Commit SHA must be between 7 and 40 hexadecimal characters."
@@ -833,30 +834,11 @@ async def import_repository_at_commit(
     token = get_effective_github_token(current_user, header_token=x_github_token, allow_server_fallback=False)
 
     from app.services.github_service import download_github_repo_at_commit
+    temp_path = await _download_archive(download_github_repo_at_commit(owner, repo_name, commit_sha, token=token))
     try:
-        temp_path = await download_github_repo_at_commit(owner, repo_name, commit_sha, token=token)
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Failed to download repository at commit: {e}")
-
-    repo_display_name = request.name or f"{repo_name}@{commit_sha[:8]}"
-
-    canonical_url = f"https://github.com/{owner}/{repo_name}"
-    try:
-        repo = await process_and_store_repository(
-            db,
-            current_user.id,
-            repo_display_name,
-            temp_path,
-            github_url=canonical_url,
-            commit_sha=commit_sha,
-        )
-
-        readiness = await get_repository_readiness(db, repo)
-        file_count_stmt = select(func.count()).select_from(DBFile).where(DBFile.repository_id == repo.id)
-        file_count = (await db.execute(file_count_stmt)).scalar() or 0
-        return _serialize_repository(repo, readiness, file_count)
+        return await _store_archive(db, current_user.id, request.name or f"{repo_name}@{commit_sha[:8]}",
+                                    temp_path, github_url=f"https://github.com/{owner}/{repo_name}",
+                                    commit_sha=commit_sha)
     finally:
         if settings.DELETE_UPLOADED_ZIP_AFTER_INDEXING and os.path.exists(temp_path):
             os.remove(temp_path)

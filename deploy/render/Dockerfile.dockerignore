@@ -1,0 +1,23 @@
+**
+!package.json
+!package-lock.json
+!next.config.ts
+!postcss.config.js
+!tailwind.config.ts
+!tsconfig.json
+!.eslintrc.json
+!app/**/*.tsx
+!app/**/*.ts
+!app/**/*.css
+!app/icon.svg
+!components/**/*.tsx
+!components/**/*.ts
+!lib/**/*.ts
+!backend/requirements.txt
+!backend/app/**/*.py
+!backend/app/services/ts_ast_parser.js
+!deploy/render/start.sh
+**/* 2.*
+**/__pycache__/**
+**/.env*
+**/uploads/**

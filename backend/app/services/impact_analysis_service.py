@@ -13,6 +13,7 @@ from fastapi import HTTPException, status
 from app.models import Repository, File
 from app.services.gemini_service import gemini_service
 from app.core.config import settings
+from app.services.provider_quota import QuotaExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -442,6 +443,8 @@ Return ONLY valid JSON.
         if cleaned.endswith("```"):
             cleaned = cleaned[:-3]
         return json.loads(cleaned.strip())
+    except QuotaExceeded:
+        raise
     except Exception as e:
         logger.warning(f"Failed to generate Gemini impact explanation: {e}")
         return None
@@ -641,15 +644,19 @@ async def analyze_change_impact(
     # 9. AI Grounded Explanation
     ai_explanation = None
     if include_ai_explanation:
-        ai_explanation = await generate_impact_explanation(
-            target_path=matched_target_path,
-            symbol_name=symbol_name,
-            direct_dependents=direct_dependents,
-            transitive_dependents=transitive_dependents,
-            suggested_tests=suggested_tests,
-            user_id=user_id,
-            repository_id=repo_id,
-        )
+        quota_message = None
+        try:
+            ai_explanation = await generate_impact_explanation(
+                target_path=matched_target_path,
+                symbol_name=symbol_name,
+                direct_dependents=direct_dependents,
+                transitive_dependents=transitive_dependents,
+                suggested_tests=suggested_tests,
+                user_id=user_id,
+                repository_id=repo_id,
+            )
+        except QuotaExceeded as exc:
+            quota_message = exc.detail
 
     # 10. Compile Limitations
     limitations = [
@@ -662,6 +669,8 @@ async def analyze_change_impact(
             f"Symbol '{symbol_name}' was not found in top-level static exports of '{matched_target_path}'. Dependents shown import the module."
         )
     if include_ai_explanation:
+        if quota_message:
+            limitations.append(quota_message)
         if getattr(settings, "AI_SPENDING_KILL_SWITCH", False):
             limitations.append("AI explanation was skipped because the AI spending kill switch is active.")
         elif not settings.GEMINI_API_KEY:

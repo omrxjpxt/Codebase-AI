@@ -147,6 +147,8 @@ export interface Repository {
   name: string;
   status: string; // "pending", "processing", "ingested", "completed", "indexing", "partially_indexed", "indexed", "failed"
   error_message?: string;
+  indexing_limit?: number;
+  skipped_text_files?: number;
   summary?: string | null;
   upload_date: string;
   github_url: string | null;
@@ -158,6 +160,7 @@ export interface Repository {
 }
 
 export interface RepositoryDetail extends Repository {
+  kill_switch_active?: boolean;
   file_count: number;
   chunk_count: number;
   indexed_chunk_count?: number;
@@ -212,6 +215,9 @@ export interface ChatSessionDetail extends ChatSession {
 }
 
 export interface ChatMessageType {
+  pending?: boolean;
+  error?: string;
+  retryQuestion?: string;
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -243,6 +249,23 @@ export async function fetchApi(endpoint: string, options: FetchApiOptions = {}) 
       }
 
       const errorData = await response.json().catch(() => ({}));
+      // A legacy import server may return database errors containing full source.
+      // Only pass recognized diagnostics to the import modal or console.
+      if (["/repositories/upload", "/repositories/github-import", "/repositories/import-commit"].includes(endpoint)) {
+        const detail = typeof errorData.detail === "string" ? errorData.detail : "";
+        const limit = /^(?:Archive contains [0-9]+ files\. Maximum is [0-9]+\.|Archive exceeds the [0-9]+ MB (?:expanded size|upload) limit\.|File too large\. Maximum size is [0-9]+ MB\.)$/;
+        let message = "Import failed. Check the repository URL or ZIP and try again.";
+        if (response.status === 413) {
+          message = limit.test(detail) ? detail : "Archive exceeds a safety limit. Upload a smaller ZIP.";
+        } else if (response.status === 502) {
+          message = "GitHub download failed. Check the repository, commit and access, then retry.";
+        } else if (response.status === 400 && detail.startsWith("No supported code files")) {
+          message = "No supported files found. Include UTF-8 source without NUL bytes.";
+        } else if (response.status === 400 && detail.startsWith("Invalid or corrupted ZIP")) {
+          message = "Invalid ZIP archive. Create a new ZIP and retry.";
+        }
+        throw new ApiError(message, response.status);
+      }
       const detailStr = errorData.detail
         ? typeof errorData.detail === "string"
           ? errorData.detail
@@ -262,7 +285,7 @@ export async function fetchApi(endpoint: string, options: FetchApiOptions = {}) 
       throw new ApiError("Cannot connect to server. Please ensure the backend is running.", 0, true);
     }
     if (!silent && !(error instanceof ApiError && (error.status === 401 || error.isNetworkError))) {
-      console.error(`API Request failed for ${endpoint}:`, error);
+      console.error("API request failed", error instanceof ApiError ? error.status : "unknown");
     }
     throw error;
   }

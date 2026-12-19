@@ -60,6 +60,7 @@ if ssl_ctx is not None:
 
 engine_kwargs = {
     "echo": False,
+    "hide_parameters": True,
     "pool_pre_ping": True,
     "connect_args": connect_args,
 }

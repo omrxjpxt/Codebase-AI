@@ -40,6 +40,10 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_FREE_TIER_PIN: ${GEMINI_FREE_TIER_PIN:-}
+      MAX_INDEXING_CHUNKS_PER_RUN: ${MAX_INDEXING_CHUNKS_PER_RUN:-500}
+      CHAT_MODEL: gemini-3.1-flash-lite
+      EMBEDDING_MODEL: gemini-embedding-2
       AI_SPENDING_KILL_SWITCH: ${AI_SPENDING_KILL_SWITCH:-true}
       DEV_AUTO_VERIFY_USERS: ${DEV_AUTO_VERIFY_USERS:-false}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
@@ -53,7 +57,7 @@ services:
       SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
       ENVIRONMENT: ${ENVIRONMENT:-production}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy

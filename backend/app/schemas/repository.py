@@ -22,15 +22,18 @@ class RepositoryResponse(RepositoryBase):
     chunk_count: Optional[int] = None
     indexed_chunk_count: Optional[int] = None
     is_indexed: Optional[bool] = None
+    indexing_limit: int | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
 class RepositoryDetailResponse(RepositoryResponse):
+    kill_switch_active: bool
     file_count: int
     chunk_count: int
     indexed_chunk_count: int = 0
     is_indexed: bool = False
     languages: list[str]
+    skipped_text_files: int = 0
 
 
 class GithubLinkRequest(BaseModel):

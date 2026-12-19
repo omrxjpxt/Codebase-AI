@@ -48,6 +48,7 @@ from app.services.change_set_service import (
 from app.services.github_service import parse_github_repo_owner_name
 from app.services.gemini_service import gemini_service
 from app.core.config import settings
+from app.services.provider_quota import QuotaExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +209,8 @@ Return ONLY valid JSON.
             architectural_implications=data.get("architectural_implications", []),
             engineering_review_recommendations=data.get("engineering_review_recommendations", []),
         )
+    except QuotaExceeded:
+        raise
     except Exception as e:
         logger.warning(f"Failed to generate Gemini architecture comparison explanation: {e}")
         return None
@@ -799,19 +802,22 @@ async def compare_repository_architectures(
             limitations.append("AI explanation was skipped because the AI spending kill switch is active.")
         elif not settings.GEMINI_API_KEY:
             limitations.append("AI explanation was skipped because GEMINI_API_KEY is not configured.")
-        ai_explanation = await generate_architecture_ai_explanation(
-            comparison_mode=comparison_mode.value,
-            verdict=coverage_verdict,
-            metrics=metrics.model_dump(),
-            drift_indicators=[i.model_dump() for i in drift_indicators],
-            file_changes=[f.model_dump() for f in file_changes],
-            symbol_changes=[s.model_dump() for s in symbol_changes],
-            dependency_shifts=[d.model_dump() for d in dependency_edge_changes],
-            api_changes=api_route_changes,
-            infra_changes=infrastructure_changes,
-            user_id=user_id or baseline_repo.user_id,
-            repository_id=baseline_repo.id,
-        )
+        try:
+            ai_explanation = await generate_architecture_ai_explanation(
+                comparison_mode=comparison_mode.value,
+                verdict=coverage_verdict,
+                metrics=metrics.model_dump(),
+                drift_indicators=[i.model_dump() for i in drift_indicators],
+                file_changes=[f.model_dump() for f in file_changes],
+                symbol_changes=[s.model_dump() for s in symbol_changes],
+                dependency_shifts=[d.model_dump() for d in dependency_edge_changes],
+                api_changes=api_route_changes,
+                infra_changes=infrastructure_changes,
+                user_id=user_id or baseline_repo.user_id,
+                repository_id=baseline_repo.id,
+            )
+        except QuotaExceeded as exc:
+            limitations.append(exc.detail)
 
     return ArchitectureComparisonResponse(
         baseline_repository_id=baseline_repo.id,

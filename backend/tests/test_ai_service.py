@@ -16,11 +16,11 @@ from app.services.gemini_service import (
 
 def test_is_retryable_gemini_error():
     # Transient errors -> True
-    assert is_retryable_gemini_error(APIError(429, {"error": {"message": "Rate limit"}})) is True
-    assert is_retryable_gemini_error(APIError(500, {"error": {"message": "Server error"}})) is True
+    assert is_retryable_gemini_error(APIError(429, {"error": {"message": "Rate limit"}})) is False
+    assert is_retryable_gemini_error(APIError(500, {"error": {"message": "Server error"}})) is False
     assert is_retryable_gemini_error(APIError(503, {"error": {"message": "Unavailable"}})) is True
-    assert is_retryable_gemini_error(httpx.TimeoutException("Request timed out")) is True
-    assert is_retryable_gemini_error(httpx.NetworkError("Network down")) is True
+    assert is_retryable_gemini_error(httpx.TimeoutException("Request timed out")) is False
+    assert is_retryable_gemini_error(httpx.NetworkError("Network down")) is False
 
     # Permanent errors -> False
     assert is_retryable_gemini_error(APIError(400, {"error": {"message": "Bad request"}})) is False

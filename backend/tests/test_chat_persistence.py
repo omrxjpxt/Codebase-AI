@@ -141,6 +141,7 @@ async def test_streaming_ask_persists_assistant_message_with_sources(client, aut
 
             # First event is sources
             assert parsed_lines[0]["type"] == "sources"
+            assert parsed_lines[-1] == {"type": "done"}
             assert len(parsed_lines[0]["data"]) == 1
             assert parsed_lines[0]["data"][0]["path"] == "src/main.py"
 

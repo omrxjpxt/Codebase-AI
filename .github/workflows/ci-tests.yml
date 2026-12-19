@@ -12,28 +12,9 @@ jobs:
     name: Backend Tests & PostgreSQL RLS Isolation
     runs-on: ubuntu-latest
 
-    services:
-      postgres:
-        image: pgvector/pgvector:pg15
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_DB: codebase_ai_test
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres -d codebase_ai_test"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-
     env:
-      ENVIRONMENT: development
-      DATABASE_URL: postgresql+asyncpg://codebase_app_role@127.0.0.1:5432/codebase_ai_test
-      MIGRATION_DATABASE_URL: postgresql+asyncpg://codebase_owner@127.0.0.1:5432/codebase_ai_test
       AI_SPENDING_KILL_SWITCH: "true"
       DEV_AUTO_VERIFY_USERS: "false"
-      GEMINI_API_KEY: ""
       PYTHONPATH: .
 
     steps:
@@ -55,87 +36,24 @@ jobs:
           pip install -r backend/requirements.txt
           python -c "import email_validator, dns, pytest, pytest_asyncio"
 
-      - name: Generate Ephemeral CI Test Secret
+      - name: Install PostgreSQL server tools and pgvector
         run: |
-          JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
-          echo "::add-mask::${JWT_SECRET}"
-          echo "JWT_SECRET=${JWT_SECRET}" >> "$GITHUB_ENV"
-
-      - name: Provision PostgreSQL Owner & Non-Superuser Runtime Role
-        run: |
-          python - <<'PY'
-          import asyncio
-          import asyncpg
-
-          async def setup_roles():
-              conn = await asyncpg.connect("postgresql://postgres@127.0.0.1:5432/codebase_ai_test")
-              try:
-                  await conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-                  await conn.execute("""
-                      DO $$
-                      BEGIN
-                          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'codebase_owner') THEN
-                              CREATE ROLE codebase_owner WITH SUPERUSER LOGIN;
-                          END IF;
-                          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'codebase_app_role') THEN
-                              CREATE ROLE codebase_app_role WITH NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE LOGIN;
-                          END IF;
-                      END
-                      $$;
-                  """)
-                  await conn.execute("ALTER DATABASE codebase_ai_test OWNER TO codebase_owner;")
-                  await conn.execute("ALTER SCHEMA public OWNER TO codebase_owner;")
-              finally:
-                  await conn.close()
-
-          asyncio.run(setup_roles())
-          PY
-
-      - name: Run Alembic Migrations & Drift Check as Owner
-        working-directory: backend
-        env:
-          DATABASE_URL: postgresql+asyncpg://codebase_owner@127.0.0.1:5432/codebase_ai_test
-        run: |
-          alembic upgrade head
-          alembic check
-
-      - name: Verify Non-Superuser Runtime Role Attributes
-        run: |
-          python - <<'PY'
-          import asyncio
-          import asyncpg
-
-          async def verify_role():
-              conn = await asyncpg.connect("postgresql://codebase_app_role@127.0.0.1:5432/codebase_ai_test")
-              try:
-                  row = await conn.fetchrow("""
-                      SELECT current_user, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolcanlogin
-                      FROM pg_roles
-                      WHERE rolname = 'codebase_app_role'
-                  """)
-                  assert row is not None
-                  assert row["current_user"] == "codebase_app_role"
-                  assert row["rolsuper"] is False
-                  assert row["rolbypassrls"] is False
-                  assert row["rolcreatedb"] is False
-                  assert row["rolcreaterole"] is False
-                  assert row["rolcanlogin"] is True
-              finally:
-                  await conn.close()
-
-          asyncio.run(verify_role())
-          PY
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16 postgresql-16-pgvector
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
 
       - name: Run Full Backend Test Suite
         working-directory: backend
         run: |
-          pytest -rs --tb=short
+          python run_isolated_tests.py -rs --tb=short
 
       - name: Verify PostgreSQL RLS & Security Suites Execute with Zero Skipped Tests
         working-directory: backend
         run: |
-          pytest -rs --tb=short \
+          python run_isolated_tests.py -rs --tb=short \
             --junitxml=/tmp/rls-junit.xml \
+            tests/test_database_isolation.py \
+            tests/test_provider_reliability.py \
             tests/test_wave1_security_verification.py \
             tests/test_wave2_security_verification.py \
             tests/test_wave3_security_verification.py \

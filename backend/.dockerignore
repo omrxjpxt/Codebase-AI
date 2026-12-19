@@ -1,5 +1,7 @@
 # Backend Docker Ignore
 venv/
+venv 2/
+uploads/
 .venv/
 __pycache__/
 *.py[cod]

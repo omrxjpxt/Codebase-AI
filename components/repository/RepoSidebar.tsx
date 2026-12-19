@@ -14,6 +14,7 @@ interface RepoSidebarProps {
   onSelectTab: (tab: string) => void;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
+  newSessionDisabled?: boolean;
   onRenameSession: (id: string, newTitle: string) => void;
   onDeleteSession: (id: string) => void;
 }
@@ -32,6 +33,7 @@ export default function RepoSidebar({
   onSelectTab,
   onSelectSession,
   onNewSession,
+  newSessionDisabled,
   onRenameSession,
   onDeleteSession,
 }: RepoSidebarProps) {
@@ -106,9 +108,10 @@ export default function RepoSidebar({
           <button
             type="button"
             onClick={onNewSession}
+            disabled={newSessionDisabled}
             aria-label="New chat session"
-            title="New Chat"
-            className="p-1 rounded text-[var(--muted-text)] hover:text-[var(--primary-text)] hover:bg-[var(--sidebar-hover)] transition-colors"
+            title={newSessionDisabled ? "New chat unavailable" : "New Chat"}
+            className="disabled:opacity-40 disabled:cursor-not-allowed p-1 rounded text-[var(--muted-text)] hover:text-[var(--primary-text)] hover:bg-[var(--sidebar-hover)] transition-colors"
           >
             <Plus size={14} />
           </button>

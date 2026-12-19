@@ -1,7 +1,6 @@
 import os
 import zipfile
-import tempfile
-import shutil
+import zlib
 import logging
 
 logger = logging.getLogger(__name__)
@@ -119,7 +118,7 @@ def is_safe_zip_path(base_dir: str, member_name: str) -> bool:
     - Null bytes or control characters
     - Canonical path escapes outside base_dir
     """
-    if not member_name or '\0' in member_name:
+    if not member_name or re.search(r"[\x00-\x1f\x7f]", member_name):
         return False
         
     normalized = member_name.replace('\\', '/')
@@ -188,7 +187,9 @@ def normalize_file_path(rel_path: str, wrapper_dir: str | None = None) -> str:
     - Strips leading and trailing slashes.
     """
     normalized = rel_path.replace('\\', '/')
-    normalized = normalized.lstrip('./').strip('/')
+    while normalized.startswith('./'):
+        normalized = normalized[2:]
+    normalized = normalized.strip('/')
     if wrapper_dir:
         wrapper_prefix = f"{wrapper_dir.strip('/')}/"
         if normalized.startswith(wrapper_prefix):
@@ -223,120 +224,87 @@ def detect_language(filename: str) -> str | None:
         return "Binary"
     return None
 
-def extract_and_scan_zip(zip_filepath: str) -> list[dict]:
-    extracted_files = []
-    
-    with tempfile.TemporaryDirectory() as temp_dir:
+class ArchiveError(ValueError):
+    """A fixed, client-safe archive diagnostic. Never interpolate member names."""
+    status_code = 400
+
+
+class ArchiveLimit(ArchiveError):
+    status_code = 413
+
+
+def source_text(data: bytes | str) -> tuple[str | None, str | None]:
+    """Preserve exact UTF-8 code points, BOM, escapes and line endings for Git and citations."""
+    if isinstance(data, bytes):
+        if data.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
+            return None, "Unsupported encoding. Save the file as UTF-8."
         try:
-            with zipfile.ZipFile(zip_filepath, 'r') as zip_ref:
-                # 1. Detect wrapper directory (e.g. GitHub zipball wrapper: owner-repo-sha/)
-                wrapper_dir = detect_archive_wrapper_dir(zip_ref.namelist())
-                if wrapper_dir:
-                    logger.info(f"Detected archive wrapper directory: {wrapper_dir}")
-                    
-                total_uncompressed = 0
-                file_count = 0
-                
-                # 2. Extract each member safely
-                for member in zip_ref.infolist():
-                    # Skip directory entries
-                    if member.is_dir() or member.filename.endswith('/') or member.filename.endswith('\\'):
-                        continue
-                        
-                    # Skip symlinks
-                    if is_zip_symlink(member):
-                        logger.warning(f"Skipping symlink in archive: {member.filename}")
-                        continue
-                        
-                    # Validate against Zip-Slip traversal
-                    if not is_safe_zip_path(temp_dir, member.filename):
-                        logger.warning(f"Blocked Zip-Slip path traversal attempt: {member.filename}")
-                        continue
-                        
-                    # Check limits
-                    file_count += 1
-                    if file_count > MAX_TOTAL_FILES:
-                        logger.warning(f"Archive exceeded max file count limit ({MAX_TOTAL_FILES}). Truncating extraction.")
-                        break
-                        
-                    if member.file_size > MAX_FILE_SIZE_BYTES:
-                        logger.warning(f"Skipping file exceeding size limit ({member.file_size} bytes): {member.filename}")
-                        continue
-                        
-                    total_uncompressed += member.file_size
-                    if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                        logger.warning(f"Archive exceeded total uncompressed limit ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes). Truncating extraction.")
-                        break
-                        
-                    # Decompression ratio check (Zip Bomb defense)
-                    if member.compress_size > 0 and member.file_size > 1024 * 1024:
-                        ratio = member.file_size / member.compress_size
-                        if ratio > MAX_DECOMPRESSION_RATIO:
-                            raise ValueError(f"Decompression bomb detected in {member.filename}: ratio {ratio:.1f}:1 exceeds safety threshold.")
+            data = data.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return None, "Invalid UTF-8. Check the file encoding."
+    if "\x00" in data:
+        return None, "Contains a NUL byte. Source omitted to preserve the original code."
+    if re.search(r"[\ud800-\udfff]", data):
+        return None, "Invalid Unicode text."
+    if re.search(r"[\x01-\x08\x0e-\x1f\x7f]", data):
+        return None, "Binary content or unsupported control characters."
+    return data, None
 
-                    # Safe sanitized target destination
-                    sanitized_rel = member.filename.replace('\\', '/')
-                    segments = [s for s in sanitized_rel.split('/') if s and s != '.']
-                    if len(segments) > MAX_NESTING_DEPTH:
-                        logger.warning(f"Skipping file exceeding maximum nesting depth ({len(segments)} > {MAX_NESTING_DEPTH}): {member.filename}")
-                        continue
 
-                    target_path = os.path.join(temp_dir, *segments)
-                    
-                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                    with zip_ref.open(member) as source, open(target_path, 'wb') as target:
-                        shutil.copyfileobj(source, target)
-        except zipfile.BadZipFile:
-            raise ValueError("Invalid or corrupted ZIP archive.")
-        except zipfile.LargeZipFile:
-            raise ValueError("ZIP archive exceeds standard limits and requires ZIP64 support.")
-                    
-        # 3. Scan extracted files
-        for root, dirs, files in os.walk(temp_dir):
-            # Filter directories in-place to avoid walking into ignored ones
-            dirs[:] = [
-                d for d in dirs 
-                if d not in IGNORE_DIRS and (not d.startswith('.') or d in ALLOWED_DOTDIRS)
-            ]
-            
-            for file in files:
-                file_path = os.path.join(root, file)
-                raw_rel_path = os.path.relpath(file_path, temp_dir)
-                
-                # Normalize path (convert to forward slashes and strip wrapper directory)
-                rel_path = normalize_file_path(raw_rel_path, wrapper_dir)
-                
-                if is_ignored_path(rel_path):
+def iter_archive_files(zip_filepath: str):
+    """Read at most one member at a time. No archive paths are written to disk."""
+    from app.core.config import settings
+
+    if os.path.getsize(zip_filepath) > settings.MAX_UPLOAD_SIZE_MB * 1024**2:
+        raise ArchiveLimit(f"Archive exceeds the {settings.MAX_UPLOAD_SIZE_MB} MB upload limit.")
+    try:
+        with zipfile.ZipFile(zip_filepath) as archive:
+            members = [m for m in archive.infolist() if not m.is_dir()]
+            if len(members) > MAX_TOTAL_FILES:
+                raise ArchiveLimit(f"Archive contains {len(members)} files. Maximum is {MAX_TOTAL_FILES}.")
+            if sum(m.file_size for m in members) > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise ArchiveLimit(f"Archive exceeds the {MAX_TOTAL_UNCOMPRESSED_BYTES // 1024**2} MB expanded size limit.")
+            wrapper = detect_archive_wrapper_dir(archive.namelist())
+            seen = set()
+            for member in members:
+                # ZipInfo.filename silently truncates names at NUL.
+                if is_zip_symlink(member) or not is_safe_zip_path("/", member.orig_filename):
                     continue
-                    
-                language = detect_language(file)
-                if not language:
+                if (member.file_size > 1024**2 and
+                        member.file_size > MAX_DECOMPRESSION_RATIO * member.compress_size):
+                    raise ArchiveLimit("Decompression bomb detected. Reduce the archive compression ratio.")
+                parts = [s for s in member.filename.replace("\\", "/").split("/") if s and s != "."]
+                if not parts:
                     continue
-                    
-                size = os.path.getsize(file_path)
-                is_binary = (language == "Binary")
-                content = None
-                
-                if not is_binary:
-                    try:
-                        with open(file_path, 'r', encoding='utf-8', newline='') as f:
-                            content = f.read()
-                    except UnicodeDecodeError:
-                        language = "Binary"
-                        is_binary = True
-                        content = None
-                    
-                # Exclude files containing detected private keys or embedded API secrets (Task 6)
-                if content and contains_secret_material(content):
-                    logger.warning(f"Excluding file containing detected secret material from storage and indexing: {rel_path}")
+                path = normalize_file_path("/".join(parts), wrapper)
+                language = detect_language(parts[-1])
+                if not language or is_ignored_path(path):
                     continue
-                    
-                extracted_files.append({
-                    "path": rel_path,
-                    "language": language,
-                    "size": size,
-                    "content": content,
-                    "is_binary": is_binary
-                })
-                
-    return extracted_files
+                if path in seen:
+                    raise ArchiveError("Duplicate file paths in archive. Remove duplicates and retry.")
+                seen.add(path)
+                content = reason = None
+                if member.file_size > MAX_FILE_SIZE_BYTES:
+                    reason = f"File exceeds the {MAX_FILE_SIZE_BYTES // 1024**2} MB file limit."
+                elif len(parts) > MAX_NESTING_DEPTH:
+                    reason = f"File exceeds the nesting limit of {MAX_NESTING_DEPTH} levels."
+                elif language == "Binary":
+                    reason = "Binary asset. Only file metadata is available."
+                elif member.flag_bits & 1:
+                    reason = "Encrypted archive member."
+                elif member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    reason = "Unsupported compression. Use a stored or deflated ZIP."
+                else:
+                    with archive.open(member) as stream:
+                        content, reason = source_text(stream.read(MAX_FILE_SIZE_BYTES + 1))
+                    if content and contains_secret_material(content):
+                        continue
+                yield dict(path=path, language=language, size=member.file_size, content=content,
+                           is_binary=language == "Binary", skip_reason=reason)
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, UnicodeError, EOFError, zlib.error) as exc:
+        raise ArchiveError("Invalid or corrupted ZIP archive. Create a new ZIP and retry.") from exc
+
+
+def extract_and_scan_zip(zip_filepath: str) -> list[dict]:
+    """Compatibility for callers that need the complete scan."""
+    return list(iter_archive_files(zip_filepath))

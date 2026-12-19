@@ -1050,7 +1050,10 @@ async def test_pricing_endpoint_exposes_accurate_rates_and_active_models(client,
     data = resp.json()
 
     assert data["provider"] == "google_genai"
-    assert data["active_models"]["chat"] == "gemini-3.8-flash"
+    assert data["active_models"]["chat"] == "gemini-3.1-flash-lite"
+    lite = data["pricing"]["gemini-3.1-flash-lite"]
+    assert lite["input_cost_per_million_usd"] == 0.25
+    assert lite["output_cost_per_million_usd"] == 1.50
     assert data["active_models"]["embedding"] == "gemini-embedding-2"
 
     pricing = data["pricing"]

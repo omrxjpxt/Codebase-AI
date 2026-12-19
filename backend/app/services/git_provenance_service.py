@@ -138,6 +138,9 @@ def verify_stored_snapshot_provenance(
             missing_in_git.append(raw_path)
             continue
 
+        # An omitted source must not be reported as content-verified.
+        if getattr(f, "skip_reason", None) and language != "Binary":
+            continue
         matched_git_paths.add(norm_path)
         git_blob = git_blobs[norm_path]
         expected_sha = git_blob.get("sha")
@@ -169,7 +172,9 @@ def verify_stored_snapshot_provenance(
         clean_p = normalize_repo_stored_path(p)
         ext = os.path.splitext(clean_p)[1].lower()
         lang = getattr(f, "language", "")
-        if lang == "Binary" or is_binary_or_unsupported_blob(clean_p):
+        if getattr(f, "skip_reason", None) and lang != "Binary":
+            excluded_from_dependency_analysis.append({"path": clean_p, "reason": f.skip_reason})
+        elif lang == "Binary" or is_binary_or_unsupported_blob(clean_p):
             excluded_from_dependency_analysis.append({
                 "path": clean_p,
                 "reason": "Binary asset (excluded from AST and text embedding)"

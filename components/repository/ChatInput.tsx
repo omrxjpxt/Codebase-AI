@@ -61,6 +61,10 @@ export default function ChatInput({
     };
   }, []);
 
+  useEffect(() => {
+    if (disabled) setActivePopover(null);
+  }, [disabled]);
+
   const openFilesPopover = async () => {
     if (activePopover === "files") {
       setActivePopover(null);
@@ -124,9 +128,9 @@ export default function ChatInput({
     .slice(0, 20);
 
   return (
-    <div className="relative" ref={containerRef}>
+    <div className={cn("relative", disabled && "opacity-60 [&_button]:cursor-not-allowed [&_textarea]:cursor-not-allowed")} ref={containerRef}>
       {/* Interactive Popover */}
-      {activePopover && (
+      {!disabled && activePopover && (
         <div className="absolute bottom-full left-0 mb-2 w-full max-w-md bg-[var(--modal-bg)] border border-[var(--border)] rounded-[12px] shadow-2xl z-30 overflow-hidden">
           {activePopover === "context" && (
             <div className="p-2">

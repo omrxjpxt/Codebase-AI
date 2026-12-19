@@ -23,6 +23,7 @@ interface FileNode {
   children?: FileNode[];
   language?: string;
   size?: number;
+  skipReason?: string;
 }
 
 function sortTree(nodes: FileNode[]): FileNode[] {
@@ -54,6 +55,7 @@ function buildTree(files: any[]): FileNode[] {
           type: "file",
           language: file.language,
           size: file.size,
+          skipReason: file.skip_reason,
         });
       } else {
         let nextNode = currentNode.children!.find((c) => c.name === part && c.type === "directory");
@@ -134,12 +136,13 @@ export default function FileExplorer({
     return <FileIcon size={14} className="text-[var(--secondary-text)]" />;
   };
 
+  const query = searchQuery.trim().toLowerCase();
+  const matches = (node: FileNode): boolean =>
+    !query || node.path.toLowerCase().includes(query) || !!node.children?.some(matches);
+
   const renderTree = (nodes: FileNode[], level = 0) => {
     return nodes
-      .filter((node) => {
-        if (searchQuery) return node.path.toLowerCase().includes(searchQuery.toLowerCase());
-        return true;
-      })
+      .filter(matches)
       .map((node) => {
         if (node.type === "directory") {
           const isExpanded = expandedFolders.has(node.path) || Boolean(searchQuery);
@@ -177,7 +180,12 @@ export default function FileExplorer({
               </span>
             </div>
             <div className="flex items-center gap-2">
-              {onAnalyzeImpact && (
+              {node.skipReason && (
+                <span className="text-[11px] text-[var(--secondary-text)]" title={node.skipReason}>
+                  Metadata only
+                </span>
+              )}
+              {onAnalyzeImpact && !node.skipReason && (
                 <button
                   type="button"
                   onClick={(e) => {

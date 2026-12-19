@@ -1,32 +1,18 @@
-def chunk_file(content: str, chunk_size: int = 1500, overlap: int = 200) -> list[dict]:
-    """
-    Splits file content into chunks of specified size with overlap,
-    tracking start and end line numbers.
-    """
-    if not content:
-        return []
-    
-    chunks = []
-    start = 0
-    content_length = len(content)
-    
-    while start < content_length:
-        end = min(start + chunk_size, content_length)
-        # Ensure we don't cut words or lines in half if possible, but for simplicity we'll just track lines
-        chunk_text = content[start:end]
-        
-        # Calculate line numbers
-        start_line = content.count('\n', 0, start) + 1
-        end_line = start_line + chunk_text.count('\n')
-        
-        chunks.append({
-            "content": chunk_text,
-            "start_line": start_line,
-            "end_line": end_line
-        })
-        
-        if end == content_length:
+def iter_chunks(content: str, chunk_size: int = 1500, overlap: int = 200):
+    """Yield unchanged source slices with one-based line bounds in linear time."""
+    if not 0 <= overlap < chunk_size:
+        raise ValueError("Overlap must be smaller than the chunk size.")
+    start, line = 0, 1
+    while start < len(content):
+        end = min(start + chunk_size, len(content))
+        chunk = content[start:end]
+        yield {"content": chunk, "start_line": line, "end_line": line + chunk.count("\n")}
+        if end == len(content):
             break
-        start += chunk_size - overlap
-        
-    return chunks
+        next_start = end - overlap
+        line += content.count("\n", start, next_start)
+        start = next_start
+
+
+def chunk_file(content: str, chunk_size: int = 1500, overlap: int = 200) -> list[dict]:
+    return list(iter_chunks(content, chunk_size, overlap))

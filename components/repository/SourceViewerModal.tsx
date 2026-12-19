@@ -73,6 +73,10 @@ export default function SourceViewerModal({
       }
 
       const data = await fetchApi(`/repositories/${repositoryId}/files/${resolvedFileId}/content`);
+      if (data.content == null) {
+        setError(data.skip_reason || "Only metadata is available for this file.");
+        return;
+      }
       setFileContent(data);
     } catch (err: any) {
       setError(err.message || "Failed to load file content.");
@@ -184,7 +188,7 @@ export default function SourceViewerModal({
             </div>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
-            {onAnalyzeImpact && (fileContent?.path || filePath) && (
+            {onAnalyzeImpact && fileContent && (fileContent.path || filePath) && (
               <button
                 type="button"
                 onClick={() => onAnalyzeImpact(fileContent?.path || filePath || "")}
@@ -218,7 +222,7 @@ export default function SourceViewerModal({
             <div className="absolute inset-0 flex items-center justify-center p-6">
               <div className="text-center max-w-md">
                 <p className="text-red-600 dark:text-red-400 font-medium text-[14px] mb-2">
-                  Failed to load source
+                  Source unavailable
                 </p>
                 <p className="text-[13px] text-[var(--secondary-text)]">{error}</p>
               </div>

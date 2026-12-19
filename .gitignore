@@ -34,7 +34,23 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # local env files
+.env.*
+!.env.example
 .env*.local
+.envrc
+.venv/
+*.key
+*.p12
+*.pfx
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.zip
+*.har
+*.tfstate*
+credentials.json
+service-account*.json
 
 # vercel
 .vercel
@@ -57,3 +73,13 @@ __pycache__/
 *.bak
 scratch/
 
+
+# Local app data and validation evidence
+uploads/
+backend/venv 2/
+screenshots/
+validation-artifacts/
+/final-checks/
+/hardening/
+*.log
+*.jsonl

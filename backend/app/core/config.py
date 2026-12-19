@@ -36,7 +36,8 @@ class Settings(BaseSettings):
     GITHUB_REDIRECT_URI: str = "http://localhost:8000/auth/github/callback"
     
     LLM_PROVIDER: str = "gemini"
-    CHAT_MODEL: str = "gemini-3.8-flash"
+    CHAT_MODEL: str = "gemini-3.1-flash-lite"
+    GEMINI_FREE_TIER_PIN: Optional[str] = None
     EMBEDDING_MODEL: str = "gemini-embedding-2"
     EMBEDDING_DIMENSIONS: int = 768
     GEMINI_API_KEY: Optional[str] = None
@@ -65,6 +66,10 @@ class Settings(BaseSettings):
     MAX_REQUEST_OUTPUT_TOKENS: int = 8_192
     DEFAULT_GENERATION_OUTPUT_TOKENS: int = 2_048
     DEFAULT_STREAMING_OUTPUT_TOKENS: int = 4_096
+    # Per-worker retry ceilings (requests/minute, input tokens/minute, requests/day).
+    # Set any component to zero to suppress retries for that model.
+    CHAT_RETRY_LIMITS: tuple[int, int, int] = (4, 200_000, 16)
+    EMBEDDING_RETRY_LIMITS: tuple[int, int, int] = (85, 25_000, 850)
     MAX_FREE_REINDEX_CHUNKS: int = 150
     MAX_INDEXING_CHUNKS_PER_RUN: int = 500
     DISPATCH_CLAIM_TTL_SECONDS: int = 300

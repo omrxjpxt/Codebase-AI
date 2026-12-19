@@ -13,11 +13,28 @@ interface ChatMessageProps {
   message: ChatMessageType;
   onSourceClick?: (source: any) => void;
   userInitial?: string;
+  onRetry?: (question: string) => void;
 }
 
-function renderInline(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g);
+function renderInline(text: string, sources?: ChatMessageType["sources"], onSourceClick?: ChatMessageProps["onSourceClick"]): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|\[\d+(?:,\s*\d+)*\])/g);
   return parts.map((part, i) => {
+    // Models may group references. Resolve each number independently, keeping
+    // unknown references as text and leaving code spans and markdown links alone.
+    if (onSourceClick && /^\[\d+(?:,\s*\d+)*\]$/.test(part)) {
+      return part.slice(1, -1).split(/,\s*/).map((number, index) => {
+        const source = sources?.[Number(number) - 1];
+        if (!source) return <React.Fragment key={index}>[{number}]</React.Fragment>;
+        return (
+          <button key={index} type="button" title={source.path}
+            aria-label={`Source ${number} in ${source.path}, line ${source.start_line}`}
+            onClick={() => onSourceClick(source)}
+            className="font-mono text-xs text-indigo-600 dark:text-indigo-400 hover:underline">
+            [{number}]
+          </button>
+        );
+      });
+    }
     if (part.startsWith("**") && part.endsWith("**")) {
       return (
         <strong key={i} className="font-semibold text-[var(--primary-text)]">
@@ -50,7 +67,8 @@ function renderInline(text: string): React.ReactNode {
   });
 }
 
-function renderMarkdownBlocks(text: string, isLight: boolean): React.ReactNode {
+function renderMarkdownBlocks(text: string, isLight: boolean, sources?: ChatMessageType["sources"], onSourceClick?: ChatMessageProps["onSourceClick"]): React.ReactNode {
+  const inline = (value: string) => renderInline(value, sources, onSourceClick);
   const segments: Array<{ type: "text" | "code"; lang?: string; content: string }> = [];
   const codeBlockRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
   let lastIndex = 0;
@@ -125,7 +143,7 @@ function renderMarkdownBlocks(text: string, isLight: boolean): React.ReactNode {
           )}
         >
           {listItems.map((item, idx) => (
-            <li key={idx}>{renderInline(item.text)}</li>
+            <li key={idx}>{inline(item.text)}</li>
           ))}
         </Tag>
       );
@@ -144,21 +162,21 @@ function renderMarkdownBlocks(text: string, isLight: boolean): React.ReactNode {
         flushList(key);
         elements.push(
           <h4 key={key} className="text-[14px] font-semibold text-[var(--primary-text)] mt-4 mb-1.5">
-            {renderInline(h3[1])}
+            {inline(h3[1])}
           </h4>
         );
       } else if (h2) {
         flushList(key);
         elements.push(
           <h3 key={key} className="text-[15px] font-semibold text-[var(--primary-text)] mt-4 mb-2">
-            {renderInline(h2[1])}
+            {inline(h2[1])}
           </h3>
         );
       } else if (h1) {
         flushList(key);
         elements.push(
           <h2 key={key} className="text-[17px] font-bold text-[var(--primary-text)] mt-4 mb-2">
-            {renderInline(h1[1])}
+            {inline(h1[1])}
           </h2>
         );
       } else if (ul) {
@@ -173,7 +191,7 @@ function renderMarkdownBlocks(text: string, isLight: boolean): React.ReactNode {
         flushList(key);
         elements.push(
           <p key={key} className="text-[14px] text-[var(--code-text)] leading-relaxed whitespace-pre-wrap my-1.5">
-            {renderInline(line)}
+            {inline(line)}
           </p>
         );
       }
@@ -188,6 +206,7 @@ export default function ChatMessage({
   message,
   onSourceClick,
   userInitial = "U",
+  onRetry,
 }: ChatMessageProps) {
   const { resolvedTheme } = useTheme();
   const isLight = resolvedTheme === "light";
@@ -205,6 +224,20 @@ export default function ChatMessage({
             {message.content}
           </h2>
         </div>
+      </div>
+    );
+  }
+
+  if (message.error) {
+    return (
+      <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-[var(--primary-text)]">
+        <p>{message.error}</p>
+        {onRetry && message.retryQuestion && (
+          <button type="button" className="mt-2 font-medium underline underline-offset-4"
+            onClick={() => onRetry(message.retryQuestion!)}>
+            Try again
+          </button>
+        )}
       </div>
     );
   }
@@ -250,7 +283,7 @@ export default function ChatMessage({
         ))}
 
         {/* Markdown content */}
-        {!message.sections && <div>{renderMarkdownBlocks(message.content, isLight)}</div>}
+        {!message.sections && <div>{renderMarkdownBlocks(message.content, isLight, message.sources, onSourceClick)}</div>}
 
         {/* Sources */}
         {message.sources && message.sources.length > 0 && (
@@ -260,14 +293,14 @@ export default function ChatMessage({
             </p>
             <div className="flex flex-wrap gap-2">
               {message.sources.map((src, i) => (
-                <SourcePill key={i} source={src} onClick={onSourceClick} />
+                <SourcePill key={i} number={i + 1} source={src} onClick={onSourceClick} />
               ))}
             </div>
           </div>
         )}
 
         {/* Export Actions */}
-        {message.content && (
+        {!message.pending && message.content && (
           <div className="mt-6 flex items-center gap-3 border-t border-[var(--border)] pt-4">
             <button
               type="button"

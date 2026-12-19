@@ -1,3 +1,4 @@
+from contextlib import aclosing
 import uuid
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -14,7 +15,8 @@ from datetime import datetime
 import json
 from fastapi.responses import StreamingResponse
 from app.schemas.chat import AskRequest
-from app.services.retrieval_service import retrieve_relevant_chunks
+from app.core.ai_timing import measure
+from app.services.retrieval_service import build_repository_prompt, repository_chat_config, retrieve_relevant_chunks
 from app.core.config import settings
 from app.core.rate_limiter import api_chat_limiter
 
@@ -181,40 +183,16 @@ async def ask_chat_session(
         
     readiness = await ensure_repository_chat_ready(db, repo)
 
-    # Retrieve context BEFORE saving user message so AI/kill-switch failures don't leave orphan user messages
-    sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8, user_id=current_user.id)
-
-    # Save user message once retrieval/preflight checks succeed
-    user_msg = Message(chat_session_id=session.id, role="user", content=request.question)
-    db.add(user_msg)
+    # The readiness aggregate already verified matching vectors.
     await db.commit()
-    file_paths = list(set([s['path'] for s in sources_data]))
-    chunks_text = "\n\n".join([f"--- File: {s['path']} ---\n{s['content']}" for s in sources_data])
-    
-    indexing_notice = ""
-    if not readiness["is_indexed"]:
-        indexing_notice = f"\nNote: Codebase is partially indexed ({readiness['indexed_chunks']}/{readiness['total_chunks']} chunks). Context is limited to indexed code."
-
-    prompt = f"""You are a senior software engineer helping a developer understand a codebase.
-
-Repository:
-{repo.name} ({readiness['indexed_chunks']}/{readiness['total_chunks']} chunks indexed){indexing_notice}
-
-Relevant Files:
-{', '.join(file_paths) if file_paths else 'No matching code files found.'}
-
-Relevant Code Context:
-{chunks_text if chunks_text else 'No code context retrieved. Answer using general software engineering knowledge while indicating that no relevant code chunks were found.'}
-
-User Question:
-{request.question}
-
-Provide:
-
-1. Overview
-2. Relevant Files
-3. Explanation
-4. Next Steps (if applicable)"""
+    with measure("retrieval"):
+        sources_data = await retrieve_relevant_chunks(db, session.repository_id, request.question, top_k=8, user_id=current_user.id, ready=True)
+    if not sources_data:
+        raise HTTPException(409, "No matching sources available. Check the repository index.")
+    with measure("prompt"):
+        prompt = build_repository_prompt(repo.name, readiness, request.question, sources_data)
+    user_id, repository_id = current_user.id, session.repository_id
+    await db.commit()
 
     from app.services.gemini_service import gemini_service
     
@@ -233,21 +211,28 @@ Provide:
             response_stream = gemini_service.generate_content_stream(
                 model=settings.CHAT_MODEL,
                 contents=prompt,
-                user_id=current_user.id,
-                repository_id=session.repository_id,
+                config=repository_chat_config(settings.CHAT_MODEL),
+                user_id=user_id,
+                repository_id=repository_id,
             )
             
             yield json.dumps({"type": "sources", "data": sources_data}) + "\n"
             
             full_text = ""
-            async for chunk_text in response_stream:
-                if chunk_text:
-                    full_text += chunk_text
-                    yield json.dumps({"type": "chunk", "text": chunk_text}) + "\n"
+            async with aclosing(response_stream):
+                async for chunk_text in response_stream:
+                    if chunk_text:
+                        full_text += chunk_text
+                        yield json.dumps({"type": "chunk", "text": chunk_text}) + "\n"
                     
+            if not full_text.strip():
+                yield json.dumps({"type": "error", "message": "No answer was returned. Please try again."}) + "\n"
+                return
+
             from app.db.database import AsyncSessionLocal, set_tenant_context
             async with AsyncSessionLocal() as local_db:
-                await set_tenant_context(local_db, current_user.id)
+                await set_tenant_context(local_db, user_id)
+                local_db.add(Message(chat_session_id=session_id, role="user", content=request.question))
                 assistant_msg = Message(
                     chat_session_id=session_id,
                     role="assistant",
@@ -256,12 +241,11 @@ Provide:
                 )
                 local_db.add(assistant_msg)
                 await local_db.commit()
-        except Exception as e:
-            # Check if it's an HTTPException from gemini_service to extract detail
-            from fastapi import HTTPException
-            if isinstance(e, HTTPException):
-                yield json.dumps({"type": "error", "message": str(e.detail)}) + "\n"
-            else:
-                yield json.dumps({"type": "error", "message": str(e)}) + "\n"
+            yield json.dumps({"type": "done"}) + "\n"
+        except HTTPException as e:
+            detail = str(e.detail) if e.status_code in (409, 429, 503, 504) else "AI request failed."
+            yield json.dumps({"type": "error", "message": detail, "status": e.status_code}) + "\n"
+        except Exception:
+            yield json.dumps({"type": "error", "message": "Chat failed. This turn was not saved."}) + "\n"
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")

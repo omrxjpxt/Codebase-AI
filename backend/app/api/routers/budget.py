@@ -39,7 +39,7 @@ async def get_pricing_schedule(
     return {
         "provider": "google_genai",
         "active_models": {
-            "chat": getattr(settings, "CHAT_MODEL", "gemini-3.8-flash"),
+            "chat": settings.CHAT_MODEL,
             "embedding": getattr(settings, "EMBEDDING_MODEL", "gemini-embedding-2"),
         },
         "pricing": {

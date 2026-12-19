@@ -151,11 +151,13 @@ function RepositoryWorkspace({ id }: { id: string }) {
   const initialQuerySentRef = useRef(false);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
-  const isStreamingRef = useRef(false);
-  isStreamingRef.current = isStreaming;
+  const canChat = useRef(false);
+  canChat.current = !!repo && repo.kill_switch_active === false &&
+    ["indexed", "partially_indexed"].includes(repo.status);
 
   const loadSession = useCallback(async (sessionId: string): Promise<string | null> => {
-    if (abortControllerRef.current) abortControllerRef.current.abort();
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setIsStreaming(false);
 
     try {
@@ -180,7 +182,10 @@ function RepositoryWorkspace({ id }: { id: string }) {
 
   const sendMessage = useCallback(
     async (text: string, explicitSessionId?: string | null) => {
-      if (isStreamingRef.current) return;
+      if (abortControllerRef.current || !canChat.current) return;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      setIsStreaming(true);
 
       let currentSessionId = explicitSessionId ?? activeSessionIdRef.current;
       if (!currentSessionId) {
@@ -189,12 +194,17 @@ function RepositoryWorkspace({ id }: { id: string }) {
             id,
             text.slice(0, 30) + (text.length > 30 ? "..." : "")
           );
+          if (controller.signal.aborted) return;
           setChatSessions((prev) => [session, ...prev]);
           setActiveSessionId(session.id);
           activeSessionIdRef.current = session.id;
           currentSessionId = session.id;
         } catch (err: any) {
-          toast.error(err?.message || "Failed to create chat session.");
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+            setIsStreaming(false);
+            toast.error(err?.message || "Failed to create chat session.");
+          }
           return;
         }
       }
@@ -209,55 +219,48 @@ function RepositoryWorkspace({ id }: { id: string }) {
       const aiMsg: ChatMessageType = {
         id: aiMsgId,
         role: "assistant",
+        pending: true,
         content: "",
         timestamp: new Date().toISOString(),
         sources: [],
       };
 
       setMessages((prev) => [...prev, userMsg, aiMsg]);
-      setIsStreaming(true);
-
-      abortControllerRef.current = new AbortController();
-
+      let complete = false;
+      let retryable = true;
+      const timeout = window.setTimeout(() => controller.abort("timeout"), 235_000);
       const processStreamLine = (rawLine: string) => {
         const trimmed = rawLine.trim();
-        if (!trimmed) return;
-        try {
-          const data = JSON.parse(trimmed);
-          if (data.type === "sources") {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === aiMsgId ? { ...m, sources: data.data } : m))
-            );
-          } else if (data.type === "readiness") {
-            if (data.data) {
-              setRepo((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      indexed_chunk_count: data.data.indexed_chunks,
-                      chunk_count: data.data.total_chunks,
-                      is_indexed: data.data.is_indexed,
-                    }
-                  : prev
-              );
-            }
-          } else if (data.type === "chunk") {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === aiMsgId ? { ...m, content: m.content + data.text } : m
-              )
-            );
-          } else if (data.type === "error") {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === aiMsgId
-                  ? { ...m, content: m.content + `\n\n[Error: ${data.message}]` }
-                  : m
-              )
+        if (!trimmed || controller.signal.aborted) return;
+        const data = JSON.parse(trimmed);
+        if (data.type === "sources") {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === aiMsgId ? { ...m, sources: data.data } : m))
+          );
+        } else if (data.type === "readiness") {
+          if (data.data) {
+            setRepo((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    indexed_chunk_count: data.data.indexed_chunks,
+                    chunk_count: data.data.total_chunks,
+                    is_indexed: data.data.is_indexed,
+                  }
+                : prev
             );
           }
-        } catch {
-          // Ignore malformed stream frame
+        } else if (data.type === "chunk") {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === aiMsgId ? { ...m, content: m.content + data.text } : m
+            )
+          );
+        } else if (data.type === "done") {
+          complete = true;
+        } else if (data.type === "error") {
+          retryable = data.status !== 429;
+          throw new Error(data.message || "The reply failed. Please try again later.");
         }
       };
 
@@ -270,13 +273,19 @@ function RepositoryWorkspace({ id }: { id: string }) {
             headers,
             credentials: "include",
             body: JSON.stringify({ question: text }),
-            signal: abortControllerRef.current.signal,
+            signal: controller.signal,
           }
         );
 
         if (!res.ok) {
           const errorData = await res.json().catch(() => ({}));
-          throw new Error(errorData.detail || `Failed to stream: ${res.statusText || res.status}`);
+          retryable = [502, 503, 504].includes(res.status);
+          if (res.status === 503 && /kill switch/i.test(String(errorData.detail))) {
+            setRepo((prev) => prev && { ...prev, kill_switch_active: true });
+            setMessages((prev) => prev.filter((msg) => msg.id !== aiMsgId && msg.id !== userMsg.id));
+            return;
+          }
+          throw new Error(typeof errorData.detail === "string" ? errorData.detail : "Chat failed. Check your connection and try again.");
         }
 
         const reader = res.body?.getReader();
@@ -304,23 +313,23 @@ function RepositoryWorkspace({ id }: { id: string }) {
         if (buffer.trim()) {
           processStreamLine(buffer);
         }
-      } catch (err: any) {
-        if (err.name !== "AbortError") {
-          const errorDetail =
-            err instanceof TypeError
-              ? "Cannot connect to server. Please ensure the backend is running."
-              : err.message;
-          setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === aiMsgId
-                ? { ...msg, content: msg.content + `\n\n[Stream Error: ${errorDetail}]` }
-                : msg
-            )
-          );
-        }
+        if (!complete) throw new Error("The stream ended early. Check saved messages before retrying.");
+        setMessages((prev) => prev.map((msg) => msg.id === aiMsgId ? { ...msg, pending: false } : msg));
+      } catch (err: unknown) {
+        const detail = controller.signal.aborted
+          ? controller.signal.reason === "timeout" ? "The request timed out. Try again later." : "Response stopped."
+          : err instanceof Error && !(err instanceof TypeError || err instanceof SyntaxError)
+            ? err.message : "The connection was interrupted. Check saved messages before retrying.";
+        controller.abort();
+        setMessages((prev) => prev.map((msg) => msg.id === aiMsgId
+          ? { ...msg, pending: false, content: "", sources: [], error: detail, retryQuestion: retryable ? text : undefined }
+          : msg));
       } finally {
-        setIsStreaming(false);
-        abortControllerRef.current = null;
+        window.clearTimeout(timeout);
+        if (abortControllerRef.current === controller) {
+          setIsStreaming(false);
+          abortControllerRef.current = null;
+        }
       }
     },
     [id]
@@ -376,6 +385,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
           setUserInitial(initial);
         }
 
+        canChat.current = repoData.kill_switch_active === false && ["indexed", "partially_indexed"].includes(repoData.status);
         setRepo(repoData);
         setChatSessions(sessions);
 
@@ -386,10 +396,10 @@ function RepositoryWorkspace({ id }: { id: string }) {
           resolvedSessionId = await loadSession(sessions[0].id);
         }
 
-        if (active && initialQuery && !initialQuerySentRef.current) {
+        if (active && initialQuery && canChat.current && !initialQuerySentRef.current) {
           initialQuerySentRef.current = true;
           setActiveTab("chat");
-          await sendMessage(initialQuery, resolvedSessionId);
+          void sendMessage(initialQuery, resolvedSessionId);
         }
       } catch (err: any) {
         if (!active) return;
@@ -408,9 +418,8 @@ function RepositoryWorkspace({ id }: { id: string }) {
 
     return () => {
       active = false;
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
     };
   }, [id, urlChatId, initialQuery, loadSession, sendMessage]);
 
@@ -429,7 +438,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
     }
   }, [repo?.status, id]);
 
-  // Polling briefly after Regenerate Summary is triggered
+  // A successful provider response can take over a minute.
   useEffect(() => {
     if (!isGeneratingSummary) return;
     const prevSummary = repo?.summary || "";
@@ -438,6 +447,11 @@ function RepositoryWorkspace({ id }: { id: string }) {
       attempts += 1;
       try {
         const updated = await getRepository(id);
+        if (updated.error_message?.startsWith("AI generation ")) {
+          setRepo(updated);
+          setIsGeneratingSummary(false);
+          return;
+        }
         if (updated.summary && updated.summary !== prevSummary) {
           setRepo(updated);
           setIsGeneratingSummary(false);
@@ -447,7 +461,8 @@ function RepositoryWorkspace({ id }: { id: string }) {
       } catch {
         // Ignore transient poll error
       }
-      if (attempts >= 12) {
+      if (attempts >= 60) {
+        toast.info("No new summary has arrived yet. Refresh the overview later.");
         setIsGeneratingSummary(false);
       }
     }, 2500);
@@ -463,6 +478,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
   }, [messages, isStreaming]);
 
   const handleNewSession = async () => {
+    if (!canChat.current || abortControllerRef.current) return;
     try {
       const session = await createChatSession(id, "New Chat");
       setChatSessions((prev) => [session, ...prev]);
@@ -567,6 +583,9 @@ function RepositoryWorkspace({ id }: { id: string }) {
     text: "text-[var(--secondary-text)]",
     border: "border-[var(--border)]",
   };
+  const aiPaused = repo.kill_switch_active !== false;
+  const overLimit = repo.indexing_limit != null && (repo.chunk_count ?? 0) > repo.indexing_limit;
+  const chatUnavailable = aiPaused || !["indexed", "partially_indexed"].includes(repo.status);
   const badgeLabel =
     repo.status === "partially_indexed" &&
     repo.chunk_count &&
@@ -584,6 +603,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
         onSelectTab={setActiveTab}
         onSelectSession={loadSession}
         onNewSession={handleNewSession}
+        newSessionDisabled={chatUnavailable || isStreaming}
         onRenameSession={handleRenameSession}
         onDeleteSession={handleDeleteSession}
       />
@@ -666,7 +686,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
             <button
               type="button"
               onClick={() => handleReindex(false)}
-              disabled={repo.status === "indexing"}
+              disabled={aiPaused || overLimit || repo.status === "indexing"}
               className="px-3 py-1.5 rounded-[8px] border border-[var(--border)] text-[var(--secondary-text)] text-[12px] hover:text-[var(--primary-text)] hover:bg-[var(--surface)] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {repo.status === "indexing" ? "Indexing..." : "Re-index"}
@@ -675,7 +695,29 @@ function RepositoryWorkspace({ id }: { id: string }) {
         </header>
 
         {/* Readiness notice banners */}
-        {repo.status === "partially_indexed" && (
+        {aiPaused && (
+          <div role="status" className="bg-amber-500/10 border-b border-amber-500/25 px-6 py-2 text-[13px] text-amber-800 dark:text-amber-300">
+            The spending kill switch has paused AI chat and indexing. Saved chats and source files are still available.
+          </div>
+        )}
+        {!aiPaused && /^AI (embedding|generation) (quota reached|rate limit exceeded)/.test(repo.error_message || "") && (
+          <div role="status" className="bg-amber-500/10 px-6 py-2 text-[13px] text-amber-800 dark:text-amber-300">
+            {repo.error_message}
+          </div>
+        )}
+        {overLimit && (
+          <div role="status" className="bg-amber-500/10 px-6 py-2 text-[13px] text-amber-800 dark:text-amber-300">
+            Static browsing is available. This repository has {repo.chunk_count?.toLocaleString()} chunks.
+            AI indexing supports up to {repo.indexing_limit} chunks. Import a smaller ZIP to enable AI chat.
+          </div>
+        )}
+        {!!repo.skipped_text_files && (
+          <div role="status" className="px-6 py-2 text-[13px] text-[var(--secondary-text)]">
+            Source omitted for {repo.skipped_text_files} {repo.skipped_text_files === 1 ? "file" : "files"}.
+            Open the file in Explorer to see why.
+          </div>
+        )}
+        {!overLimit && !aiPaused && repo.status === "partially_indexed" && (
           <div className="bg-amber-500/10 border-b border-amber-500/25 px-6 py-2 flex items-center justify-between text-[12px] text-amber-800 dark:text-amber-300 flex-shrink-0">
             <span>
               ⚠️ <strong>Partially Indexed:</strong> Only {repo.indexed_chunk_count || 0} of{" "}
@@ -690,18 +732,12 @@ function RepositoryWorkspace({ id }: { id: string }) {
             </button>
           </div>
         )}
-        {(repo.status === "ingested" || repo.status === "completed") && (
+        {!overLimit && !aiPaused && (repo.status === "ingested" || repo.status === "completed") && (
           <div className="bg-amber-500/10 border-b border-amber-500/25 px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px] text-amber-800 dark:text-amber-300 flex-shrink-0">
             <span className="flex items-center gap-1.5">
               <Info size={14} className="flex-shrink-0" />
               <span>
-                <strong>
-                  {repo.status === "ingested"
-                    ? "Ingested (AI Spending Kill Switch Active):"
-                    : "Ingestion Complete:"}
-                </strong>{" "}
-                File Explorer, Search, AST Impact Analysis, Change-Set Blast Radius, PR Reviews, and Architecture Comparison are ready.
-                {repo.error_message ? ` (${repo.error_message})` : ` ${repo.chunk_count || 0} chunks awaiting embeddings.`}
+                Ingestion is complete. Start indexing to enable AI chat for {repo.chunk_count || 0} chunks.
               </span>
             </span>
             <button
@@ -709,7 +745,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
               onClick={() => handleReindex(false)}
               className="underline hover:opacity-80 font-medium transition-colors flex-shrink-0"
             >
-              {repo.status === "ingested" ? "Try Re-index" : "Start Indexing"}
+              Start Indexing
             </button>
           </div>
         )}
@@ -719,14 +755,23 @@ function RepositoryWorkspace({ id }: { id: string }) {
           {activeTab === "chat" && (
             <div className="flex-1 flex flex-col overflow-hidden relative">
               <div className="flex-1 overflow-y-auto px-5 sm:px-8 py-8 space-y-10">
-                {repo.status === "ingested" && (
+                {messages.length === 0 && aiPaused ? (
+                  <div className="flex h-full items-center justify-center gap-4 text-sm">
+                    <button type="button" className="underline" onClick={() => setActiveTab("files")}>Browse files</button>
+                    <button type="button" className="underline" onClick={() => setIsChangeSetOpen(true)}>Analyze changes</button>
+                  </div>
+                ) : messages.length === 0 && chatUnavailable ? (
                   <div className="p-4 rounded-[12px] bg-amber-500/10 border border-amber-500/25 text-[13px] text-[var(--primary-text)] flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <p className="font-semibold text-amber-800 dark:text-amber-300">
-                        AI Chat &amp; Embeddings Paused (Kill Switch Active)
+                        {repo.status === "indexing"
+                          ? `Indexing ${repo.name} · ${repo.indexed_chunk_count ?? 0} of ${repo.chunk_count} chunks ready`
+                          : repo.status === "failed" ? "Indexing failed" : "AI chat needs an index"}
                       </p>
                       <p className="text-[12px] text-[var(--secondary-text)] mt-0.5">
-                        Static AST tools remain fully available while AI spending safeguards are enabled.
+                        {repo.status === "failed" && !aiPaused
+                          ? "Re-index this repository to retry."
+                          : "You can still browse files and analyze changes."}
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
@@ -748,9 +793,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
                       </button>
                     </div>
                   </div>
-                )}
-
-                {messages.length === 0 ? (
+                ) : messages.length === 0 ? (
                   <div className="flex flex-col items-center justify-center h-full text-center">
                     <div className="w-16 h-16 bg-[var(--surface-hover)] rounded-full flex items-center justify-center mb-6">
                       <Sparkles size={32} className="text-[var(--secondary-text)]" />
@@ -780,13 +823,20 @@ function RepositoryWorkspace({ id }: { id: string }) {
                       <ChatMessage
                         key={msg.id}
                         message={msg}
+                        onRetry={chatUnavailable || isStreaming ? undefined : (question) => {
+                          setMessages((prev) => prev.filter((m, index) => m.id !== msg.id && prev[index + 1]?.id !== msg.id));
+                          void sendMessage(question);
+                        }}
                         onSourceClick={handleSourceClick}
                         userInitial={userInitial}
                       />
                     ))}
 
                     {isStreaming && (
-                      <div className="flex items-center gap-2 text-[var(--secondary-text)] text-[12px] animate-pulse">
+                      <div className="flex items-center gap-2 text-[var(--secondary-text)] text-[12px]">
+                        <button type="button" className="underline" onClick={() => abortControllerRef.current?.abort()}>
+                          Stop response
+                        </button>
                         <div
                           className="w-1.5 h-1.5 rounded-full bg-[var(--secondary-text)] animate-bounce"
                           style={{ animationDelay: "0ms" }}
@@ -810,7 +860,8 @@ function RepositoryWorkspace({ id }: { id: string }) {
               <div className="px-5 sm:px-8 pb-6 flex-shrink-0">
                 <ChatInput
                   onSend={(msg) => sendMessage(msg)}
-                  disabled={isStreaming}
+                  disabled={isStreaming || chatUnavailable}
+                  placeholder={overLimit ? "Repository exceeds the AI indexing limit" : aiPaused ? "Read-only" : chatUnavailable ? "Indexing must finish before you can chat" : undefined}
                   repositoryId={repo.id}
                 />
               </div>
@@ -827,7 +878,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
                   <button
                     type="button"
                     onClick={handleRegenerateSummary}
-                    disabled={isGeneratingSummary}
+                    disabled={aiPaused || isGeneratingSummary}
                     className="px-3 py-1.5 rounded-[8px] bg-[var(--surface)] border border-[var(--border)] text-[var(--secondary-text)] text-[12px] hover:text-[var(--primary-text)] hover:border-[var(--border-hover)] transition-all flex items-center gap-1.5 disabled:opacity-60"
                   >
                     {isGeneratingSummary && <Loader2 size={12} className="animate-spin" />}
@@ -841,7 +892,7 @@ function RepositoryWorkspace({ id }: { id: string }) {
                   </div>
                 ) : (
                   <div className="text-center py-20 text-[var(--secondary-text)] text-[14px] border border-dashed border-[var(--border)] rounded-[12px]">
-                    No summary generated yet. Click &apos;Regenerate Summary&apos; to create one.
+                    {aiPaused ? "No saved summary is available." : "Click Regenerate Summary to create one."}
                   </div>
                 )}
               </div>
