@@ -10,7 +10,8 @@ permissions:
 jobs:
   backend-postgres-isolation:
     name: Backend Tests & PostgreSQL RLS Isolation
-    runs-on: ubuntu-latest
+    # Match the distribution packages for PostgreSQL 16 and pgvector below.
+    runs-on: ubuntu-24.04
 
     env:
       AI_SPENDING_KILL_SWITCH: "true"
@@ -35,6 +36,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
           python -c "import email_validator, dns, pytest, pytest_asyncio"
+
+      - name: Install locked TypeScript parser dependencies for impact analysis
+        run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
 
       - name: Install PostgreSQL server tools and pgvector
         run: |
